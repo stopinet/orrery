@@ -1,0 +1,253 @@
+//! Bounded log buffer shared between log stream tasks and the UI.
+//!
+//! Stream tasks push lines in batches under a short mutex; the UI reads only the
+//! visible range. A monotonically increasing sequence number lets the UI detect new
+//! lines and keep stable positions while old lines are evicted.
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogLevel {
+    Error,
+    Warn,
+    Info,
+    Debug,
+    Other,
+}
+
+impl LogLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            LogLevel::Error => "ERROR",
+            LogLevel::Warn => "WARN",
+            LogLevel::Info => "INFO",
+            LogLevel::Debug => "DEBUG",
+            LogLevel::Other => "",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogLine {
+    pub seq: u64,
+    /// Index of the source stream (pod/container) for colour-coding.
+    pub source: u16,
+    /// RFC 3339 timestamp from the API server, if requested.
+    pub timestamp: Option<String>,
+    pub text: String,
+    pub level: LogLevel,
+}
+
+impl LogLine {
+    /// `HH:MM:SS.mmm` from the RFC 3339 timestamp.
+    pub fn short_time(&self) -> &str {
+        match &self.timestamp {
+            Some(ts) => {
+                let t = ts.split('T').nth(1).unwrap_or(ts);
+                let end = t.find(['Z', '+']).unwrap_or(t.len()).min(12);
+                &t[..end]
+            }
+            None => "",
+        }
+    }
+}
+
+/// Detects the level of a log line from common formats (`ERROR`, `level=error`,
+/// `"level":"error"`, `E1126 ...` klog prefixes, panics, exceptions).
+pub fn detect_level(text: &str) -> LogLevel {
+    let head: &str = &text[..text.len().min(160)];
+    let b = head.as_bytes();
+    // klog: E1126 10:41:06.514
+    if b.len() > 5 && b[1..5].iter().all(u8::is_ascii_digit) {
+        match b[0] {
+            b'E' | b'F' => return LogLevel::Error,
+            b'W' => return LogLevel::Warn,
+            b'I' => return LogLevel::Info,
+            _ => {}
+        }
+    }
+    let upper = head.to_ascii_uppercase();
+    let has = |needle: &str| upper.contains(needle);
+    if has("ERROR") || has("FATAL") || has("PANIC") || has("EXCEPTION") || has("LEVEL=ERR")
+        || has("\"LEVEL\":\"ERR") || has("TRACEBACK") || has(" ERR ") || has("[ERR]")
+        || has("CRITICAL")
+    {
+        LogLevel::Error
+    } else if has("WARN") {
+        LogLevel::Warn
+    } else if has("DEBUG") || has("TRACE") {
+        LogLevel::Debug
+    } else if has("INFO") {
+        LogLevel::Info
+    } else {
+        LogLevel::Other
+    }
+}
+
+/// Splits `2026-11-26T10:41:02.114123Z message` (kubectl `--timestamps`) into parts.
+pub fn split_timestamp(line: &str) -> (Option<&str>, &str) {
+    if let Some((ts, rest)) = line.split_once(' ') {
+        if ts.len() >= 20 && ts.as_bytes()[4] == b'-' && ts.contains('T') {
+            return (Some(ts), rest);
+        }
+    }
+    (None, line)
+}
+
+struct Ring {
+    lines: VecDeque<LogLine>,
+}
+
+pub struct LogBuffer {
+    ring: Mutex<Ring>,
+    capacity: usize,
+    next_seq: AtomicU64,
+    /// Number of lines evicted from the front (so index -> seq mapping works).
+    evicted: AtomicU64,
+}
+
+impl LogBuffer {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            ring: Mutex::new(Ring { lines: VecDeque::with_capacity(capacity.min(4096)) }),
+            capacity,
+            next_seq: AtomicU64::new(0),
+            evicted: AtomicU64::new(0),
+        }
+    }
+
+    /// Appends raw lines from one source.
+    pub fn push_lines(&self, source: u16, raw: impl IntoIterator<Item = String>) {
+        let mut ring = self.ring.lock().unwrap();
+        for line in raw {
+            let (ts, text) = split_timestamp(&line);
+            let level = detect_level(text);
+            let seq = self.next_seq.fetch_add(1, Ordering::AcqRel);
+            ring.lines.push_back(LogLine {
+                seq,
+                source,
+                timestamp: ts.map(str::to_string),
+                text: text.to_string(),
+                level,
+            });
+            if ring.lines.len() > self.capacity {
+                ring.lines.pop_front();
+                self.evicted.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+
+    /// Total number of lines ever pushed (a cheap change detector).
+    pub fn pushed(&self) -> u64 {
+        self.next_seq.load(Ordering::Acquire)
+    }
+
+    pub fn len(&self) -> usize {
+        self.ring.lock().unwrap().lines.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Sequence number of the oldest retained line.
+    pub fn first_seq(&self) -> u64 {
+        self.evicted.load(Ordering::Acquire)
+    }
+
+    pub fn clear(&self) {
+        let mut ring = self.ring.lock().unwrap();
+        let n = ring.lines.len() as u64;
+        ring.lines.clear();
+        self.evicted.fetch_add(n, Ordering::AcqRel);
+    }
+
+    /// Copies lines with sequence numbers in `range` (clamped to what is retained).
+    pub fn range(&self, range: std::ops::Range<u64>) -> Vec<LogLine> {
+        let ring = self.ring.lock().unwrap();
+        let first = ring.lines.front().map(|l| l.seq).unwrap_or(0);
+        let start = range.start.max(first);
+        let end = range.end;
+        if start >= end {
+            return Vec::new();
+        }
+        let from = (start - first) as usize;
+        let to = ((end - first) as usize).min(ring.lines.len());
+        ring.lines.range(from..to.max(from)).cloned().collect()
+    }
+
+    /// Visits lines with `seq >= since`, returning matching sequence numbers.
+    pub fn scan_since(&self, since: u64, mut f: impl FnMut(&LogLine) -> bool) -> Vec<u64> {
+        let ring = self.ring.lock().unwrap();
+        let first = ring.lines.front().map(|l| l.seq).unwrap_or(0);
+        let from = since.saturating_sub(first) as usize;
+        let mut out = Vec::new();
+        for l in ring.lines.range(from.min(ring.lines.len())..) {
+            if f(l) {
+                out.push(l.seq);
+            }
+        }
+        out
+    }
+
+    /// Fetches specific lines by sequence number (missing ones are skipped).
+    pub fn get_many(&self, seqs: &[u64]) -> Vec<LogLine> {
+        let ring = self.ring.lock().unwrap();
+        let first = ring.lines.front().map(|l| l.seq).unwrap_or(0);
+        seqs.iter()
+            .filter_map(|s| s.checked_sub(first).and_then(|i| ring.lines.get(i as usize)).cloned())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ring_evicts_and_keeps_seq() {
+        let buf = LogBuffer::new(3);
+        buf.push_lines(0, (0..5).map(|i| format!("line {i}")));
+        assert_eq!(buf.len(), 3);
+        assert_eq!(buf.pushed(), 5);
+        assert_eq!(buf.first_seq(), 2);
+        let lines = buf.range(0..10);
+        assert_eq!(lines.iter().map(|l| l.seq).collect::<Vec<_>>(), vec![2, 3, 4]);
+        assert_eq!(buf.range(3..4)[0].text, "line 3");
+        assert_eq!(buf.get_many(&[1, 4]).len(), 1);
+    }
+
+    #[test]
+    fn levels() {
+        assert_eq!(detect_level("ERROR fatal: could not initialise"), LogLevel::Error);
+        assert_eq!(detect_level("level=error msg=boom"), LogLevel::Error);
+        assert_eq!(detect_level(r#"{"level":"error","msg":"x"}"#), LogLevel::Error);
+        assert_eq!(detect_level("E1126 10:41:06.514 main.go:12] failed"), LogLevel::Error);
+        assert_eq!(detect_level("WARN postgres not ready"), LogLevel::Warn);
+        assert_eq!(detect_level("INFO GET /healthz 200"), LogLevel::Info);
+        assert_eq!(detect_level("hello"), LogLevel::Other);
+    }
+
+    #[test]
+    fn timestamps() {
+        let (ts, rest) = split_timestamp("2026-11-26T10:41:02.114123456Z POST /v1/charges 201");
+        assert_eq!(ts, Some("2026-11-26T10:41:02.114123456Z"));
+        assert_eq!(rest, "POST /v1/charges 201");
+        let buf = LogBuffer::new(10);
+        buf.push_lines(1, ["2026-11-26T10:41:02.114123456Z hi".to_string()]);
+        assert_eq!(buf.range(0..1)[0].short_time(), "10:41:02.114");
+        assert_eq!(split_timestamp("no timestamp here").0, None);
+    }
+
+    #[test]
+    fn scan_since_filters() {
+        let buf = LogBuffer::new(100);
+        buf.push_lines(0, ["a ERROR".into(), "b".into(), "c ERROR".into()]);
+        let hits = buf.scan_since(0, |l| l.level == LogLevel::Error);
+        assert_eq!(hits, vec![0, 2]);
+        let hits = buf.scan_since(1, |l| l.level == LogLevel::Error);
+        assert_eq!(hits, vec![2]);
+    }
+}

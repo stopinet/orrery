@@ -1,0 +1,188 @@
+//! Cluster identity, colours and session state.
+
+use std::fmt;
+use std::sync::Arc;
+
+/// Identifies one cluster session. It is the kubeconfig context name, which is
+/// unique within the merged kubeconfig.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ClusterId(Arc<str>);
+
+impl ClusterId {
+    pub fn new(name: impl AsRef<str>) -> Self {
+        Self(Arc::from(name.as_ref()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The cluster's colour, stable for its name.
+    pub fn color(&self) -> u32 {
+        cluster_color(&self.0)
+    }
+
+    /// Whether the context looks like a production cluster.
+    pub fn is_production(&self) -> bool {
+        is_production(&self.0)
+    }
+}
+
+impl fmt::Debug for ClusterId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ClusterId({})", self.0)
+    }
+}
+
+impl fmt::Display for ClusterId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl From<&str> for ClusterId {
+    fn from(value: &str) -> Self {
+        Self::new(value)
+    }
+}
+
+/// The fixed cluster palette (0xRRGGBB).
+pub const CLUSTER_PALETTE: [u32; 6] = [0xC2645D, 0xB07A98, 0xC4A35A, 0x8F82BE, 0x5E9E6E, 0x6B93C4];
+
+/// FNV-1a 32-bit hash; stable across platforms and releases, unlike `DefaultHasher`.
+pub fn fnv1a(s: &str) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for b in s.as_bytes() {
+        hash ^= u32::from(*b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+/// Picks a palette colour for a context name.
+pub fn cluster_color(name: &str) -> u32 {
+    CLUSTER_PALETTE[(fnv1a(name) % CLUSTER_PALETTE.len() as u32) as usize]
+}
+
+/// Contexts whose name contains `prod` get a Production badge (and are read-only;
+/// v0.1 is read-only everywhere).
+pub fn is_production(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("prod")
+}
+
+/// Connection state of one cluster session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SessionState {
+    /// Not started yet, or connecting / re-connecting.
+    Connecting,
+    /// Connected; watches healthy.
+    Live,
+    /// Connected but some requests or watches fail (permissions, timeouts, missing APIs).
+    Degraded,
+    /// Credentials were rejected or the exec plugin failed; the user must sign in again.
+    AuthExpired,
+    /// The API server cannot be reached.
+    Offline,
+}
+
+impl SessionState {
+    pub fn label(self) -> &'static str {
+        match self {
+            SessionState::Connecting => "Connecting",
+            SessionState::Live => "Live",
+            SessionState::Degraded => "Degraded",
+            SessionState::AuthExpired => "Auth expired",
+            SessionState::Offline => "Offline",
+        }
+    }
+
+    /// Whether resources can be read from this session.
+    pub fn is_usable(self) -> bool {
+        matches!(self, SessionState::Live | SessionState::Degraded)
+    }
+}
+
+/// Summary of one cluster shown on the hub card, sidebar and palette.
+#[derive(Clone, Debug)]
+pub struct ClusterInfo {
+    pub id: ClusterId,
+    pub server: String,
+    pub user: String,
+    pub default_namespace: Option<String>,
+    /// e.g. `v1.34.1`
+    pub version: Option<String>,
+    /// e.g. `kind`, `EKS`, `GKE`, `k3s`, from the server version / URL.
+    pub distribution: Option<String>,
+    pub state: SessionState,
+    /// Human readable reason for a non-Live state.
+    pub message: Option<String>,
+    pub nodes: Option<usize>,
+    pub pods: Option<usize>,
+    /// Warning events seen in the last hour (when events are watched).
+    pub warnings: Option<usize>,
+    /// Display name of the connection provider (`Direct`, ...).
+    pub provider: String,
+    pub production: bool,
+    /// Flux CRDs were discovered.
+    pub flux: bool,
+    /// metrics.k8s.io is served.
+    pub metrics: bool,
+    /// Kubeconfig file the context came from.
+    pub source: String,
+}
+
+impl ClusterInfo {
+    pub fn new(id: ClusterId) -> Self {
+        let production = id.is_production();
+        Self {
+            id,
+            server: String::new(),
+            user: String::new(),
+            default_namespace: None,
+            version: None,
+            distribution: None,
+            state: SessionState::Connecting,
+            message: None,
+            nodes: None,
+            pods: None,
+            warnings: None,
+            provider: "Direct".into(),
+            production,
+            flux: false,
+            metrics: false,
+            source: String::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colours_are_stable_and_from_palette() {
+        let a = cluster_color("kind-orrery-a");
+        assert_eq!(a, cluster_color("kind-orrery-a"));
+        assert!(CLUSTER_PALETTE.contains(&a));
+        // FNV-1a reference value for "a".
+        assert_eq!(fnv1a("a"), 0xe40c292c);
+    }
+
+    #[test]
+    fn colours_spread_over_palette() {
+        let mut seen = std::collections::HashSet::new();
+        for i in 0..60 {
+            seen.insert(cluster_color(&format!("ctx-{i}")));
+        }
+        assert_eq!(seen.len(), CLUSTER_PALETTE.len());
+    }
+
+    #[test]
+    fn production_detection() {
+        assert!(is_production("prod-eu-1"));
+        assert!(is_production("gke_acme_PROD_cluster"));
+        assert!(is_production("eks-production"));
+        assert!(!is_production("staging-eu"));
+        assert!(!is_production("kind-dev"));
+    }
+}

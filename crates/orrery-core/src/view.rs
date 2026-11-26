@@ -1,0 +1,760 @@
+//! Table view models: columns per kind, filtering, status tabs and sorting.
+//!
+//! The UI asks for a [`TableView`] by running a [`TableQuery`] against the store and
+//! renders [`Cell`]s. Everything here is UI-agnostic and unit tested.
+
+use std::cmp::Ordering;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+
+use crate::cluster::ClusterId;
+use crate::gauge::{Gauge, gauge};
+use crate::kind::Kind;
+use crate::object::{Object, ObjectData, StatusClass};
+use crate::quantity::{format_cpu, format_mem};
+use crate::store::{Store, Usage};
+use crate::time::{age_since, format_age};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StatusTab {
+    All,
+    Problems,
+    Pending,
+    Completed,
+}
+
+impl StatusTab {
+    pub const ALL: [StatusTab; 4] =
+        [StatusTab::All, StatusTab::Problems, StatusTab::Pending, StatusTab::Completed];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            StatusTab::All => "All",
+            StatusTab::Problems => "Problems",
+            StatusTab::Pending => "Pending",
+            StatusTab::Completed => "Completed",
+        }
+    }
+
+    pub fn matches(self, class: StatusClass) -> bool {
+        match self {
+            StatusTab::All => true,
+            StatusTab::Problems => class == StatusClass::Problem,
+            StatusTab::Pending => class == StatusClass::Pending,
+            StatusTab::Completed => class == StatusClass::Completed,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ColumnId {
+    Cluster,
+    Namespace,
+    Name,
+    Status,
+    Ready,
+    Restarts,
+    Cpu,
+    Memory,
+    Age,
+    UpToDate,
+    Available,
+    Desired,
+    Current,
+    Completions,
+    Duration,
+    Schedule,
+    Active,
+    LastSchedule,
+    Roles,
+    Version,
+    InternalIp,
+    Type,
+    ClusterIp,
+    ExternalIp,
+    Ports,
+    Class,
+    Hosts,
+    Address,
+    Reason,
+    Object,
+    Message,
+    Count,
+    LastSeen,
+    Node,
+}
+
+impl ColumnId {
+    pub fn title(self) -> &'static str {
+        match self {
+            ColumnId::Cluster => "Cluster",
+            ColumnId::Namespace => "Namespace",
+            ColumnId::Name => "Name",
+            ColumnId::Status => "Status",
+            ColumnId::Ready => "Ready",
+            ColumnId::Restarts => "Restarts",
+            ColumnId::Cpu => "CPU",
+            ColumnId::Memory => "Memory",
+            ColumnId::Age => "Age",
+            ColumnId::UpToDate => "Up-to-date",
+            ColumnId::Available => "Available",
+            ColumnId::Desired => "Desired",
+            ColumnId::Current => "Current",
+            ColumnId::Completions => "Completions",
+            ColumnId::Duration => "Duration",
+            ColumnId::Schedule => "Schedule",
+            ColumnId::Active => "Active",
+            ColumnId::LastSchedule => "Last schedule",
+            ColumnId::Roles => "Roles",
+            ColumnId::Version => "Version",
+            ColumnId::InternalIp => "Internal IP",
+            ColumnId::Type => "Type",
+            ColumnId::ClusterIp => "Cluster IP",
+            ColumnId::ExternalIp => "External IP",
+            ColumnId::Ports => "Ports",
+            ColumnId::Class => "Class",
+            ColumnId::Hosts => "Hosts",
+            ColumnId::Address => "Address",
+            ColumnId::Reason => "Reason",
+            ColumnId::Object => "Object",
+            ColumnId::Message => "Message",
+            ColumnId::Count => "Count",
+            ColumnId::LastSeen => "Last seen",
+            ColumnId::Node => "Node",
+        }
+    }
+
+    /// Default width in logical pixels.
+    pub fn width(self) -> f32 {
+        match self {
+            ColumnId::Cluster => 150.,
+            ColumnId::Namespace => 130.,
+            ColumnId::Name => 300.,
+            ColumnId::Status => 150.,
+            ColumnId::Cpu | ColumnId::Memory => 160.,
+            ColumnId::Message => 420.,
+            ColumnId::Object => 260.,
+            ColumnId::Hosts | ColumnId::Ports => 200.,
+            ColumnId::Schedule | ColumnId::Reason | ColumnId::Node => 140.,
+            ColumnId::Roles | ColumnId::InternalIp | ColumnId::ClusterIp => 130.,
+            ColumnId::ExternalIp | ColumnId::Address | ColumnId::Version => 130.,
+            ColumnId::LastSchedule | ColumnId::LastSeen | ColumnId::Completions => 110.,
+            ColumnId::UpToDate | ColumnId::Available | ColumnId::Duration => 96.,
+            _ => 80.,
+        }
+    }
+
+    pub fn numeric(self) -> bool {
+        matches!(
+            self,
+            ColumnId::Restarts
+                | ColumnId::Cpu
+                | ColumnId::Memory
+                | ColumnId::Age
+                | ColumnId::UpToDate
+                | ColumnId::Available
+                | ColumnId::Desired
+                | ColumnId::Current
+                | ColumnId::Active
+                | ColumnId::Count
+                | ColumnId::LastSeen
+                | ColumnId::LastSchedule
+                | ColumnId::Duration
+        )
+    }
+}
+
+/// The columns shown for a kind.
+pub fn columns(kind: Kind) -> Vec<ColumnId> {
+    use ColumnId::*;
+    match kind {
+        Kind::Pod => vec![Cluster, Namespace, Name, Status, Ready, Restarts, Cpu, Memory, Age],
+        Kind::Deployment => vec![Cluster, Namespace, Name, Status, Ready, UpToDate, Available, Age],
+        Kind::ReplicaSet => vec![Cluster, Namespace, Name, Status, Desired, Current, Ready, Age],
+        Kind::DaemonSet => {
+            vec![Cluster, Namespace, Name, Status, Desired, Current, Ready, UpToDate, Available, Age]
+        }
+        Kind::StatefulSet => vec![Cluster, Namespace, Name, Status, Ready, Age],
+        Kind::Job => vec![Cluster, Namespace, Name, Status, Completions, Duration, Age],
+        Kind::CronJob => {
+            vec![Cluster, Namespace, Name, Status, Schedule, Active, LastSchedule, Age]
+        }
+        Kind::Node => vec![Cluster, Name, Status, Roles, Version, InternalIp, Cpu, Memory, Age],
+        Kind::Namespace => vec![Cluster, Name, Status, Age],
+        Kind::Event => vec![Cluster, Namespace, Status, Reason, Object, Message, Count, LastSeen],
+        Kind::Service => {
+            vec![Cluster, Namespace, Name, Type, ClusterIp, ExternalIp, Ports, Age]
+        }
+        Kind::Ingress => vec![Cluster, Namespace, Name, Class, Hosts, Address, Age],
+        Kind::ConfigMap | Kind::Secret => vec![Cluster, Namespace, Name, Age],
+        Kind::Kustomization
+        | Kind::HelmRelease
+        | Kind::GitRepository
+        | Kind::HelmRepository
+        | Kind::OciRepository => vec![Cluster, Namespace, Name, Status, Message, Age],
+    }
+}
+
+/// Semantic colour of a status pill or text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Ok,
+    Warning,
+    Danger,
+    Info,
+    Neutral,
+    Default,
+    Muted,
+}
+
+pub fn class_tone(class: StatusClass) -> Tone {
+    match class {
+        StatusClass::Ok => Tone::Ok,
+        StatusClass::Problem => Tone::Danger,
+        StatusClass::Pending => Tone::Warning,
+        StatusClass::Completed => Tone::Neutral,
+    }
+}
+
+/// A rendered cell.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cell {
+    Cluster(ClusterId),
+    /// Monospace resource name.
+    Name(String),
+    Text(String, Tone),
+    Pill(String, Tone),
+    /// Usage bar with its label; `None` means "no metrics" (`–`).
+    Gauge(Option<Gauge>, GaugeKind),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GaugeKind {
+    Cpu,
+    Memory,
+}
+
+impl GaugeKind {
+    pub fn format(self, v: u64) -> String {
+        match self {
+            GaugeKind::Cpu => format_cpu(v),
+            GaugeKind::Memory => format_mem(v),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            GaugeKind::Cpu => "CPU",
+            GaugeKind::Memory => "Memory",
+        }
+    }
+}
+
+/// Context needed to render cells.
+pub struct CellContext<'a> {
+    pub now: i64,
+    pub usage: &'a HashMap<(ClusterId, Arc<str>, Arc<str>), Usage>,
+    pub node_usage: &'a HashMap<(ClusterId, Arc<str>), Usage>,
+}
+
+fn pod_usage(o: &Object, ctx: &CellContext<'_>) -> Option<Usage> {
+    ctx.usage
+        .get(&(o.key.cluster.clone(), o.key.namespace.clone().unwrap_or_else(|| "".into()), o.key.name.clone()))
+        .copied()
+}
+
+fn node_usage(o: &Object, ctx: &CellContext<'_>) -> Option<Usage> {
+    ctx.node_usage.get(&(o.key.cluster.clone(), o.key.name.clone())).copied()
+}
+
+pub fn cell(o: &Object, col: ColumnId, ctx: &CellContext<'_>) -> Cell {
+    use ColumnId as C;
+    let plain = |s: String| Cell::Text(s, Tone::Default);
+    let muted = |s: String| Cell::Text(s, Tone::Muted);
+    match col {
+        C::Cluster => Cell::Cluster(o.key.cluster.clone()),
+        C::Namespace => muted(o.namespace().to_string()),
+        C::Name => Cell::Name(o.name().to_string()),
+        C::Age => muted(age_since(o.created, ctx.now)),
+        C::Status => {
+            let tone = match &o.data {
+                ObjectData::Event(e) => {
+                    if e.warning {
+                        Tone::Warning
+                    } else {
+                        Tone::Neutral
+                    }
+                }
+                ObjectData::Service(_) | ObjectData::Meta => Tone::Neutral,
+                _ => class_tone(o.status_class()),
+            };
+            Cell::Pill(o.status_text(), tone)
+        }
+        C::Ready => match &o.data {
+            ObjectData::Pod(p) => plain(format!("{}/{}", p.ready, p.total)),
+            ObjectData::Workload(w) => {
+                let tone = if w.ready < w.desired { Tone::Warning } else { Tone::Default };
+                Cell::Text(format!("{}/{}", w.ready, w.desired), tone)
+            }
+            _ => muted(String::new()),
+        },
+        C::Restarts => match &o.data {
+            ObjectData::Pod(p) => {
+                Cell::Text(p.restarts.to_string(), if p.restarts > 2 { Tone::Warning } else { Tone::Default })
+            }
+            _ => muted(String::new()),
+        },
+        C::Cpu | C::Memory => {
+            let kind = if col == C::Cpu { GaugeKind::Cpu } else { GaugeKind::Memory };
+            match &o.data {
+                ObjectData::Pod(p) => {
+                    let g = pod_usage(o, ctx).map(|u| {
+                        if kind == GaugeKind::Cpu {
+                            gauge(u.cpu_milli, p.requests.cpu_milli, p.limits.cpu_milli)
+                        } else {
+                            gauge(u.mem_bytes, p.requests.mem_bytes, p.limits.mem_bytes)
+                        }
+                    });
+                    Cell::Gauge(g, kind)
+                }
+                ObjectData::Node(n) => {
+                    let g = node_usage(o, ctx).map(|u| {
+                        if kind == GaugeKind::Cpu {
+                            gauge(u.cpu_milli, None, n.allocatable.cpu_milli)
+                        } else {
+                            gauge(u.mem_bytes, None, n.allocatable.mem_bytes)
+                        }
+                    });
+                    Cell::Gauge(g, kind)
+                }
+                _ => Cell::Gauge(None, kind),
+            }
+        }
+        C::UpToDate => wl(o, |w| w.up_to_date.to_string()),
+        C::Available => wl(o, |w| w.available.to_string()),
+        C::Desired => wl(o, |w| w.desired.to_string()),
+        C::Current => wl(o, |w| w.current.to_string()),
+        C::Completions => wl(o, |w| format!("{}/{}", w.succeeded, w.completions.unwrap_or(1))),
+        C::Duration => wl(o, |w| match (w.started, w.finished) {
+            (Some(s), Some(f)) => format_age(f - s),
+            (Some(s), None) => format_age(ctx.now - s),
+            _ => "–".into(),
+        }),
+        C::Schedule => match o.workload().and_then(|w| w.schedule.clone()) {
+            Some(s) => Cell::Name(s),
+            None => muted(String::new()),
+        },
+        C::Active => wl(o, |w| w.active.to_string()),
+        C::LastSchedule => muted(o.workload().map(|w| age_since(w.last_schedule, ctx.now)).unwrap_or_default()),
+        C::Roles => muted(o.node().map(|n| if n.roles.is_empty() { "<none>".into() } else { n.roles.join(",") }).unwrap_or_default()),
+        C::Version => muted(o.node().map(|n| n.version.clone()).unwrap_or_default()),
+        C::InternalIp => match o.node().and_then(|n| n.internal_ip.clone()) {
+            Some(ip) => Cell::Name(ip),
+            None => muted("–".into()),
+        },
+        C::Type => match &o.data {
+            ObjectData::Service(s) => plain(s.type_.clone()),
+            _ => muted(String::new()),
+        },
+        C::ClusterIp => match &o.data {
+            ObjectData::Service(s) => Cell::Name(s.cluster_ip.clone().unwrap_or_else(|| "None".into())),
+            _ => muted(String::new()),
+        },
+        C::ExternalIp => match &o.data {
+            ObjectData::Service(s) => muted(s.external.clone().unwrap_or_else(|| "–".into())),
+            _ => muted(String::new()),
+        },
+        C::Ports => match &o.data {
+            ObjectData::Service(s) => Cell::Name(s.ports.clone()),
+            _ => muted(String::new()),
+        },
+        C::Class => match &o.data {
+            ObjectData::Ingress(i) => muted(i.class.clone().unwrap_or_else(|| "–".into())),
+            _ => muted(String::new()),
+        },
+        C::Hosts => match &o.data {
+            ObjectData::Ingress(i) => Cell::Name(if i.hosts.is_empty() { "*".into() } else { i.hosts.join(", ") }),
+            _ => muted(String::new()),
+        },
+        C::Address => match &o.data {
+            ObjectData::Ingress(i) => muted(i.address.clone().unwrap_or_else(|| "–".into())),
+            _ => muted(String::new()),
+        },
+        C::Reason => match o.event() {
+            Some(e) => plain(e.reason.clone()),
+            None => muted(String::new()),
+        },
+        C::Object => match o.event() {
+            Some(e) => Cell::Name(format!("{}/{}", e.involved_kind.to_lowercase(), e.involved_name)),
+            None => muted(String::new()),
+        },
+        C::Message => match &o.data {
+            ObjectData::Event(e) => plain(e.message.clone()),
+            ObjectData::Flux(f) => muted(f.message.clone().unwrap_or_default()),
+            _ => muted(String::new()),
+        },
+        C::Count => match o.event() {
+            Some(e) => plain(e.count.to_string()),
+            None => muted(String::new()),
+        },
+        C::LastSeen => match o.event() {
+            Some(e) => muted(age_since(e.last_seen, ctx.now)),
+            None => muted(String::new()),
+        },
+        C::Node => match o.pod().and_then(|p| p.node.clone()) {
+            Some(n) => Cell::Name(n),
+            None => muted("–".into()),
+        },
+    }
+}
+
+fn wl(o: &Object, f: impl Fn(&crate::object::WorkloadInfo) -> String) -> Cell {
+    match o.workload() {
+        Some(w) => Cell::Text(f(w), Tone::Default),
+        None => Cell::Text(String::new(), Tone::Muted),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SortKey {
+    Num(i64),
+    Str(String),
+}
+
+fn sort_key(o: &Object, col: ColumnId, ctx: &CellContext<'_>) -> SortKey {
+    use ColumnId as C;
+    let num = |v: i64| SortKey::Num(v);
+    match col {
+        C::Cluster => SortKey::Str(o.key.cluster.to_string()),
+        C::Namespace => SortKey::Str(o.namespace().to_string()),
+        C::Name => SortKey::Str(o.name().to_string()),
+        // Newest last when ascending by age means oldest first: sort by -created.
+        C::Age => num(-o.created.unwrap_or(i64::MAX)),
+        C::Status => SortKey::Str(o.status_text()),
+        C::Restarts => num(o.pod().map(|p| p.restarts as i64).unwrap_or(0)),
+        C::Ready => match &o.data {
+            ObjectData::Pod(p) => num(p.ready as i64 * 1000 + p.total as i64),
+            ObjectData::Workload(w) => num(w.ready as i64 * 1000 + w.desired as i64),
+            _ => num(0),
+        },
+        C::Cpu => num(match &o.data {
+            ObjectData::Node(_) => node_usage(o, ctx).map(|u| u.cpu_milli as i64).unwrap_or(-1),
+            _ => pod_usage(o, ctx).map(|u| u.cpu_milli as i64).unwrap_or(-1),
+        }),
+        C::Memory => num(match &o.data {
+            ObjectData::Node(_) => node_usage(o, ctx).map(|u| u.mem_bytes as i64).unwrap_or(-1),
+            _ => pod_usage(o, ctx).map(|u| u.mem_bytes as i64).unwrap_or(-1),
+        }),
+        C::UpToDate => num(o.workload().map(|w| w.up_to_date as i64).unwrap_or(0)),
+        C::Available => num(o.workload().map(|w| w.available as i64).unwrap_or(0)),
+        C::Desired => num(o.workload().map(|w| w.desired as i64).unwrap_or(0)),
+        C::Current => num(o.workload().map(|w| w.current as i64).unwrap_or(0)),
+        C::Active => num(o.workload().map(|w| w.active as i64).unwrap_or(0)),
+        C::Count => num(o.event().map(|e| e.count as i64).unwrap_or(0)),
+        C::LastSeen => num(-o.event().and_then(|e| e.last_seen).unwrap_or(i64::MAX)),
+        C::LastSchedule => num(-o.workload().and_then(|w| w.last_schedule).unwrap_or(i64::MAX)),
+        C::Duration => num(o
+            .workload()
+            .and_then(|w| w.started.map(|s| w.finished.unwrap_or(ctx.now) - s))
+            .unwrap_or(-1)),
+        other => match cell(o, other, ctx) {
+            Cell::Text(s, _) | Cell::Pill(s, _) | Cell::Name(s) => SortKey::Str(s),
+            Cell::Cluster(c) => SortKey::Str(c.to_string()),
+            Cell::Gauge(..) => num(0),
+        },
+    }
+}
+
+/// A parsed text filter.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TextFilter {
+    terms: Vec<FilterTerm>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FilterTerm {
+    /// Free text: matches name, namespace, label keys or values (case-insensitive).
+    Contains(String),
+    /// `key=value` / `key!=value`. Keys: status, ns|namespace, cluster, node, name;
+    /// anything else is a label key.
+    Field { key: String, value: String, negate: bool },
+}
+
+impl TextFilter {
+    pub fn parse(input: &str) -> Self {
+        let mut terms = Vec::new();
+        for tok in input.split_whitespace() {
+            if let Some((k, v)) = tok.split_once("!=") {
+                terms.push(FilterTerm::Field { key: k.to_lowercase(), value: v.to_lowercase(), negate: true });
+            } else if let Some((k, v)) = tok.split_once('=') {
+                let v = v.trim_start_matches('=');
+                terms.push(FilterTerm::Field { key: k.to_lowercase(), value: v.to_lowercase(), negate: false });
+            } else {
+                terms.push(FilterTerm::Contains(tok.to_lowercase()));
+            }
+        }
+        Self { terms }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.terms.is_empty()
+    }
+
+    pub fn matches(&self, o: &Object) -> bool {
+        self.terms.iter().all(|t| match t {
+            FilterTerm::Contains(s) => {
+                contains_ci(o.name(), s)
+                    || contains_ci(o.namespace(), s)
+                    || o.labels.iter().any(|(k, v)| contains_ci(k, s) || contains_ci(v, s))
+                    || o.event().is_some_and(|e| contains_ci(&e.involved_name, s) || contains_ci(&e.reason, s))
+            }
+            FilterTerm::Field { key, value, negate } => {
+                let actual: Option<String> = match key.as_str() {
+                    "status" => Some(o.status_text()),
+                    "ns" | "namespace" => Some(o.namespace().to_string()),
+                    "cluster" => Some(o.key.cluster.to_string()),
+                    "node" => o.pod().and_then(|p| p.node.clone()),
+                    "name" => Some(o.name().to_string()),
+                    label => o.label(label).map(str::to_string),
+                };
+                let eq = actual.is_some_and(|a| a.to_lowercase() == *value);
+                eq != *negate
+            }
+        })
+    }
+}
+
+fn contains_ci(hay: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if hay.is_ascii() && needle_lower.is_ascii() {
+        let h = hay.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.len() > h.len() {
+            return false;
+        }
+        return h.windows(n.len()).any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b));
+    }
+    hay.to_lowercase().contains(needle_lower)
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableQuery {
+    pub kind: Kind,
+    pub clusters: Vec<ClusterId>,
+    /// `None` = all namespaces.
+    pub namespace: Option<String>,
+    pub text: String,
+    pub tab: StatusTab,
+    pub sort: Option<(ColumnId, bool)>,
+}
+
+impl TableQuery {
+    pub fn new(kind: Kind, clusters: Vec<ClusterId>) -> Self {
+        Self { kind, clusters, namespace: None, text: String::new(), tab: StatusTab::All, sort: None }
+    }
+}
+
+/// Result of a query: the visible rows plus counts per tab.
+#[derive(Clone, Debug, Default)]
+pub struct TableView {
+    pub rows: Vec<Arc<Object>>,
+    pub total: usize,
+    pub tab_counts: [usize; 4],
+    pub namespaces: Vec<String>,
+}
+
+pub fn run_query(
+    objects: Vec<Arc<Object>>,
+    query: &TableQuery,
+    ctx: &CellContext<'_>,
+) -> TableView {
+    let filter = TextFilter::parse(&query.text);
+    let total = objects.len();
+    let mut namespaces = BTreeSet::new();
+    let mut tab_counts = [0usize; 4];
+    let mut rows: Vec<Arc<Object>> = Vec::with_capacity(objects.len());
+    for o in objects {
+        if let Some(ns) = &o.key.namespace {
+            if !namespaces.contains(&**ns) {
+                namespaces.insert(ns.to_string());
+            }
+        }
+        if let Some(ns) = &query.namespace {
+            if o.namespace() != ns {
+                continue;
+            }
+        }
+        if !filter.is_empty() && !filter.matches(&o) {
+            continue;
+        }
+        let class = o.status_class();
+        for (i, tab) in StatusTab::ALL.iter().enumerate() {
+            if tab.matches(class) {
+                tab_counts[i] += 1;
+            }
+        }
+        if query.tab.matches(class) {
+            rows.push(o);
+        }
+    }
+
+    let default_order = |a: &Arc<Object>, b: &Arc<Object>| -> Ordering {
+        a.key.cluster
+            .cmp(&b.key.cluster)
+            .then_with(|| a.key.namespace.cmp(&b.key.namespace))
+            .then_with(|| a.key.name.cmp(&b.key.name))
+    };
+    match query.sort {
+        Some((col, desc)) => {
+            let mut keyed: Vec<(SortKey, Arc<Object>)> =
+                rows.into_iter().map(|o| (sort_key(&o, col, ctx), o)).collect();
+            keyed.sort_by(|(ka, a), (kb, b)| {
+                let ord = ka.cmp(kb);
+                let ord = if desc { ord.reverse() } else { ord };
+                ord.then_with(|| default_order(a, b))
+            });
+            rows = keyed.into_iter().map(|(_, o)| o).collect();
+        }
+        None => {
+            if query.kind == Kind::Event {
+                rows.sort_by(|a, b| {
+                    let la = a.event().and_then(|e| e.last_seen).unwrap_or(0);
+                    let lb = b.event().and_then(|e| e.last_seen).unwrap_or(0);
+                    lb.cmp(&la).then_with(|| default_order(a, b))
+                });
+            } else {
+                rows.sort_by(default_order);
+            }
+        }
+    }
+    TableView { rows, total, tab_counts, namespaces: namespaces.into_iter().collect() }
+}
+
+/// Convenience: run a query directly against the store.
+pub fn query_store(store: &Store, query: &TableQuery, now: i64) -> TableView {
+    let objects = store.list(&query.clusters, query.kind);
+    let usage = if matches!(query.kind, Kind::Pod) { store.pod_usage_map(&query.clusters) } else { HashMap::new() };
+    let node_usage = if matches!(query.kind, Kind::Node) { store.node_usage_map(&query.clusters) } else { HashMap::new() };
+    let ctx = CellContext { now, usage: &usage, node_usage: &node_usage };
+    run_query(objects, query, &ctx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object::testutil::pod;
+
+    fn ctx_empty<'a>(
+        usage: &'a HashMap<(ClusterId, Arc<str>, Arc<str>), Usage>,
+        nodes: &'a HashMap<(ClusterId, Arc<str>), Usage>,
+    ) -> CellContext<'a> {
+        CellContext { now: 1_700_000_100, usage, node_usage: nodes }
+    }
+
+    fn sample() -> Vec<Arc<Object>> {
+        vec![
+            Arc::new(pod("prod-eu-1", "payments", "payment-api-x2k4q", "CrashLoopBackOff")),
+            Arc::new(pod("staging-eu", "payments", "payment-api-pl9zd", "CrashLoopBackOff")),
+            Arc::new(pod("prod-eu-1", "search", "indexer-0", "Running")),
+            Arc::new(pod("staging-eu", "checkout", "checkout-web-qq2hn", "Pending")),
+            Arc::new(pod("dev-k3s", "jobs", "nightly-report-4hbtx", "Completed")),
+        ]
+    }
+
+    #[test]
+    fn tabs_and_counts() {
+        let (u, n) = (HashMap::new(), HashMap::new());
+        let ctx = ctx_empty(&u, &n);
+        let mut q = TableQuery::new(Kind::Pod, vec![]);
+        let v = run_query(sample(), &q, &ctx);
+        assert_eq!(v.rows.len(), 5);
+        assert_eq!(v.tab_counts, [5, 2, 1, 1]);
+        q.tab = StatusTab::Problems;
+        let v = run_query(sample(), &q, &ctx);
+        assert_eq!(v.rows.len(), 2);
+        assert!(v.rows.iter().all(|r| r.status_text() == "CrashLoopBackOff"));
+    }
+
+    #[test]
+    fn namespace_and_text_filter() {
+        let (u, n) = (HashMap::new(), HashMap::new());
+        let ctx = ctx_empty(&u, &n);
+        let mut q = TableQuery::new(Kind::Pod, vec![]);
+        q.namespace = Some("payments".into());
+        assert_eq!(run_query(sample(), &q, &ctx).rows.len(), 2);
+        q.namespace = None;
+        q.text = "INDEXER".into();
+        assert_eq!(run_query(sample(), &q, &ctx).rows.len(), 1);
+        q.text = "status!=Running".into();
+        assert_eq!(run_query(sample(), &q, &ctx).rows.len(), 4);
+        q.text = "status=running ns=search".into();
+        assert_eq!(run_query(sample(), &q, &ctx).rows.len(), 1);
+        q.text = "cluster=staging-eu payment".into();
+        assert_eq!(run_query(sample(), &q, &ctx).rows.len(), 1);
+        // label key filter (testutil sets app=<first name segment>)
+        q.text = "app=payment".into();
+        assert_eq!(run_query(sample(), &q, &ctx).rows.len(), 2);
+    }
+
+    #[test]
+    fn namespaces_listed_before_filtering() {
+        let (u, n) = (HashMap::new(), HashMap::new());
+        let ctx = ctx_empty(&u, &n);
+        let mut q = TableQuery::new(Kind::Pod, vec![]);
+        q.namespace = Some("search".into());
+        let v = run_query(sample(), &q, &ctx);
+        assert_eq!(v.namespaces, vec!["checkout", "jobs", "payments", "search"]);
+    }
+
+    #[test]
+    fn default_sort_is_cluster_namespace_name() {
+        let (u, n) = (HashMap::new(), HashMap::new());
+        let ctx = ctx_empty(&u, &n);
+        let q = TableQuery::new(Kind::Pod, vec![]);
+        let v = run_query(sample(), &q, &ctx);
+        let names: Vec<_> = v.rows.iter().map(|r| r.key.cluster.to_string()).collect();
+        assert_eq!(names, vec!["dev-k3s", "prod-eu-1", "prod-eu-1", "staging-eu", "staging-eu"]);
+    }
+
+    #[test]
+    fn sort_by_name_desc_and_by_cpu() {
+        let mut usage = HashMap::new();
+        usage.insert(
+            (ClusterId::new("prod-eu-1"), Arc::from("search"), Arc::from("indexer-0")),
+            Usage { cpu_milli: 1900, mem_bytes: 1 },
+        );
+        usage.insert(
+            (ClusterId::new("prod-eu-1"), Arc::from("payments"), Arc::from("payment-api-x2k4q")),
+            Usage { cpu_milli: 12, mem_bytes: 1 },
+        );
+        let n = HashMap::new();
+        let ctx = ctx_empty(&usage, &n);
+        let mut q = TableQuery::new(Kind::Pod, vec![]);
+        q.sort = Some((ColumnId::Name, true));
+        let v = run_query(sample(), &q, &ctx);
+        assert_eq!(v.rows[0].name(), "payment-api-x2k4q");
+        assert_eq!(v.rows[4].name(), "checkout-web-qq2hn");
+
+        q.sort = Some((ColumnId::Cpu, true));
+        let v = run_query(sample(), &q, &ctx);
+        assert_eq!(v.rows[0].name(), "indexer-0");
+        assert_eq!(v.rows[1].name(), "payment-api-x2k4q");
+    }
+
+    #[test]
+    fn gauge_cell_without_metrics_is_dash() {
+        let (u, n) = (HashMap::new(), HashMap::new());
+        let ctx = ctx_empty(&u, &n);
+        let o = pod("a", "ns", "p", "Running");
+        assert_eq!(cell(&o, ColumnId::Cpu, &ctx), Cell::Gauge(None, GaugeKind::Cpu));
+    }
+
+    #[test]
+    fn every_kind_has_cluster_column_first() {
+        for k in Kind::ALL {
+            assert_eq!(columns(k)[0], ColumnId::Cluster, "{k:?}");
+        }
+    }
+}

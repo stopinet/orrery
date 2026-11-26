@@ -1,0 +1,10 @@
+[package]
+name = "orrery-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Orrery domain types, shared resource store and view models"
+
+[dependencies]
+tokio = { workspace = true, features = ["sync"] }
+nucleo-matcher.workspace = true

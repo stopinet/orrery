@@ -1,0 +1,500 @@
+//! The shared resource store.
+//!
+//! Watchers of every cluster write here; views read from here. Writes bump a global
+//! revision published on a `tokio::sync::watch` channel. A watch channel coalesces
+//! bursts for free: the UI wakes once, then compares per-bucket revisions to see which
+//! views need rebuilding.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Instant;
+
+use tokio::sync::watch;
+
+use crate::cluster::ClusterId;
+use crate::kind::Kind;
+use crate::object::{Object, ObjectKey};
+
+type NameKey = (Option<Arc<str>>, Arc<str>);
+
+#[derive(Default)]
+struct Bucket {
+    rev: u64,
+    synced: bool,
+    error: Option<String>,
+    objects: HashMap<NameKey, Arc<Object>>,
+}
+
+/// Current CPU (millicores) and memory (bytes) usage from metrics.k8s.io.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub cpu_milli: u64,
+    pub mem_bytes: u64,
+}
+
+#[derive(Default)]
+struct ClusterMetrics {
+    /// (namespace, pod) -> per container usage summed.
+    pods: HashMap<(Arc<str>, Arc<str>), Usage>,
+    /// (namespace, pod) -> container name -> usage.
+    containers: HashMap<(Arc<str>, Arc<str>), Vec<(String, Usage)>>,
+    nodes: HashMap<Arc<str>, Usage>,
+    rev: u64,
+}
+
+/// Bucket status for one (cluster, kind).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BucketStatus {
+    pub synced: bool,
+    pub error: Option<String>,
+    pub count: usize,
+}
+
+pub struct Store {
+    buckets: RwLock<HashMap<(ClusterId, Kind), Bucket>>,
+    metrics: RwLock<HashMap<ClusterId, ClusterMetrics>>,
+    counter: AtomicU64,
+    tx: watch::Sender<u64>,
+    started: Instant,
+    last_write_ms: AtomicU64,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Store {
+    pub fn new() -> Self {
+        let (tx, _) = watch::channel(0);
+        Self {
+            buckets: RwLock::new(HashMap::new()),
+            metrics: RwLock::new(HashMap::new()),
+            counter: AtomicU64::new(0),
+            tx,
+            started: Instant::now(),
+            last_write_ms: AtomicU64::new(0),
+        }
+    }
+
+    /// Receives the global revision after every write.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.tx.subscribe()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.counter.load(Ordering::Acquire)
+    }
+
+    /// Milliseconds since the store was created at which the last write happened.
+    pub fn last_write_ms(&self) -> u64 {
+        self.last_write_ms.load(Ordering::Relaxed)
+    }
+
+    pub fn elapsed_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    fn bump(&self) -> u64 {
+        let rev = self.counter.fetch_add(1, Ordering::AcqRel) + 1;
+        self.last_write_ms.store(self.elapsed_ms(), Ordering::Relaxed);
+        self.tx.send_replace(rev);
+        rev
+    }
+
+    fn next_rev(&self) -> u64 {
+        self.counter.load(Ordering::Acquire) + 1
+    }
+
+    /// Replaces the whole bucket (initial list or re-list after a watch restart).
+    pub fn replace_all(&self, cluster: &ClusterId, kind: Kind, objects: Vec<Object>) {
+        let rev = self.next_rev();
+        {
+            let mut buckets = self.buckets.write().unwrap();
+            let bucket = buckets.entry((cluster.clone(), kind)).or_default();
+            bucket.objects = objects
+                .into_iter()
+                .map(|o| ((o.key.namespace.clone(), o.key.name.clone()), Arc::new(o)))
+                .collect();
+            bucket.synced = true;
+            bucket.error = None;
+            bucket.rev = rev;
+        }
+        self.bump();
+    }
+
+    pub fn upsert(&self, object: Object) {
+        let rev = self.next_rev();
+        {
+            let mut buckets = self.buckets.write().unwrap();
+            let bucket = buckets.entry((object.key.cluster.clone(), object.key.kind)).or_default();
+            bucket.objects.insert(
+                (object.key.namespace.clone(), object.key.name.clone()),
+                Arc::new(object),
+            );
+            bucket.rev = rev;
+        }
+        self.bump();
+    }
+
+    /// Applies many upserts/removals under one lock and one notification.
+    pub fn apply_batch(&self, upserts: Vec<Object>, removals: Vec<ObjectKey>) {
+        if upserts.is_empty() && removals.is_empty() {
+            return;
+        }
+        let rev = self.next_rev();
+        {
+            let mut buckets = self.buckets.write().unwrap();
+            for object in upserts {
+                let bucket =
+                    buckets.entry((object.key.cluster.clone(), object.key.kind)).or_default();
+                bucket.objects.insert(
+                    (object.key.namespace.clone(), object.key.name.clone()),
+                    Arc::new(object),
+                );
+                bucket.rev = rev;
+            }
+            for key in removals {
+                if let Some(bucket) = buckets.get_mut(&(key.cluster.clone(), key.kind)) {
+                    bucket.objects.remove(&(key.namespace.clone(), key.name.clone()));
+                    bucket.rev = rev;
+                }
+            }
+        }
+        self.bump();
+    }
+
+    pub fn remove(&self, key: &ObjectKey) {
+        let rev = self.next_rev();
+        let removed = {
+            let mut buckets = self.buckets.write().unwrap();
+            match buckets.get_mut(&(key.cluster.clone(), key.kind)) {
+                Some(bucket) => {
+                    let removed =
+                        bucket.objects.remove(&(key.namespace.clone(), key.name.clone())).is_some();
+                    if removed {
+                        bucket.rev = rev;
+                    }
+                    removed
+                }
+                None => false,
+            }
+        };
+        if removed {
+            self.bump();
+        }
+    }
+
+    /// Records a watch error on a bucket without dropping its data.
+    pub fn set_error(&self, cluster: &ClusterId, kind: Kind, error: Option<String>) {
+        let rev = self.next_rev();
+        {
+            let mut buckets = self.buckets.write().unwrap();
+            let bucket = buckets.entry((cluster.clone(), kind)).or_default();
+            if bucket.error == error {
+                return;
+            }
+            bucket.error = error;
+            bucket.rev = rev;
+        }
+        self.bump();
+    }
+
+    /// Drops one bucket (watch stopped after being idle).
+    pub fn clear_bucket(&self, cluster: &ClusterId, kind: Kind) {
+        let removed = self.buckets.write().unwrap().remove(&(cluster.clone(), kind)).is_some();
+        if removed {
+            self.bump();
+        }
+    }
+
+    /// Drops everything known about a cluster.
+    pub fn clear_cluster(&self, cluster: &ClusterId) {
+        self.buckets.write().unwrap().retain(|(c, _), _| c != cluster);
+        self.metrics.write().unwrap().remove(cluster);
+        self.bump();
+    }
+
+    pub fn get(&self, key: &ObjectKey) -> Option<Arc<Object>> {
+        let buckets = self.buckets.read().unwrap();
+        buckets
+            .get(&(key.cluster.clone(), key.kind))
+            .and_then(|b| b.objects.get(&(key.namespace.clone(), key.name.clone())))
+            .cloned()
+    }
+
+    /// All objects of `kind` in the given clusters.
+    pub fn list(&self, clusters: &[ClusterId], kind: Kind) -> Vec<Arc<Object>> {
+        let buckets = self.buckets.read().unwrap();
+        let mut out = Vec::new();
+        for cluster in clusters {
+            if let Some(bucket) = buckets.get(&(cluster.clone(), kind)) {
+                out.extend(bucket.objects.values().cloned());
+            }
+        }
+        out
+    }
+
+    /// Visits objects without cloning the list.
+    pub fn for_each(&self, clusters: &[ClusterId], kind: Kind, mut f: impl FnMut(&Arc<Object>)) {
+        let buckets = self.buckets.read().unwrap();
+        for cluster in clusters {
+            if let Some(bucket) = buckets.get(&(cluster.clone(), kind)) {
+                bucket.objects.values().for_each(&mut f);
+            }
+        }
+    }
+
+    pub fn count(&self, cluster: &ClusterId, kind: Kind) -> usize {
+        self.buckets
+            .read()
+            .unwrap()
+            .get(&(cluster.clone(), kind))
+            .map(|b| b.objects.len())
+            .unwrap_or(0)
+    }
+
+    pub fn status(&self, cluster: &ClusterId, kind: Kind) -> Option<BucketStatus> {
+        self.buckets.read().unwrap().get(&(cluster.clone(), kind)).map(|b| BucketStatus {
+            synced: b.synced,
+            error: b.error.clone(),
+            count: b.objects.len(),
+        })
+    }
+
+    /// A value that changes whenever any bucket of `kind` in `clusters` changes
+    /// (including metrics for those clusters when `with_metrics`).
+    pub fn fingerprint(&self, clusters: &[ClusterId], kind: Kind, with_metrics: bool) -> u64 {
+        let mut fp: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |fp: &mut u64, v: u64| {
+            *fp ^= v;
+            *fp = fp.wrapping_mul(0x0000_0100_0000_01B3);
+        };
+        {
+            let buckets = self.buckets.read().unwrap();
+            for c in clusters {
+                match buckets.get(&(c.clone(), kind)) {
+                    Some(b) => mix(&mut fp, b.rev),
+                    None => mix(&mut fp, u64::MAX),
+                }
+            }
+        }
+        if with_metrics {
+            let metrics = self.metrics.read().unwrap();
+            for c in clusters {
+                mix(&mut fp, metrics.get(c).map(|m| m.rev).unwrap_or(0));
+            }
+        }
+        mix(&mut fp, clusters.len() as u64);
+        fp
+    }
+
+    // ---- metrics ----
+
+    pub fn set_pod_metrics(
+        &self,
+        cluster: &ClusterId,
+        containers: HashMap<(Arc<str>, Arc<str>), Vec<(String, Usage)>>,
+    ) {
+        let rev = self.next_rev();
+        {
+            let mut metrics = self.metrics.write().unwrap();
+            let m = metrics.entry(cluster.clone()).or_default();
+            m.pods = containers
+                .iter()
+                .map(|(k, v)| {
+                    let mut u = Usage::default();
+                    for (_, c) in v {
+                        u.cpu_milli += c.cpu_milli;
+                        u.mem_bytes += c.mem_bytes;
+                    }
+                    (k.clone(), u)
+                })
+                .collect();
+            m.containers = containers;
+            m.rev = rev;
+        }
+        self.bump();
+    }
+
+    pub fn set_node_metrics(&self, cluster: &ClusterId, nodes: HashMap<Arc<str>, Usage>) {
+        let rev = self.next_rev();
+        {
+            let mut metrics = self.metrics.write().unwrap();
+            let m = metrics.entry(cluster.clone()).or_default();
+            m.nodes = nodes;
+            m.rev = rev;
+        }
+        self.bump();
+    }
+
+    pub fn has_metrics(&self, cluster: &ClusterId) -> bool {
+        self.metrics.read().unwrap().get(cluster).is_some_and(|m| !m.pods.is_empty())
+    }
+
+    pub fn pod_usage(&self, cluster: &ClusterId, namespace: &str, name: &str) -> Option<Usage> {
+        let metrics = self.metrics.read().unwrap();
+        metrics.get(cluster)?.pods.get(&(Arc::from(namespace), Arc::from(name))).copied()
+    }
+
+    pub fn container_usage(
+        &self,
+        cluster: &ClusterId,
+        namespace: &str,
+        name: &str,
+    ) -> Vec<(String, Usage)> {
+        let metrics = self.metrics.read().unwrap();
+        metrics
+            .get(cluster)
+            .and_then(|m| m.containers.get(&(Arc::from(namespace), Arc::from(name))))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Sum of node usage for a cluster, if node metrics are known.
+    pub fn cluster_usage(&self, cluster: &ClusterId) -> Option<Usage> {
+        let metrics = self.metrics.read().unwrap();
+        let m = metrics.get(cluster)?;
+        if m.nodes.is_empty() {
+            return None;
+        }
+        let mut u = Usage::default();
+        for n in m.nodes.values() {
+            u.cpu_milli += n.cpu_milli;
+            u.mem_bytes += n.mem_bytes;
+        }
+        Some(u)
+    }
+
+    /// Snapshot of node usage for a set of clusters.
+    pub fn node_usage_map(&self, clusters: &[ClusterId]) -> HashMap<(ClusterId, Arc<str>), Usage> {
+        let metrics = self.metrics.read().unwrap();
+        let mut out = HashMap::new();
+        for c in clusters {
+            if let Some(m) = metrics.get(c) {
+                for (name, u) in &m.nodes {
+                    out.insert((c.clone(), name.clone()), *u);
+                }
+            }
+        }
+        out
+    }
+
+    /// Snapshot of pod usage for a set of clusters, for bulk table rendering.
+    pub fn pod_usage_map(
+        &self,
+        clusters: &[ClusterId],
+    ) -> HashMap<(ClusterId, Arc<str>, Arc<str>), Usage> {
+        let metrics = self.metrics.read().unwrap();
+        let mut out = HashMap::new();
+        for c in clusters {
+            if let Some(m) = metrics.get(c) {
+                for ((ns, name), u) in &m.pods {
+                    out.insert((c.clone(), ns.clone(), name.clone()), *u);
+                }
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::object::testutil::pod;
+
+    #[test]
+    fn upsert_list_remove() {
+        let store = Store::new();
+        let a = ClusterId::new("a");
+        let b = ClusterId::new("b");
+        store.upsert(pod("a", "ns1", "p1", "Running"));
+        store.upsert(pod("a", "ns1", "p2", "Running"));
+        store.upsert(pod("b", "ns1", "p1", "Pending"));
+        assert_eq!(store.list(&[a.clone()], Kind::Pod).len(), 2);
+        assert_eq!(store.list(&[a.clone(), b.clone()], Kind::Pod).len(), 3);
+        assert_eq!(store.list(&[b.clone()], Kind::Deployment).len(), 0);
+
+        // Same name in another cluster is a different key.
+        let key = ObjectKey::new(b.clone(), Kind::Pod, Some("ns1"), "p1");
+        assert_eq!(store.get(&key).unwrap().status_text(), "Pending");
+        store.remove(&key);
+        assert!(store.get(&key).is_none());
+        assert_eq!(store.count(&a, Kind::Pod), 2);
+    }
+
+    #[test]
+    fn upsert_replaces_same_key() {
+        let store = Store::new();
+        store.upsert(pod("a", "ns", "p", "Pending"));
+        store.upsert(pod("a", "ns", "p", "Running"));
+        let all = store.list(&[ClusterId::new("a")], Kind::Pod);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].status_text(), "Running");
+    }
+
+    #[test]
+    fn replace_all_resets_bucket() {
+        let store = Store::new();
+        let a = ClusterId::new("a");
+        store.upsert(pod("a", "ns", "old", "Running"));
+        store.replace_all(&a, Kind::Pod, vec![pod("a", "ns", "new", "Running")]);
+        let names: Vec<_> =
+            store.list(&[a.clone()], Kind::Pod).iter().map(|o| o.name().to_string()).collect();
+        assert_eq!(names, vec!["new"]);
+        assert!(store.status(&a, Kind::Pod).unwrap().synced);
+    }
+
+    #[test]
+    fn fingerprint_changes_only_for_affected_scope() {
+        let store = Store::new();
+        let a = ClusterId::new("a");
+        let b = ClusterId::new("b");
+        store.upsert(pod("a", "ns", "p", "Running"));
+        store.upsert(pod("b", "ns", "p", "Running"));
+        let fa = store.fingerprint(std::slice::from_ref(&a), Kind::Pod, false);
+        let fab = store.fingerprint(&[a.clone(), b.clone()], Kind::Pod, false);
+        store.upsert(pod("b", "ns", "q", "Running"));
+        assert_eq!(fa, store.fingerprint(std::slice::from_ref(&a), Kind::Pod, false));
+        assert_ne!(fab, store.fingerprint(&[a, b], Kind::Pod, false));
+    }
+
+    #[test]
+    fn notifies_subscribers() {
+        let store = Store::new();
+        let mut rx = store.subscribe();
+        let before = *rx.borrow_and_update();
+        store.upsert(pod("a", "ns", "p", "Running"));
+        assert!(rx.has_changed().unwrap());
+        assert!(*rx.borrow_and_update() > before);
+    }
+
+    #[test]
+    fn clear_cluster_only_drops_that_cluster() {
+        let store = Store::new();
+        store.upsert(pod("a", "ns", "p", "Running"));
+        store.upsert(pod("b", "ns", "p", "Running"));
+        store.clear_cluster(&ClusterId::new("a"));
+        assert_eq!(store.count(&ClusterId::new("a"), Kind::Pod), 0);
+        assert_eq!(store.count(&ClusterId::new("b"), Kind::Pod), 1);
+    }
+
+    #[test]
+    fn metrics_sum_per_pod() {
+        let store = Store::new();
+        let a = ClusterId::new("a");
+        let mut m = HashMap::new();
+        m.insert(
+            (Arc::from("ns"), Arc::from("p")),
+            vec![
+                ("app".to_string(), Usage { cpu_milli: 10, mem_bytes: 100 }),
+                ("sidecar".to_string(), Usage { cpu_milli: 5, mem_bytes: 50 }),
+            ],
+        );
+        store.set_pod_metrics(&a, m);
+        assert_eq!(store.pod_usage(&a, "ns", "p"), Some(Usage { cpu_milli: 15, mem_bytes: 150 }));
+        assert!(store.has_metrics(&a));
+    }
+}

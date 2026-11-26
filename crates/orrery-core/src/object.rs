@@ -1,0 +1,528 @@
+//! Compact, per-kind summaries of Kubernetes objects.
+//!
+//! Watchers convert full API objects into these summaries so the shared store stays
+//! small (10k pods is a few MB) and views never parse JSON. The full object is fetched
+//! on demand for the YAML tab.
+
+use std::sync::Arc;
+
+use crate::cluster::ClusterId;
+use crate::kind::Kind;
+
+/// Store key: `(cluster, kind, namespace, name)`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ObjectKey {
+    pub cluster: ClusterId,
+    pub kind: Kind,
+    pub namespace: Option<Arc<str>>,
+    pub name: Arc<str>,
+}
+
+impl ObjectKey {
+    pub fn new(cluster: ClusterId, kind: Kind, namespace: Option<&str>, name: &str) -> Self {
+        Self { cluster, kind, namespace: namespace.map(Arc::from), name: Arc::from(name) }
+    }
+
+    pub fn namespace(&self) -> &str {
+        self.namespace.as_deref().unwrap_or("")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerRef {
+    pub kind: String,
+    pub name: String,
+    pub uid: String,
+    pub controller: bool,
+}
+
+/// CPU in millicores and memory in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Resources {
+    pub cpu_milli: Option<u64>,
+    pub mem_bytes: Option<u64>,
+}
+
+impl Resources {
+    /// Adds per-container values; a pod-level value is only known if every container
+    /// sets it (otherwise it is `None`, matching how the scheduler sees it for limits).
+    pub fn sum<'a>(items: impl IntoIterator<Item = &'a Resources>) -> Resources {
+        let mut cpu = Some(0u64);
+        let mut mem = Some(0u64);
+        let mut any = false;
+        for r in items {
+            any = true;
+            cpu = cpu.zip(r.cpu_milli).map(|(a, b)| a + b);
+            mem = mem.zip(r.mem_bytes).map(|(a, b)| a + b);
+        }
+        if !any {
+            return Resources::default();
+        }
+        Resources { cpu_milli: cpu, mem_bytes: mem }
+    }
+
+    /// Like [`Resources::sum`] but treats missing values as zero, returning `None`
+    /// only when no container sets the value. Used for requests.
+    pub fn sum_partial<'a>(items: impl IntoIterator<Item = &'a Resources>) -> Resources {
+        let mut out = Resources::default();
+        for r in items {
+            if let Some(c) = r.cpu_milli {
+                *out.cpu_milli.get_or_insert(0) += c;
+            }
+            if let Some(m) = r.mem_bytes {
+                *out.mem_bytes.get_or_insert(0) += m;
+            }
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContainerState {
+    Running { started_at: Option<i64> },
+    Waiting { reason: String, message: Option<String> },
+    Terminated { exit_code: i32, reason: String, finished_at: Option<i64> },
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerInfo {
+    pub name: String,
+    pub image: String,
+    pub init: bool,
+    pub ready: bool,
+    pub restarts: u32,
+    pub state: ContainerState,
+    /// Exit code and reason of the previous instance, if it terminated.
+    pub last_terminated: Option<(i32, String)>,
+    pub requests: Resources,
+    pub limits: Resources,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PodPhase {
+    Pending,
+    Running,
+    Succeeded,
+    Failed,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PodInfo {
+    pub phase: PodPhase,
+    /// kubectl-style status (`Running`, `CrashLoopBackOff`, `OOMKilled`, `Completed`, ...).
+    pub status: Arc<str>,
+    pub ready: u16,
+    pub total: u16,
+    pub restarts: u32,
+    pub node: Option<String>,
+    pub pod_ip: Option<String>,
+    pub qos: Option<String>,
+    pub containers: Vec<ContainerInfo>,
+    pub requests: Resources,
+    pub limits: Resources,
+    pub deleting: bool,
+    /// Last state of some container was OOMKilled.
+    pub oom_killed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct WorkloadInfo {
+    pub desired: u32,
+    pub ready: u32,
+    pub current: u32,
+    pub up_to_date: u32,
+    pub available: u32,
+    pub images: Vec<String>,
+    /// For Jobs: succeeded / failed / active, completions target.
+    pub succeeded: u32,
+    pub failed: u32,
+    pub active: u32,
+    pub completions: Option<u32>,
+    pub finished: Option<i64>,
+    pub started: Option<i64>,
+    /// For Jobs: `Complete` or `Failed` condition set.
+    pub complete: bool,
+    pub job_failed: bool,
+    /// For CronJobs.
+    pub schedule: Option<String>,
+    pub suspend: bool,
+    pub last_schedule: Option<i64>,
+    /// Pod template requests summed per pod (for capacity views).
+    pub selector: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct NodeInfo {
+    pub ready: bool,
+    pub unschedulable: bool,
+    pub roles: Vec<String>,
+    pub version: String,
+    pub internal_ip: Option<String>,
+    pub allocatable: Resources,
+    pub capacity: Resources,
+    pub os_image: String,
+    /// Reason / message of the Ready condition when not ready.
+    pub not_ready_reason: Option<String>,
+    pub ready_transition: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct EventInfo {
+    pub warning: bool,
+    pub reason: String,
+    pub message: String,
+    pub involved_kind: String,
+    pub involved_name: String,
+    pub involved_namespace: Option<String>,
+    pub count: u32,
+    pub last_seen: Option<i64>,
+    pub source: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ServiceInfo {
+    pub type_: String,
+    pub cluster_ip: Option<String>,
+    pub external: Option<String>,
+    pub ports: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct IngressInfo {
+    pub class: Option<String>,
+    pub hosts: Vec<String>,
+    pub address: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct FluxInfo {
+    pub ready: Option<bool>,
+    pub reason: Option<String>,
+    pub message: Option<String>,
+    pub suspended: bool,
+    pub revision: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObjectData {
+    Pod(PodInfo),
+    Workload(WorkloadInfo),
+    Node(NodeInfo),
+    Event(EventInfo),
+    Service(ServiceInfo),
+    Ingress(IngressInfo),
+    Namespace { phase: String },
+    /// ConfigMaps and Secrets are watched metadata-only.
+    Meta,
+    Flux(FluxInfo),
+}
+
+/// Coarse status buckets used by the status tabs and the health page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StatusClass {
+    Ok,
+    Problem,
+    Pending,
+    Completed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Object {
+    pub key: ObjectKey,
+    pub uid: String,
+    pub resource_version: String,
+    /// Creation timestamp, unix seconds.
+    pub created: Option<i64>,
+    pub labels: Vec<(String, String)>,
+    pub owners: Vec<OwnerRef>,
+    pub data: ObjectData,
+}
+
+impl Object {
+    pub fn name(&self) -> &str {
+        &self.key.name
+    }
+
+    pub fn namespace(&self) -> &str {
+        self.key.namespace()
+    }
+
+    pub fn pod(&self) -> Option<&PodInfo> {
+        match &self.data {
+            ObjectData::Pod(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub fn workload(&self) -> Option<&WorkloadInfo> {
+        match &self.data {
+            ObjectData::Workload(w) => Some(w),
+            _ => None,
+        }
+    }
+
+    pub fn node(&self) -> Option<&NodeInfo> {
+        match &self.data {
+            ObjectData::Node(n) => Some(n),
+            _ => None,
+        }
+    }
+
+    pub fn event(&self) -> Option<&EventInfo> {
+        match &self.data {
+            ObjectData::Event(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    pub fn controller(&self) -> Option<&OwnerRef> {
+        self.owners.iter().find(|o| o.controller).or(self.owners.first())
+    }
+
+    pub fn label(&self, key: &str) -> Option<&str> {
+        self.labels.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    /// Text for the Status column.
+    pub fn status_text(&self) -> String {
+        match &self.data {
+            ObjectData::Pod(p) => {
+                if p.deleting {
+                    "Terminating".into()
+                } else {
+                    p.status.to_string()
+                }
+            }
+            ObjectData::Workload(w) => match self.key.kind {
+                Kind::Job => {
+                    if w.complete {
+                        "Complete".into()
+                    } else if w.job_failed {
+                        "Failed".into()
+                    } else if w.active > 0 {
+                        "Running".into()
+                    } else {
+                        "Pending".into()
+                    }
+                }
+                Kind::CronJob => {
+                    if w.suspend {
+                        "Suspended".into()
+                    } else if w.active > 0 {
+                        "Active".into()
+                    } else {
+                        "Scheduled".into()
+                    }
+                }
+                _ => {
+                    if w.desired == 0 {
+                        "Scaled to 0".into()
+                    } else if w.ready >= w.desired && w.up_to_date >= w.desired {
+                        "Ready".into()
+                    } else if w.ready == 0 {
+                        "Unavailable".into()
+                    } else if w.up_to_date < w.desired {
+                        "Progressing".into()
+                    } else {
+                        "Degraded".into()
+                    }
+                }
+            },
+            ObjectData::Node(n) => {
+                let mut s = if n.ready { "Ready".to_string() } else { "NotReady".to_string() };
+                if n.unschedulable {
+                    s.push_str(", SchedulingDisabled");
+                }
+                s
+            }
+            ObjectData::Event(e) => if e.warning { "Warning" } else { "Normal" }.into(),
+            ObjectData::Service(s) => s.type_.clone(),
+            ObjectData::Ingress(_) => "Ready".into(),
+            ObjectData::Namespace { phase } => phase.clone(),
+            ObjectData::Meta => String::new(),
+            ObjectData::Flux(f) => {
+                if f.suspended {
+                    "Suspended".into()
+                } else {
+                    match f.ready {
+                        Some(true) => "Ready".into(),
+                        Some(false) => f.reason.clone().unwrap_or_else(|| "Failed".into()),
+                        None => "Reconciling".into(),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Bucket for the status tabs (All / Problems / Pending / Completed).
+    pub fn status_class(&self) -> StatusClass {
+        match &self.data {
+            ObjectData::Pod(p) => pod_status_class(p),
+            ObjectData::Workload(w) => match self.key.kind {
+                Kind::Job => {
+                    if w.complete {
+                        StatusClass::Completed
+                    } else if w.job_failed {
+                        StatusClass::Problem
+                    } else if w.active == 0 {
+                        StatusClass::Pending
+                    } else {
+                        StatusClass::Ok
+                    }
+                }
+                Kind::CronJob => StatusClass::Ok,
+                _ => {
+                    if w.desired == 0 || (w.ready >= w.desired && w.up_to_date >= w.desired) {
+                        StatusClass::Ok
+                    } else if w.ready < w.desired && w.up_to_date >= w.desired && w.ready > 0 {
+                        StatusClass::Pending
+                    } else if w.up_to_date < w.desired && w.ready > 0 {
+                        StatusClass::Pending
+                    } else {
+                        StatusClass::Problem
+                    }
+                }
+            },
+            ObjectData::Node(n) => {
+                if n.ready {
+                    StatusClass::Ok
+                } else {
+                    StatusClass::Problem
+                }
+            }
+            ObjectData::Event(e) => {
+                if e.warning {
+                    StatusClass::Problem
+                } else {
+                    StatusClass::Ok
+                }
+            }
+            ObjectData::Flux(f) => match (f.suspended, f.ready) {
+                (true, _) => StatusClass::Ok,
+                (_, Some(true)) => StatusClass::Ok,
+                (_, Some(false)) => StatusClass::Problem,
+                (_, None) => StatusClass::Pending,
+            },
+            ObjectData::Namespace { phase } if phase == "Terminating" => StatusClass::Pending,
+            _ => StatusClass::Ok,
+        }
+    }
+}
+
+/// Classifies a pod for tabs and the health page.
+pub fn pod_status_class(p: &PodInfo) -> StatusClass {
+    match p.phase {
+        PodPhase::Succeeded => StatusClass::Completed,
+        PodPhase::Failed => {
+            if &*p.status == "Completed" {
+                StatusClass::Completed
+            } else {
+                StatusClass::Problem
+            }
+        }
+        PodPhase::Pending => {
+            if is_problem_reason(&p.status) {
+                StatusClass::Problem
+            } else {
+                StatusClass::Pending
+            }
+        }
+        PodPhase::Running => {
+            if p.deleting || (p.ready >= p.total && !is_problem_reason(&p.status)) {
+                StatusClass::Ok
+            } else {
+                StatusClass::Problem
+            }
+        }
+        PodPhase::Unknown => StatusClass::Problem,
+    }
+}
+
+/// Container waiting / terminated reasons that mean something is broken.
+pub fn is_problem_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "CrashLoopBackOff"
+            | "Error"
+            | "OOMKilled"
+            | "ImagePullBackOff"
+            | "ErrImagePull"
+            | "InvalidImageName"
+            | "CreateContainerConfigError"
+            | "CreateContainerError"
+            | "RunContainerError"
+            | "ContainerCannotRun"
+            | "Evicted"
+            | "Unknown"
+            | "NotReady"
+    ) || reason.starts_with("Init:Error")
+        || reason.starts_with("Init:CrashLoopBackOff")
+        || reason.starts_with("Init:ImagePull")
+        || reason.starts_with("Init:ErrImagePull")
+}
+
+#[cfg(test)]
+pub(crate) mod testutil {
+    use super::*;
+
+    pub fn pod(cluster: &str, ns: &str, name: &str, status: &str) -> Object {
+        let (phase, ready) = match status {
+            "Running" => (PodPhase::Running, 1),
+            "Pending" | "ContainerCreating" => (PodPhase::Pending, 0),
+            "Completed" => (PodPhase::Succeeded, 0),
+            "CrashLoopBackOff" | "OOMKilled" | "Error" => (PodPhase::Running, 0),
+            _ => (PodPhase::Unknown, 0),
+        };
+        Object {
+            key: ObjectKey::new(ClusterId::new(cluster), Kind::Pod, Some(ns), name),
+            uid: format!("uid-{cluster}-{ns}-{name}"),
+            resource_version: "1".into(),
+            created: Some(1_700_000_000),
+            labels: vec![("app".into(), name.split('-').next().unwrap_or(name).into())],
+            owners: vec![],
+            data: ObjectData::Pod(PodInfo {
+                phase,
+                status: Arc::from(status),
+                ready,
+                total: 1,
+                restarts: 0,
+                node: Some("node-1".into()),
+                pod_ip: None,
+                qos: None,
+                containers: vec![],
+                requests: Resources::default(),
+                limits: Resources::default(),
+                deleting: false,
+                oom_killed: status == "OOMKilled",
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testutil::pod;
+    use super::*;
+
+    #[test]
+    fn pod_classes() {
+        assert_eq!(pod("c", "ns", "a", "Running").status_class(), StatusClass::Ok);
+        assert_eq!(pod("c", "ns", "a", "CrashLoopBackOff").status_class(), StatusClass::Problem);
+        assert_eq!(pod("c", "ns", "a", "Pending").status_class(), StatusClass::Pending);
+        assert_eq!(pod("c", "ns", "a", "Completed").status_class(), StatusClass::Completed);
+    }
+
+    #[test]
+    fn resource_sums() {
+        let a = Resources { cpu_milli: Some(100), mem_bytes: Some(10) };
+        let b = Resources { cpu_milli: None, mem_bytes: Some(5) };
+        assert_eq!(Resources::sum([&a, &b]), Resources { cpu_milli: None, mem_bytes: Some(15) });
+        assert_eq!(
+            Resources::sum_partial([&a, &b]),
+            Resources { cpu_milli: Some(100), mem_bytes: Some(15) }
+        );
+        assert_eq!(Resources::sum(std::iter::empty()), Resources::default());
+    }
+}

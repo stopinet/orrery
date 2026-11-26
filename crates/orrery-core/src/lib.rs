@@ -1,0 +1,22 @@
+//! Orrery domain types, the shared resource store and UI-agnostic view models.
+//!
+//! This crate has no UI and no kube-rs dependency: `orrery-kube` converts API objects
+//! into [`object::Object`] summaries and writes them into the [`store::Store`];
+//! `orrery-app` reads the store through the view models here.
+
+pub mod cluster;
+pub mod gauge;
+pub mod health;
+pub mod kind;
+pub mod logs;
+pub mod object;
+pub mod quantity;
+pub mod search;
+pub mod store;
+pub mod time;
+pub mod view;
+
+pub use cluster::{ClusterId, ClusterInfo, SessionState};
+pub use kind::{Gvk, Kind};
+pub use object::{Object, ObjectData, ObjectKey};
+pub use store::Store;

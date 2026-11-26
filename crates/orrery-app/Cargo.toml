@@ -1,0 +1,17 @@
+[package]
+name = "orrery-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Orrery desktop application (GPUI / gpui-kit UI)"
+
+[[bin]]
+name = "orrery"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit.workspace = true
+orrery-core.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

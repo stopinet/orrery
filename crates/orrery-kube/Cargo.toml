@@ -1,0 +1,10 @@
+[package]
+name = "orrery-kube"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kube.workspace = true
+k8s-openapi.workspace = true
+tokio.workspace = true
