@@ -41,6 +41,12 @@ pub struct LogLine {
 }
 
 impl LogLine {
+    /// The message without a leading level word that is shown in its own column
+    /// (`ERROR dial tcp ...` -> `dial tcp ...`).
+    pub fn message(&self) -> &str {
+        strip_level_prefix(&self.text)
+    }
+
     /// `HH:MM:SS.mmm` from the RFC 3339 timestamp.
     pub fn short_time(&self) -> &str {
         match &self.timestamp {
@@ -93,6 +99,30 @@ pub fn detect_level(text: &str) -> LogLevel {
     }
 }
 
+/// Removes a leading `INFO`/`WARN`/`ERROR`/... token (optionally bracketed or
+/// followed by `:`).
+pub fn strip_level_prefix(text: &str) -> &str {
+    const WORDS: [&str; 8] = [
+        "ERROR", "WARNING", "WARN", "INFO", "DEBUG", "TRACE", "FATAL", "CRITICAL",
+    ];
+    let t = text.trim_start();
+    let (inner, rest_from) = if let Some(r) = t.strip_prefix('[') {
+        match r.find(']') {
+            Some(end) => (&r[..end], end + 2),
+            None => return text,
+        }
+    } else {
+        let end = t.find([' ', ':']).unwrap_or(t.len());
+        (&t[..end], end)
+    };
+    if WORDS.iter().any(|w| inner.eq_ignore_ascii_case(w)) {
+        let rest = &t[rest_from.min(t.len())..];
+        rest.trim_start_matches(':').trim_start()
+    } else {
+        text
+    }
+}
+
 /// Splits `2026-11-26T10:41:02.114123Z message` (kubectl `--timestamps`) into parts.
 pub fn split_timestamp(line: &str) -> (Option<&str>, &str) {
     if let Some((ts, rest)) = line.split_once(' ') {
@@ -101,6 +131,17 @@ pub fn split_timestamp(line: &str) -> (Option<&str>, &str) {
         }
     }
     (None, line)
+}
+
+/// Sortable key for RFC 3339 timestamps whose fractional seconds may have been
+/// trimmed (`05.1Z` vs `05.15Z`): pads the fraction to nine digits.
+pub fn time_key(ts: &str) -> String {
+    let (main, zone) = match ts.find(['Z', '+']) {
+        Some(i) => (&ts[..i], &ts[i..]),
+        None => (ts, ""),
+    };
+    let (secs, frac) = main.split_once('.').unwrap_or((main, ""));
+    format!("{secs}.{frac:0<9}{zone}")
 }
 
 struct Ring {
@@ -171,6 +212,24 @@ impl LogBuffer {
         let n = ring.lines.len() as u64;
         ring.lines.clear();
         self.evicted.fetch_add(n, Ordering::AcqRel);
+    }
+
+    /// Re-orders retained lines by timestamp (stable) and renumbers them. Used
+    /// once after the initial tails of several merged streams have arrived.
+    pub fn sort_by_time(&self) {
+        let mut ring = self.ring.lock().unwrap();
+        let first = ring.lines.front().map(|l| l.seq).unwrap_or(0);
+        let mut v: Vec<LogLine> = ring.lines.drain(..).collect();
+        v.sort_by_cached_key(|l| {
+            (
+                l.timestamp.as_deref().map(time_key).unwrap_or_default(),
+                l.seq,
+            )
+        });
+        for (i, l) in v.iter_mut().enumerate() {
+            l.seq = first + i as u64;
+        }
+        ring.lines = v.into();
     }
 
     /// Copies lines with sequence numbers in `range` (clamped to what is retained).
@@ -253,6 +312,45 @@ mod tests {
         assert_eq!(detect_level("WARN postgres not ready"), LogLevel::Warn);
         assert_eq!(detect_level("INFO GET /healthz 200"), LogLevel::Info);
         assert_eq!(detect_level("hello"), LogLevel::Other);
+    }
+
+    #[test]
+    fn sorts_merged_streams_by_time() {
+        let buf = LogBuffer::new(100);
+        buf.push_lines(
+            0,
+            [
+                "2026-01-01T00:00:05.15Z a2".into(),
+                "2026-01-01T00:00:06Z a3".into(),
+            ],
+        );
+        buf.push_lines(
+            1,
+            [
+                "2026-01-01T00:00:05.1Z b1".into(),
+                "2026-01-01T00:00:05.2Z b2".into(),
+            ],
+        );
+        buf.sort_by_time();
+        let texts: Vec<_> = buf.range(0..10).into_iter().map(|l| l.text).collect();
+        assert_eq!(texts, vec!["b1", "a2", "b2", "a3"]);
+        assert_eq!(
+            buf.range(0..10).iter().map(|l| l.seq).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3]
+        );
+        assert!(time_key("2026-01-01T00:00:05.1Z") < time_key("2026-01-01T00:00:05.15Z"));
+    }
+
+    #[test]
+    fn level_prefix() {
+        assert_eq!(
+            strip_level_prefix("ERROR dial tcp: refused"),
+            "dial tcp: refused"
+        );
+        assert_eq!(strip_level_prefix("[WARN] slow"), "slow");
+        assert_eq!(strip_level_prefix("info: ok"), "ok");
+        assert_eq!(strip_level_prefix("GET /healthz"), "GET /healthz");
+        assert_eq!(strip_level_prefix("INFO"), "");
     }
 
     #[test]

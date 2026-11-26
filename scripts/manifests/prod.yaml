@@ -15,7 +15,8 @@ spec:
       containers:
       - name: payment-api
         image: busybox:1.37
-        command: ["sh", "-c", "i=0; while true; do i=$((i+1)); echo \"INFO POST /v1/charges 201 $((RANDOM%60))ms\"; if [ $((i%40)) -eq 0 ]; then echo \"ERROR upstream timeout after 5000ms\"; fi; sleep 1; done"]
+        stdin: true
+        command: ["sh", "-c", "i=0; while true; do i=$((i+1)); echo \"INFO POST /v1/charges 201 $((RANDOM%60))ms\"; if [ $((i%40)) -eq 0 ]; then echo \"ERROR upstream timeout after 5000ms\"; fi; read -t 1 _; done"]
         resources:
           requests: {cpu: 20m, memory: 16Mi}
           limits: {cpu: 200m, memory: 64Mi}
@@ -39,7 +40,8 @@ spec:
       containers:
       - name: worker
         image: busybox:1.37
-        command: ["sh", "-c", "echo 'INFO worker starting'; sleep 4; echo 'ERROR panic: nil pointer dereference'; exit 2"]
+        stdin: true
+        command: ["sh", "-c", "echo 'INFO worker starting'; read -t 4 _; echo 'ERROR panic: nil pointer dereference'; exit 2"]
         resources:
           requests: {cpu: 10m, memory: 16Mi}
           limits: {cpu: 100m, memory: 32Mi}

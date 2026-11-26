@@ -1,4 +1,6 @@
 # Sample workloads for kind-orrery-dev.
+# Commands use shell builtins only (kind's preloaded busybox has no sleep/head);
+# `read -t N` with `stdin: true` stands in for `sleep N`.
 apiVersion: v1
 kind: Namespace
 metadata: {name: payments}
@@ -32,7 +34,8 @@ spec:
       containers:
       - name: web
         image: busybox:1.37
-        command: ["sh", "-c", "i=0; while true; do i=$((i+1)); echo \"INFO GET /v1/charges/$i 200 $((RANDOM%50))ms\"; if [ $((i%20)) -eq 0 ]; then echo \"WARN slow upstream ledger-db latency=$((RANDOM%900))ms\"; fi; if [ $((i%57)) -eq 0 ]; then echo \"ERROR payment declined: card_expired id=$i\"; fi; sleep 0.5; done"]
+        stdin: true
+        command: ["sh", "-c", "i=0; while true; do i=$((i+1)); echo \"INFO GET /v1/charges/$i 200 $((RANDOM%50))ms\"; if [ $((i%20)) -eq 0 ]; then echo \"WARN slow upstream ledger-db latency=$((RANDOM%900))ms\"; fi; if [ $((i%57)) -eq 0 ]; then echo \"ERROR payment declined: card_expired id=$i\"; fi; read -t 0.5 _; done"]
         resources:
           requests: {cpu: 20m, memory: 16Mi}
           limits: {cpu: 200m, memory: 64Mi}
@@ -57,7 +60,8 @@ spec:
       containers:
       - name: payment-api
         image: busybox:1.37
-        command: ["sh", "-c", "echo 'INFO starting payment-api version=2.14.0'; echo 'INFO connecting to postgres host=ledger-db.payments.svc port=5432'; sleep 2; echo 'WARN postgres not ready, retrying (1/3)'; sleep 1; echo 'ERROR dial tcp 10.0.7.23:5432: connect: connection refused'; echo 'ERROR fatal: could not initialise ledger store'; exit 1"]
+        stdin: true
+        command: ["sh", "-c", "echo 'INFO starting payment-api version=2.14.0'; echo 'INFO connecting to postgres host=ledger-db.payments.svc port=5432'; read -t 2 _; echo 'WARN postgres not ready, retrying (1/3)'; read -t 1 _; echo 'ERROR dial tcp 10.0.7.23:5432: connect: connection refused'; echo 'ERROR fatal: could not initialise ledger store'; exit 1"]
         resources:
           requests: {cpu: 50m, memory: 32Mi}
           limits: {cpu: 250m, memory: 64Mi}
@@ -76,7 +80,8 @@ spec:
       containers:
       - name: indexer
         image: busybox:1.37
-        command: ["sh", "-c", "head -c 58m /dev/zero > /cache/blob; echo 'INFO index loaded into memory'; while true; do sleep 30; echo 'INFO indexed 1200 documents'; done"]
+        stdin: true
+        command: ["sh", "-c", "s=$(printf %1048576s x); i=0; while [ $i -lt 58 ]; do printf %s \"$s\" >> /cache/blob; i=$((i+1)); done; echo 'INFO index loaded into memory'; while true; do read -t 30 _; echo 'INFO indexed 1200 documents'; done"]
         resources:
           requests: {cpu: 10m, memory: 32Mi}
           limits: {cpu: 100m, memory: 64Mi}
@@ -98,7 +103,8 @@ spec:
       containers:
       - name: builder
         image: busybox:1.37
-        command: ["sh", "-c", "echo 'INFO building report'; sleep 5; head -c 200m /dev/zero > /cache/blob; sleep 3600"]
+        stdin: true
+        command: ["sh", "-c", "echo 'INFO building report'; read -t 5 _; s=$(printf %1048576s x); i=0; while [ $i -lt 200 ]; do printf %s \"$s\" >> /cache/blob; i=$((i+1)); done; read -t 3600 _"]
         resources:
           requests: {cpu: 10m, memory: 32Mi}
           limits: {cpu: 100m, memory: 48Mi}
@@ -120,7 +126,8 @@ spec:
       containers:
       - name: web
         image: busybox:1.37
-        command: ["sleep", "3600"]
+        stdin: true
+        command: ["sh", "-c", "while true; do read -t 3600 _; done"]
         resources:
           requests: {cpu: "64", memory: 64Mi}
 ---
@@ -135,7 +142,8 @@ spec:
       containers:
       - name: agent
         image: busybox:1.37
-        command: ["sh", "-c", "while true; do echo \"INFO scraped node metrics\"; sleep 10; done"]
+        stdin: true
+        command: ["sh", "-c", "while true; do echo \"INFO scraped node metrics\"; read -t 10 _; done"]
         resources:
           requests: {cpu: 100m, memory: 16Mi}
 ---
@@ -149,6 +157,7 @@ spec:
       containers:
       - name: report
         image: busybox:1.37
+        stdin: true
         command: ["sh", "-c", "echo 'INFO report generated'; exit 0"]
 ---
 apiVersion: batch/v1
@@ -164,6 +173,7 @@ spec:
           containers:
           - name: cleanup
             image: busybox:1.37
+            stdin: true
             command: ["sh", "-c", "echo 'INFO cleaned up 3 files'"]
 ---
 apiVersion: v1

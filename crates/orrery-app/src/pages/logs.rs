@@ -47,6 +47,9 @@ pub struct LogsPanel {
     matches: Vec<u64>,
     scanned_to: u64,
     shown: usize,
+    /// When the current session started; merged tails are re-sorted once.
+    started: std::time::Instant,
+    sorted: bool,
     list: ListState,
     _poll: Task<()>,
     _subs: Vec<Subscription>,
@@ -128,6 +131,8 @@ impl LogsPanel {
             matches: Vec::new(),
             scanned_to: 0,
             shown: 0,
+            started: std::time::Instant::now(),
+            sorted: false,
             list,
             _poll: poll,
             _subs: subs,
@@ -189,6 +194,8 @@ impl LogsPanel {
         self.matches.clear();
         self.scanned_to = 0;
         self.shown = 0;
+        self.started = std::time::Instant::now();
+        self.sorted = false;
         self.list.reset(0);
         if self.follow {
             self.list.set_follow_mode(FollowMode::Tail);
@@ -215,6 +222,15 @@ impl LogsPanel {
         let Some(buf) = self.buffer.clone() else {
             return;
         };
+        let multi = self.session.as_ref().is_some_and(|s| s.sources.len() > 1);
+        if multi && !self.sorted && self.started.elapsed() > Duration::from_millis(1500) {
+            // Initial tails of several pods arrive in batches; order them by time once.
+            self.sorted = true;
+            buf.sort_by_time();
+            self.base_seq = buf.first_seq();
+            self.rebuild(cx);
+            return;
+        }
         let pushed = buf.pushed();
         if self.query.is_empty() {
             // Drop evicted lines from the front, append new ones at the end.
@@ -279,6 +295,7 @@ impl LogsPanel {
         let error = line.level == LogLevel::Error;
         h_flex()
             .id(("log", ix))
+            .w_full()
             .items_start()
             .gap(px(12.))
             .px(px(14.))
@@ -318,7 +335,7 @@ impl LogsPanel {
                     .when(!self.wrap, |d| {
                         d.whitespace_nowrap().overflow_hidden().text_ellipsis()
                     })
-                    .child(line.text),
+                    .child(line.message().to_string()),
             )
             .into_any_element()
     }
