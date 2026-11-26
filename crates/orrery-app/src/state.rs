@@ -76,7 +76,9 @@ impl AppState {
         // Cluster info changes.
         let mut info_rx = self.manager.subscribe_clusters();
         let info_task = cx.spawn(async move |this, cx| {
-            while info_rx.changed().await.is_ok() {
+            // Refresh once right away: anything that changed between the initial
+            // read in `new` and this subscription would otherwise be missed.
+            loop {
                 let ok = this.update(cx, |s, cx| {
                     s.clusters = s.manager.clusters();
                     if !s.all_settled && s.clusters.iter().all(|c| c.state != orrery_core::SessionState::Connecting) {
@@ -87,7 +89,7 @@ impl AppState {
                     s.refresh_flux(cx);
                     cx.notify();
                 });
-                if ok.is_err() {
+                if ok.is_err() || info_rx.changed().await.is_err() {
                     break;
                 }
             }

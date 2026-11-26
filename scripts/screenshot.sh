@@ -11,7 +11,7 @@ if ! pgrep -f "Xvfb $DISPLAY_NUM" >/dev/null; then
   sleep 1
 fi
 BIN=${ORRERY_BIN:-target/debug/orrery}
-DISPLAY=$DISPLAY_NUM "$BIN" >"${OUT%.png}.log" 2>&1 &
+DISPLAY=$DISPLAY_NUM "$BIN" >"${ORRERY_LOG:-${OUT%.png}.log}" 2>&1 &
 PID=$!
 sleep "$WAIT"
 for keys in "$@"; do

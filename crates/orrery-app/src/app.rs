@@ -21,6 +21,7 @@ pub struct OrreryApp {
     page: Option<(Page, AnyView)>,
     focus: FocusHandle,
     palette: Option<(Entity<Palette>, Subscription)>,
+    frame_stats: Option<FrameStats>,
     _observe: Subscription,
 }
 
@@ -36,6 +37,7 @@ impl OrreryApp {
             page: None,
             focus,
             palette: None,
+            frame_stats: std::env::var_os("ORRERY_FRAME_STATS").map(|_| FrameStats::default()),
             _observe,
         }
     }
@@ -92,8 +94,42 @@ impl OrreryApp {
     }
 }
 
+/// Frame-interval statistics (`ORRERY_FRAME_STATS=1`): keeps the window
+/// rendering continuously and logs p50/p95/p99/max every 240 frames.
+#[derive(Default)]
+struct FrameStats {
+    last: Option<std::time::Instant>,
+    samples: Vec<f32>,
+}
+
+impl FrameStats {
+    fn tick(&mut self) {
+        let now = std::time::Instant::now();
+        if let Some(last) = self.last.replace(now) {
+            self.samples.push((now - last).as_secs_f32() * 1000.0);
+        }
+        if self.samples.len() >= 240 {
+            let mut v = std::mem::take(&mut self.samples);
+            v.sort_by(f32::total_cmp);
+            let p = |q: f32| v[((v.len() as f32 - 1.0) * q) as usize];
+            tracing::info!(
+                target: "orrery::perf",
+                "frame interval ms: p50 {:.1} p95 {:.1} p99 {:.1} max {:.1}",
+                p(0.5),
+                p(0.95),
+                p(0.99),
+                v[v.len() - 1]
+            );
+        }
+    }
+}
+
 impl Render for OrreryApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(stats) = &mut self.frame_stats {
+            stats.tick();
+            window.request_animation_frame();
+        }
         let page = self.ensure_page(window, cx);
         self.state.update(cx, |s, _| s.note_first_frame());
         h_flex()

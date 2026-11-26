@@ -23,6 +23,8 @@ pub struct ClusterManager {
     shared: Arc<Shared>,
     sessions: Vec<Arc<ClusterSession>>,
     kubeconfig: KubeconfigSet,
+    /// Performance harness cluster (`ORRERY_SYNTHETIC_PODS`).
+    synthetic: Option<ClusterInfo>,
 }
 
 impl ClusterManager {
@@ -39,7 +41,13 @@ impl ClusterManager {
             .enable_all()
             .build()
             .expect("tokio runtime");
-        let names: Vec<&str> = set.contexts.iter().map(|c| c.name.as_str()).collect();
+        let synthetic_pods: Option<usize> = std::env::var("ORRERY_SYNTHETIC_PODS")
+            .ok()
+            .and_then(|v| v.parse().ok());
+        let mut names: Vec<&str> = set.contexts.iter().map(|c| c.name.as_str()).collect();
+        if synthetic_pods.is_some() {
+            names.push(crate::synthetic::NAME);
+        }
         orrery_core::cluster::assign_colors(&names);
         let (info_tx, _) = watch::channel(0);
         let shared = Arc::new(Shared {
@@ -75,11 +83,13 @@ impl ClusterManager {
                 }
             }
         });
+        let synthetic = synthetic_pods.map(|n| crate::synthetic::populate(&shared.store, n));
         Arc::new(Self {
             runtime,
             shared,
             sessions,
             kubeconfig: set,
+            synthetic,
         })
     }
 
@@ -93,7 +103,9 @@ impl ClusterManager {
     }
 
     pub fn clusters(&self) -> Vec<ClusterInfo> {
-        self.sessions.iter().map(|s| s.info()).collect()
+        let mut out: Vec<ClusterInfo> = self.sessions.iter().map(|s| s.info()).collect();
+        out.extend(self.synthetic.clone());
+        out
     }
 
     pub fn current_context(&self) -> Option<String> {

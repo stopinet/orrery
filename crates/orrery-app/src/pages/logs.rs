@@ -50,6 +50,8 @@ pub struct LogsPanel {
     /// When the current session started; merged tails are re-sorted once.
     started: std::time::Instant,
     sorted: bool,
+    /// (window start, lines pushed at start, poll time spent) for rate logging.
+    rate: (std::time::Instant, u64, Duration),
     list: ListState,
     _poll: Task<()>,
     _subs: Vec<Subscription>,
@@ -133,6 +135,7 @@ impl LogsPanel {
             shown: 0,
             started: std::time::Instant::now(),
             sorted: false,
+            rate: (std::time::Instant::now(), 0, Duration::ZERO),
             list,
             _poll: poll,
             _subs: subs,
@@ -213,6 +216,24 @@ impl LogsPanel {
     }
 
     fn poll(&mut self, cx: &mut Context<Self>) {
+        let t0 = std::time::Instant::now();
+        self.poll_inner(cx);
+        self.rate.2 += t0.elapsed();
+        if self.rate.0.elapsed() >= Duration::from_secs(5) {
+            let pushed = self.buffer.as_ref().map(|b| b.pushed()).unwrap_or(0);
+            let secs = self.rate.0.elapsed().as_secs_f64();
+            tracing::debug!(
+                target: "orrery::perf",
+                "logs: {:.0} lines/s received, poll cost {:.2} ms/s, {} rows in list",
+                pushed.saturating_sub(self.rate.1) as f64 / secs,
+                self.rate.2.as_secs_f64() * 1000.0 / secs,
+                self.shown
+            );
+            self.rate = (std::time::Instant::now(), pushed, Duration::ZERO);
+        }
+    }
+
+    fn poll_inner(&mut self, cx: &mut Context<Self>) {
         if self.session.is_none() {
             if self.pod_object(cx).is_some() {
                 self.restart(cx);

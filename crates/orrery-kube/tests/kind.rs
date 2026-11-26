@@ -1,0 +1,308 @@
+//! Integration tests against the kind clusters from `scripts/dev-cluster.sh`.
+//!
+//! They are ignored by default; run them with
+//!
+//! ```sh
+//! scripts/dev-cluster.sh up
+//! cargo test -p orrery-kube --test kind -- --ignored --test-threads=1
+//! ```
+//!
+//! Context names can be overridden with `ORRERY_DEV_CONTEXT` / `ORRERY_PROD_CONTEXT`.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use k8s_openapi::api::core::v1::ConfigMap;
+use kube::api::{Api, DeleteParams, ObjectMeta, PostParams};
+use orrery_core::{ClusterId, Kind, ObjectKey, SessionState};
+use orrery_kube::kubeconfig;
+use orrery_kube::{ClusterManager, LogRequest, LogSource};
+
+fn dev() -> ClusterId {
+    ClusterId::new(std::env::var("ORRERY_DEV_CONTEXT").unwrap_or_else(|_| "kind-orrery-dev".into()))
+}
+
+fn prod() -> ClusterId {
+    ClusterId::new(
+        std::env::var("ORRERY_PROD_CONTEXT").unwrap_or_else(|_| "kind-orrery-prod".into()),
+    )
+}
+
+fn wait_for(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if f() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("timed out after {timeout:?} waiting for {what}");
+}
+
+fn manager() -> Arc<ClusterManager> {
+    let m = ClusterManager::start();
+    for id in [dev(), prod()] {
+        wait_for(&format!("{id} to be live"), Duration::from_secs(30), || {
+            m.clusters()
+                .iter()
+                .any(|c| c.id == id && c.state.is_usable())
+        });
+    }
+    m
+}
+
+#[test]
+#[ignore]
+fn sessions_become_live_with_discovery() {
+    let m = manager();
+    let clusters = m.clusters();
+    let d = clusters.iter().find(|c| c.id == dev()).unwrap();
+    let p = clusters.iter().find(|c| c.id == prod()).unwrap();
+    assert_eq!(d.state, SessionState::Live);
+    assert!(d.version.as_deref().unwrap_or("").starts_with('v'));
+    assert!(d.flux, "Flux CRDs from the dev manifests are discovered");
+    assert!(!p.flux, "the prod cluster has no Flux CRDs");
+    assert!(p.production, "contexts containing 'prod' are production");
+    assert!(!d.production);
+    // Hub counts arrive from the health loop.
+    wait_for("pod counts", Duration::from_secs(10), || {
+        m.clusters()
+            .iter()
+            .find(|c| c.id == dev())
+            .is_some_and(|c| c.pods.unwrap_or(0) > 5)
+    });
+}
+
+#[test]
+#[ignore]
+fn combined_pod_watch_shows_problem_pods() {
+    let m = manager();
+    let store = m.store();
+    m.watch(&[dev(), prod()], &[Kind::Pod]);
+    wait_for("pod buckets to sync", Duration::from_secs(20), || {
+        [dev(), prod()]
+            .iter()
+            .all(|c| store.status(c, Kind::Pod).is_some_and(|s| s.synced))
+    });
+    let pods = store.list(&[dev(), prod()], Kind::Pod);
+    let in_dev = pods.iter().filter(|p| p.key.cluster == dev()).count();
+    let in_prod = pods.iter().filter(|p| p.key.cluster == prod()).count();
+    assert!(in_dev > 0 && in_prod > 0, "both clusters contribute rows");
+
+    let crash = pods
+        .iter()
+        .find(|p| p.key.cluster == dev() && p.label("app") == Some("payment-api"))
+        .expect("crash-looping payment-api pod");
+    assert_eq!(
+        crash.status_class(),
+        orrery_core::object::StatusClass::Problem,
+        "{}",
+        crash.status_text()
+    );
+
+    let pending = pods
+        .iter()
+        .find(|p| p.label("app") == Some("checkout-web"))
+        .expect("pending pod");
+    assert_eq!(pending.status_text(), "Pending");
+
+    // Filtering and tabs through the core view model.
+    let mut q = orrery_core::view::TableQuery::new(Kind::Pod, vec![dev(), prod()]);
+    q.namespace = Some("payments".into());
+    q.tab = orrery_core::view::StatusTab::Problems;
+    let view = orrery_core::view::query_store(&store, &q, orrery_core::time::now_unix());
+    assert!(view.rows.iter().all(|r| r.namespace() == "payments"));
+    assert!(view.rows.len() >= 2, "a crash-looping pod in each cluster");
+}
+
+#[test]
+#[ignore]
+fn watch_event_reaches_store_quickly() {
+    let m = manager();
+    let store = m.store();
+    m.watch(&[dev()], &[Kind::ConfigMap]);
+    wait_for("configmap bucket", Duration::from_secs(20), || {
+        store
+            .status(&dev(), Kind::ConfigMap)
+            .is_some_and(|s| s.synced)
+    });
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let client = rt.block_on(async {
+        let kc = kubeconfig::load();
+        let opts = kube::config::KubeConfigOptions {
+            context: Some(dev().to_string()),
+            ..Default::default()
+        };
+        let cfg = kube::Config::from_custom_kubeconfig(kc.merged, &opts)
+            .await
+            .unwrap();
+        kube::Client::try_from(cfg).unwrap()
+    });
+    let api: Api<ConfigMap> = Api::namespaced(client, "default");
+    let mut samples = Vec::new();
+    for i in 0..5 {
+        let name = format!("orrery-latency-{}-{i}", std::process::id());
+        let cm = ConfigMap {
+            metadata: ObjectMeta {
+                name: Some(name.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let key = ObjectKey::new(dev(), Kind::ConfigMap, Some("default"), &name);
+        // Measured from the start of the write request: the watch event often
+        // arrives before the create response does.
+        let t0 = Instant::now();
+        rt.block_on(api.create(&PostParams::default(), &cm))
+            .unwrap();
+        wait_for("configmap in store", Duration::from_secs(5), || {
+            store.get(&key).is_some()
+        });
+        samples.push(t0.elapsed());
+        rt.block_on(api.delete(&name, &DeleteParams::default()))
+            .unwrap();
+        wait_for("configmap removed", Duration::from_secs(5), || {
+            store.get(&key).is_none()
+        });
+    }
+    samples.sort();
+    let median = samples[samples.len() / 2];
+    eprintln!("watch event -> store latency: {samples:?} (median {median:?})");
+    // The UI coalesces store changes to one frame (16 ms) on top of this.
+    assert!(
+        median < Duration::from_millis(84),
+        "median {median:?} exceeds the 100 ms budget"
+    );
+}
+
+#[test]
+#[ignore]
+fn logs_stream_from_running_pod() {
+    let m = manager();
+    let store = m.store();
+    m.watch(&[dev()], &[Kind::Pod]);
+    wait_for("pods", Duration::from_secs(20), || {
+        store.status(&dev(), Kind::Pod).is_some_and(|s| s.synced)
+    });
+    let web: Vec<_> = store
+        .list(&[dev()], Kind::Pod)
+        .into_iter()
+        .filter(|p| p.label("app") == Some("web") && p.status_text() == "Running")
+        .collect();
+    assert!(!web.is_empty(), "web pods running");
+    let session = m.open_logs(
+        &dev(),
+        LogRequest {
+            namespace: "payments".into(),
+            sources: web
+                .iter()
+                .map(|p| LogSource {
+                    pod: p.name().to_string(),
+                    container: "web".into(),
+                })
+                .collect(),
+            follow: true,
+            previous: false,
+            tail_lines: 20,
+        },
+    );
+    wait_for("log lines", Duration::from_secs(15), || {
+        session.buffer.pushed() >= 10
+    });
+    let lines = session.buffer.range(0..10);
+    assert!(
+        lines.iter().all(|l| l.timestamp.is_some()),
+        "timestamps are parsed"
+    );
+    assert!(lines.iter().any(|l| l.text.contains("/v1/charges")));
+    if web.len() > 1 {
+        wait_for(
+            "lines from several replicas",
+            Duration::from_secs(15),
+            || {
+                let all = session.buffer.range(0..u64::MAX);
+                all.iter()
+                    .map(|l| l.source)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    > 1
+            },
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn yaml_fetch_redacts_secrets() {
+    let m = manager();
+    let key = ObjectKey::new(dev(), Kind::Secret, Some("payments"), "payment-api-db");
+    let rx = m.fetch_object(&key);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let value = rt.block_on(rx).unwrap().expect("secret fetched");
+    assert_eq!(value["kind"], "Secret");
+    assert_eq!(value["data"]["password"], "••••••••");
+    let yaml = orrery_core::yaml::to_yaml(&value);
+    assert!(!yaml.contains("not-a-real-password"));
+    assert!(
+        !yaml.contains("bm90LWEtcmVhbC1wYXNzd29yZA"),
+        "base64 value must not leak"
+    );
+}
+
+#[test]
+#[ignore]
+fn broken_contexts_report_offline_and_auth_expired() {
+    // Reuse the dev cluster's server with a bad token, plus an unroutable server.
+    let kc = kubeconfig::load();
+    let server = kc
+        .contexts
+        .iter()
+        .find(|c| c.name == dev().as_str())
+        .expect("dev context")
+        .server
+        .clone();
+    let yaml = format!(
+        r#"
+apiVersion: v1
+kind: Config
+clusters:
+- name: offline
+  cluster: {{server: "https://10.255.255.1:6443", insecure-skip-tls-verify: true}}
+- name: expired
+  cluster: {{server: "{server}", insecure-skip-tls-verify: true}}
+contexts:
+- name: offline-ctx
+  context: {{cluster: offline, user: u}}
+- name: expired-ctx
+  context: {{cluster: expired, user: u}}
+users:
+- name: u
+  user: {{token: definitely-not-valid}}
+"#
+    );
+    let set = kubeconfig::from_yaml(&yaml, Path::new("inline")).unwrap();
+    let m = ClusterManager::start_with(set);
+    let state = |name: &str| {
+        m.clusters()
+            .into_iter()
+            .find(|c| c.id.as_str() == name)
+            .map(|c| c.state)
+    };
+    wait_for("auth expired", Duration::from_secs(20), || {
+        state("expired-ctx") == Some(SessionState::AuthExpired)
+    });
+    wait_for("offline", Duration::from_secs(30), || {
+        state("offline-ctx") == Some(SessionState::Offline)
+    });
+    let unavailable =
+        m.unavailable(&[ClusterId::new("offline-ctx"), ClusterId::new("expired-ctx")]);
+    assert_eq!(unavailable.len(), 2);
+}

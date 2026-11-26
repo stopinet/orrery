@@ -10,6 +10,7 @@ pub mod kubeconfig;
 pub mod logs;
 pub mod manager;
 pub mod session;
+pub mod synthetic;
 
 pub use logs::{LogRequest, LogSession, LogSource};
 pub use manager::ClusterManager;

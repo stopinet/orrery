@@ -232,6 +232,9 @@ pub struct ResourcesPage {
     fingerprint: u64,
     query_key: Option<QueryKey>,
     last_change_ms: u64,
+    /// Large tables rebuild at most every 100 ms; a deferred rebuild is pending.
+    last_rebuild: std::time::Instant,
+    deferred: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
@@ -301,6 +304,8 @@ impl ResourcesPage {
             fingerprint: 0,
             query_key: None,
             last_change_ms: 0,
+            last_rebuild: std::time::Instant::now(),
+            deferred: None,
             _subs: subs,
         };
         this.touch(cx);
@@ -339,6 +344,27 @@ impl ResourcesPage {
             });
             return;
         }
+        // Store churn on large tables: rebuild at most 10 times per second so
+        // watch bursts in a 10k-pod scope cannot take every frame.
+        let large = self.table.read(cx).delegate().view.total > 2000;
+        if !force && large && self.query_key.as_ref() == Some(&key) {
+            const MIN_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+            let since = self.last_rebuild.elapsed();
+            if since < MIN_INTERVAL {
+                if self.deferred.is_none() {
+                    let wait = MIN_INTERVAL - since;
+                    self.deferred = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(wait).await;
+                        let _ = this.update(cx, |p, cx| {
+                            p.deferred = None;
+                            p.refresh(false, cx);
+                        });
+                    }));
+                }
+                return;
+            }
+        }
+        self.last_rebuild = std::time::Instant::now();
         if fp != self.fingerprint {
             self.last_change_ms = self.store.last_write_ms();
         }

@@ -1,0 +1,174 @@
+# Orrery
+
+A native, multi-cluster Kubernetes desktop client written in Rust: GPUI through
+[gpui-kit](https://github.com/longbridge/gpui-kit) for a GPU-rendered UI,
+[kube-rs](https://kube.rs) for the cluster layer. This is **v0.1, the MVP**:
+read-only, every kubeconfig context as an independent live session, and one combined
+view across clusters.
+
+![Cluster hub](docs/screenshots/hub.png)
+
+| | |
+| --- | --- |
+| ![Pods across clusters](docs/screenshots/pods.png) | ![Health](docs/screenshots/health.png) |
+| ![Logs merged across replicas](docs/screenshots/logs-all-replicas.png) | ![Command palette](docs/screenshots/palette.png) |
+| ![Pod summary](docs/screenshots/pod-summary.png) | ![Read-only YAML](docs/screenshots/yaml.png) |
+
+## What's in v0.1
+
+- **Cluster hub**: one card per kubeconfig context with its colour, distribution,
+  server version, state (Connecting, Live, Degraded, Auth expired, Offline), node,
+  pod and warning counts, provider and a *Production · read-only* badge for contexts
+  whose name contains `prod`. Open, Retry or Sign in again.
+- **Sidebar** as in the design: back/forward, multi-select cluster switcher, search
+  (Ctrl/⌘K), collapsible groups with a guide line, GitOps group only when Flux CRDs
+  exist (red dot when a Flux object fails).
+- **Live tables** for Pods, Deployments, ReplicaSets, DaemonSets, StatefulSets, Jobs,
+  CronJobs, Nodes, Namespaces, Events, Services, Ingresses, ConfigMaps, Secrets and
+  Flux objects, across all selected clusters with a Cluster column. Namespace picker,
+  text filter (`payment`, `status!=Running`, `ns=payments`, `app=web`), status tabs
+  (All / Problems / Pending / Completed) and sorting on every column.
+- **CPU and memory bars** from metrics.k8s.io (polled every 15 s while pods or nodes
+  are visible): usage with a request tick and a limit tick; blue, yellow above the
+  request or at 80 % of the limit, red at 90 % of the limit; exact numbers on hover;
+  `–` without metrics.
+- **Object detail**: breadcrumb, status, Summary (containers with state and exit
+  codes, node, IP, owner, QoS, image, age, recent events), Events and a read-only,
+  tree-sitter highlighted YAML view (`managedFields` hidden by default, Secret
+  values never shown).
+- **Logs**: follow, container picker, previous instance, all replicas merged and
+  colour-coded per pod, search, wrap, error lines highlighted.
+- **Health**: per-cluster pod status, nodes ready, warning events (1 h), CPU/memory
+  used vs allocatable with a requested marker; pod status by namespace (by cluster or
+  combined); a "Needs attention" list ranked by severity.
+- **Command palette** (Ctrl+K / ⌘K): fuzzy search over resources in every connected
+  cluster plus commands; clusters that could not be searched are listed with the reason.
+
+Out of scope for v0.1 (designed for, not built): editing/applying YAML, exec, port
+forwarding, split panes, Helm, Flux detail views, the Tailscale / NetBird / Cloudflare
+providers, plugins.
+
+## Build and run
+
+Requirements: Rust 1.95+ (tested with 1.100). On Linux also:
+
+```bash
+sudo apt-get install -y libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libasound2-dev libvulkan1
+```
+
+```bash
+cargo run --release
+```
+
+Orrery reads `~/.kube/config`, or every file listed in `KUBECONFIG` (merged like
+kubectl). Exec credential plugins (aws, gcloud, kubelogin) run as they do for kubectl;
+Orrery never writes tokens to disk.
+
+Keyboard: Ctrl+K / ⌘K palette, Alt+←/→ or Ctrl/⌘+[ ] back and forward, Esc closes the palette.
+
+## Architecture
+
+```
+crates/
+  orrery-app      GPUI / gpui-kit views only (no kube-rs imports)
+  orrery-core     domain types, shared Store, view models (filter/sort, gauges, health, search, logs)
+  orrery-kube     ClusterManager + one ClusterSession per context: client, discovery,
+                  lazy watches, metrics poller, logs (kube-rs + tokio)
+  orrery-connect  ConnectionProvider trait + Direct provider
+```
+
+- Every context is an independent `ClusterSession` with its own kube-rs `Client`,
+  auth, TLS and `ConnectionProvider`; a slow or failing cluster only affects its own
+  state and rows.
+- Watchers write compact summaries into one `Store` keyed by
+  `(cluster, kind, namespace, name)`; views are scoped to a set of clusters, so the
+  single-cluster and combined views are the same code.
+- Watches are lazy: a view declares the kinds it shows; a watch stops after 5 minutes
+  without a visible view. ConfigMaps and Secrets use metadata-only watches.
+- Discovery runs per cluster (Flux CRD versions, metrics.k8s.io).
+- All I/O runs on a tokio runtime owned by `ClusterManager`. The UI awaits
+  runtime-agnostic watch channels on the GPUI executor and coalesces store changes
+  to one update per frame; it never awaits a network call.
+- kube-rs always takes its proxy from the session's `ConnectionProvider`
+  (`proxy_url()`); `Direct` returns none. Future providers only need to expose a
+  local SOCKS5 or HTTP proxy.
+
+See [PLAN.md](PLAN.md) for the plan, key types and measured results.
+
+## Development clusters
+
+`scripts/dev-cluster.sh` creates two kind clusters (`kind-orrery-dev`,
+`kind-orrery-prod`) with sample workloads: healthy deployments, a crash-looping
+deployment in each cluster, a pod near its memory limit, an OOM-killed pod, a pending
+pod, a job, a cron job, services, an ingress, config maps, a secret and Flux
+HelmReleases (one failed). It also installs metrics-server.
+
+```bash
+scripts/dev-cluster.sh up
+```
+
+```bash
+cargo run --release
+```
+
+Extras:
+
+- `scripts/dev-cluster.sh demo-kubeconfig` writes `scripts/.demo-kubeconfig.yaml`
+  with an offline and an auth-expired context;
+  run with `KUBECONFIG=~/.kube/config:scripts/.demo-kubeconfig.yaml`.
+- `scripts/dev-cluster.sh fake-metrics` serves metrics.k8s.io from the host
+  (`scripts/fake-metrics.py`) where metrics-server's image cannot be pulled.
+- `scripts/manifests/log-flood.yaml` produces ~5,000 log lines per second.
+- `scripts/screenshot.sh out.png [wait] [xdotool commands…]` renders the app under Xvfb.
+
+The script works on cgroup v1 hosts and without Docker Hub access (sample pods use
+the busybox kind preloads on every node).
+
+## Tests
+
+```bash
+cargo test --workspace
+```
+
+```bash
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+Unit tests cover the store, filtering and sorting, status tabs, gauge colour rules,
+quantities, health ranking, the log buffer, fuzzy search, YAML output, kubeconfig and
+context parsing (multiple files, merge order), object conversion and navigation.
+
+Integration tests run against the kind clusters (sessions and discovery, combined
+pod watch with problem pods, watch latency, log streaming across replicas, Secret
+redaction, offline and auth-expired contexts):
+
+```bash
+cargo test -p orrery-kube --test kind -- --ignored --test-threads=1
+```
+
+CI (`.github/workflows/ci.yml`) builds, lints and tests on Linux, macOS and Windows
+and runs the integration tests against kind on Linux.
+
+## Performance
+
+Measured on the development VM (4 vCPU, no GPU: Xvfb with Mesa lavapipe software
+Vulkan), release build. Numbers that depend on the renderer are marked.
+
+| Target | Result |
+| --- | --- |
+| Cold start to cluster list < 1 s | **134–157 ms** to the first frame with the cluster list; all clusters live at ~200 ms |
+| Idle memory, 1 cluster < 100 MB | Orrery's own memory: **42–53 MB** anonymous (heap 24 MB), **69 MB** private dirty. Total RSS is 185–200 MB here, of which ~90 MB is the software Vulkan stack (libLLVM 56 MB, lavapipe 7.5 MB, 27 MB shared framebuffers) and 42 MB mapped binary code. Not yet measured on GPU hardware. |
+| 10,000-row pods table without dropped frames | Query + sort of 10k pods: **10 ms**; filter / tab: 5–6 ms; palette search over 10k: 8 ms. Rebuilds of tables over 2,000 rows are throttled to 10/s. Scrolling 10k rows: frame intervals identical to idle (p50 48 ms, p99 ≤ 55 ms) — the software renderer caps this VM at ~20 fps, so 60/120 Hz needs verifying on GPU hardware. |
+| Logs at 5,000 lines/s without stalls | Followed a pod at **4,400–4,700 lines/s**: UI poll cost ~2 ms per second, 50,000-line ring buffer, frame intervals unchanged from idle. |
+| Watch event to screen < 100 ms | API write → watch → store: **median 3.6 ms** (5 samples, kind); the UI adds at most one 16 ms coalescing frame. |
+
+Reproduce: `ORRERY_SYNTHETIC_PODS=10000` adds a synthetic 10k-pod cluster,
+`ORRERY_FRAME_STATS=1` logs frame-interval percentiles, and
+`RUST_LOG=orrery::perf=debug` logs startup timings and log throughput.
+`cargo test --release -p orrery-kube --lib synthetic::tests::query_10k -- --ignored --nocapture`
+prints the query timings.
+
+## Licenses
+
+Apache-2.0. Bundled fonts: Inter and JetBrains Mono (SIL Open Font License, see
+`crates/orrery-app/assets/fonts`). Icons: Lucide via gpui-kit.

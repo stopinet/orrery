@@ -291,6 +291,10 @@ fn pod_reason(o: &Object) -> Option<(IssueKind, &'static str)> {
     if status == "CrashLoopBackOff" || status.ends_with("CrashLoopBackOff") {
         return Some((IssueKind::CrashLoop, "CrashLoopBackOff"));
     }
+    // Between back-offs a crash-looping container shows its last exit reason.
+    if (status == "Error" || status.starts_with("ExitCode:")) && p.restarts > 0 {
+        return Some((IssueKind::CrashLoop, "crash looping"));
+    }
     if status == "OOMKilled" || p.oom_killed {
         return Some((IssueKind::OomKilled, "OOMKilled"));
     }

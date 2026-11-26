@@ -1,0 +1,14 @@
+# Log load generator for performance testing: ~5,000 lines/s from one pod
+# (500 lines, then 0.1 s pause). Apply on demand:
+#   kubectl --context kind-orrery-dev apply -f scripts/manifests/log-flood.yaml
+# (replace the image with the node's preloaded busybox if Docker Hub is unreachable;
+#  dev-cluster.sh does this automatically for its own manifests)
+apiVersion: v1
+kind: Pod
+metadata: {name: log-flood, namespace: default, labels: {app: log-flood}}
+spec:
+  containers:
+  - name: flood
+    image: busybox:1.37
+    stdin: true
+    command: ["sh", "-c", "n=0; while true; do i=0; while [ $i -lt 500 ]; do n=$((n+1)); i=$((i+1)); if [ $((n%97)) -eq 0 ]; then echo \"ERROR request $n failed: upstream reset\"; else echo \"INFO request $n handled in $((n%40))ms path=/api/v1/items/$((n%1000))\"; fi; done; read -t 0.1 _; done"]

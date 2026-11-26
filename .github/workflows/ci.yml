@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feature/**"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-14, windows-2022]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libssl-dev libzstd-dev libasound2-dev libvulkan1
+      - name: Format
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test --workspace
+      - name: Release build
+        run: cargo build --release -p orrery-app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: orrery-${{ runner.os }}
+          path: |
+            target/release/orrery
+            target/release/orrery.exe
+          if-no-files-found: ignore
+
+  kind:
+    name: Integration tests (kind)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install kind
+        uses: helm/kind-action@v1
+        with:
+          install_only: true
+      - name: Create two kind clusters with sample workloads
+        run: scripts/dev-cluster.sh up
+      - name: Wait for sample workloads
+        run: |
+          kubectl --context kind-orrery-dev -n payments rollout status deployment/web --timeout=180s
+          kubectl --context kind-orrery-prod -n payments rollout status deployment/payment-api --timeout=180s
+      - name: Integration tests
+        run: cargo test -p orrery-kube --test kind -- --ignored --test-threads=1 --nocapture
