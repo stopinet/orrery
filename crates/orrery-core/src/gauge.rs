@@ -36,7 +36,11 @@ pub fn gauge(usage: u64, request: Option<u64>, limit: Option<u64>) -> Gauge {
         (None, None) => usage as f64 * 1.25,
     };
     let frac = |v: u64| -> f32 {
-        if scale <= 0.0 { 0.0 } else { ((v as f64 / scale).clamp(0.0, 1.0)) as f32 }
+        if scale <= 0.0 {
+            0.0
+        } else {
+            ((v as f64 / scale).clamp(0.0, 1.0)) as f32
+        }
     };
     Gauge {
         usage,

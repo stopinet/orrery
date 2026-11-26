@@ -3,8 +3,15 @@ name = "orrery-kube"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Orrery cluster layer: ClusterManager, sessions, watches, metrics and logs on kube-rs"
 
 [dependencies]
+orrery-core.workspace = true
+orrery-connect.workspace = true
 kube.workspace = true
 k8s-openapi.workspace = true
 tokio.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true

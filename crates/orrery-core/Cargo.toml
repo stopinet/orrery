@@ -8,3 +8,4 @@ description = "Orrery domain types, shared resource store and view models"
 [dependencies]
 tokio = { workspace = true, features = ["sync"] }
 nucleo-matcher.workspace = true
+serde_json.workspace = true

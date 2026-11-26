@@ -5203,6 +5203,7 @@ version = "0.1.0"
 dependencies = [
  "gpui-kit",
  "orrery-core",
+ "orrery-kube",
  "serde_json",
  "tracing",
  "tracing-subscriber",
@@ -5211,12 +5212,17 @@ dependencies = [
 [[package]]
 name = "orrery-connect"
 version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+ "tokio",
+]
 
 [[package]]
 name = "orrery-core"
 version = "0.1.0"
 dependencies = [
  "nucleo-matcher",
+ "serde_json",
  "tokio",
 ]
 
@@ -5224,9 +5230,15 @@ dependencies = [
 name = "orrery-kube"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "k8s-openapi",
  "kube",
+ "orrery-connect",
+ "orrery-core",
+ "serde",
+ "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

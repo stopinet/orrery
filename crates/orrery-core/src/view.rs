@@ -24,8 +24,12 @@ pub enum StatusTab {
 }
 
 impl StatusTab {
-    pub const ALL: [StatusTab; 4] =
-        [StatusTab::All, StatusTab::Problems, StatusTab::Pending, StatusTab::Completed];
+    pub const ALL: [StatusTab; 4] = [
+        StatusTab::All,
+        StatusTab::Problems,
+        StatusTab::Pending,
+        StatusTab::Completed,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -128,10 +132,13 @@ impl ColumnId {
     pub fn width(self) -> f32 {
         match self {
             ColumnId::Cluster => 150.,
-            ColumnId::Namespace => 130.,
-            ColumnId::Name => 300.,
+            ColumnId::Namespace => 120.,
+            ColumnId::Name => 250.,
             ColumnId::Status => 150.,
-            ColumnId::Cpu | ColumnId::Memory => 160.,
+            ColumnId::Ready => 64.,
+            ColumnId::Restarts => 76.,
+            ColumnId::Age => 64.,
+            ColumnId::Cpu | ColumnId::Memory => 150.,
             ColumnId::Message => 420.,
             ColumnId::Object => 260.,
             ColumnId::Hosts | ColumnId::Ports => 200.,
@@ -168,22 +175,45 @@ impl ColumnId {
 pub fn columns(kind: Kind) -> Vec<ColumnId> {
     use ColumnId::*;
     match kind {
-        Kind::Pod => vec![Cluster, Namespace, Name, Status, Ready, Restarts, Cpu, Memory, Age],
-        Kind::Deployment => vec![Cluster, Namespace, Name, Status, Ready, UpToDate, Available, Age],
-        Kind::ReplicaSet => vec![Cluster, Namespace, Name, Status, Desired, Current, Ready, Age],
+        Kind::Pod => vec![
+            Cluster, Namespace, Name, Status, Ready, Restarts, Cpu, Memory, Age,
+        ],
+        Kind::Deployment => vec![
+            Cluster, Namespace, Name, Status, Ready, UpToDate, Available, Age,
+        ],
+        Kind::ReplicaSet => vec![
+            Cluster, Namespace, Name, Status, Desired, Current, Ready, Age,
+        ],
         Kind::DaemonSet => {
-            vec![Cluster, Namespace, Name, Status, Desired, Current, Ready, UpToDate, Available, Age]
+            vec![
+                Cluster, Namespace, Name, Status, Desired, Current, Ready, UpToDate, Available, Age,
+            ]
         }
         Kind::StatefulSet => vec![Cluster, Namespace, Name, Status, Ready, Age],
         Kind::Job => vec![Cluster, Namespace, Name, Status, Completions, Duration, Age],
         Kind::CronJob => {
-            vec![Cluster, Namespace, Name, Status, Schedule, Active, LastSchedule, Age]
+            vec![
+                Cluster,
+                Namespace,
+                Name,
+                Status,
+                Schedule,
+                Active,
+                LastSchedule,
+                Age,
+            ]
         }
-        Kind::Node => vec![Cluster, Name, Status, Roles, Version, InternalIp, Cpu, Memory, Age],
+        Kind::Node => vec![
+            Cluster, Name, Status, Roles, Version, InternalIp, Cpu, Memory, Age,
+        ],
         Kind::Namespace => vec![Cluster, Name, Status, Age],
-        Kind::Event => vec![Cluster, Namespace, Status, Reason, Object, Message, Count, LastSeen],
+        Kind::Event => vec![
+            Cluster, Namespace, Status, Reason, Object, Message, Count, LastSeen,
+        ],
         Kind::Service => {
-            vec![Cluster, Namespace, Name, Type, ClusterIp, ExternalIp, Ports, Age]
+            vec![
+                Cluster, Namespace, Name, Type, ClusterIp, ExternalIp, Ports, Age,
+            ]
         }
         Kind::Ingress => vec![Cluster, Namespace, Name, Class, Hosts, Address, Age],
         Kind::ConfigMap | Kind::Secret => vec![Cluster, Namespace, Name, Age],
@@ -259,12 +289,18 @@ pub struct CellContext<'a> {
 
 fn pod_usage(o: &Object, ctx: &CellContext<'_>) -> Option<Usage> {
     ctx.usage
-        .get(&(o.key.cluster.clone(), o.key.namespace.clone().unwrap_or_else(|| "".into()), o.key.name.clone()))
+        .get(&(
+            o.key.cluster.clone(),
+            o.key.namespace.clone().unwrap_or_else(|| "".into()),
+            o.key.name.clone(),
+        ))
         .copied()
 }
 
 fn node_usage(o: &Object, ctx: &CellContext<'_>) -> Option<Usage> {
-    ctx.node_usage.get(&(o.key.cluster.clone(), o.key.name.clone())).copied()
+    ctx.node_usage
+        .get(&(o.key.cluster.clone(), o.key.name.clone()))
+        .copied()
 }
 
 pub fn cell(o: &Object, col: ColumnId, ctx: &CellContext<'_>) -> Cell {
@@ -293,19 +329,32 @@ pub fn cell(o: &Object, col: ColumnId, ctx: &CellContext<'_>) -> Cell {
         C::Ready => match &o.data {
             ObjectData::Pod(p) => plain(format!("{}/{}", p.ready, p.total)),
             ObjectData::Workload(w) => {
-                let tone = if w.ready < w.desired { Tone::Warning } else { Tone::Default };
+                let tone = if w.ready < w.desired {
+                    Tone::Warning
+                } else {
+                    Tone::Default
+                };
                 Cell::Text(format!("{}/{}", w.ready, w.desired), tone)
             }
             _ => muted(String::new()),
         },
         C::Restarts => match &o.data {
-            ObjectData::Pod(p) => {
-                Cell::Text(p.restarts.to_string(), if p.restarts > 2 { Tone::Warning } else { Tone::Default })
-            }
+            ObjectData::Pod(p) => Cell::Text(
+                p.restarts.to_string(),
+                if p.restarts > 2 {
+                    Tone::Warning
+                } else {
+                    Tone::Default
+                },
+            ),
             _ => muted(String::new()),
         },
         C::Cpu | C::Memory => {
-            let kind = if col == C::Cpu { GaugeKind::Cpu } else { GaugeKind::Memory };
+            let kind = if col == C::Cpu {
+                GaugeKind::Cpu
+            } else {
+                GaugeKind::Memory
+            };
             match &o.data {
                 ObjectData::Pod(p) => {
                     let g = pod_usage(o, ctx).map(|u| {
@@ -334,7 +383,9 @@ pub fn cell(o: &Object, col: ColumnId, ctx: &CellContext<'_>) -> Cell {
         C::Available => wl(o, |w| w.available.to_string()),
         C::Desired => wl(o, |w| w.desired.to_string()),
         C::Current => wl(o, |w| w.current.to_string()),
-        C::Completions => wl(o, |w| format!("{}/{}", w.succeeded, w.completions.unwrap_or(1))),
+        C::Completions => wl(o, |w| {
+            format!("{}/{}", w.succeeded, w.completions.unwrap_or(1))
+        }),
         C::Duration => wl(o, |w| match (w.started, w.finished) {
             (Some(s), Some(f)) => format_age(f - s),
             (Some(s), None) => format_age(ctx.now - s),
@@ -345,8 +396,22 @@ pub fn cell(o: &Object, col: ColumnId, ctx: &CellContext<'_>) -> Cell {
             None => muted(String::new()),
         },
         C::Active => wl(o, |w| w.active.to_string()),
-        C::LastSchedule => muted(o.workload().map(|w| age_since(w.last_schedule, ctx.now)).unwrap_or_default()),
-        C::Roles => muted(o.node().map(|n| if n.roles.is_empty() { "<none>".into() } else { n.roles.join(",") }).unwrap_or_default()),
+        C::LastSchedule => muted(
+            o.workload()
+                .map(|w| age_since(w.last_schedule, ctx.now))
+                .unwrap_or_default(),
+        ),
+        C::Roles => muted(
+            o.node()
+                .map(|n| {
+                    if n.roles.is_empty() {
+                        "<none>".into()
+                    } else {
+                        n.roles.join(",")
+                    }
+                })
+                .unwrap_or_default(),
+        ),
         C::Version => muted(o.node().map(|n| n.version.clone()).unwrap_or_default()),
         C::InternalIp => match o.node().and_then(|n| n.internal_ip.clone()) {
             Some(ip) => Cell::Name(ip),
@@ -357,7 +422,9 @@ pub fn cell(o: &Object, col: ColumnId, ctx: &CellContext<'_>) -> Cell {
             _ => muted(String::new()),
         },
         C::ClusterIp => match &o.data {
-            ObjectData::Service(s) => Cell::Name(s.cluster_ip.clone().unwrap_or_else(|| "None".into())),
+            ObjectData::Service(s) => {
+                Cell::Name(s.cluster_ip.clone().unwrap_or_else(|| "None".into()))
+            }
             _ => muted(String::new()),
         },
         C::ExternalIp => match &o.data {
@@ -373,7 +440,11 @@ pub fn cell(o: &Object, col: ColumnId, ctx: &CellContext<'_>) -> Cell {
             _ => muted(String::new()),
         },
         C::Hosts => match &o.data {
-            ObjectData::Ingress(i) => Cell::Name(if i.hosts.is_empty() { "*".into() } else { i.hosts.join(", ") }),
+            ObjectData::Ingress(i) => Cell::Name(if i.hosts.is_empty() {
+                "*".into()
+            } else {
+                i.hosts.join(", ")
+            }),
             _ => muted(String::new()),
         },
         C::Address => match &o.data {
@@ -385,7 +456,11 @@ pub fn cell(o: &Object, col: ColumnId, ctx: &CellContext<'_>) -> Cell {
             None => muted(String::new()),
         },
         C::Object => match o.event() {
-            Some(e) => Cell::Name(format!("{}/{}", e.involved_kind.to_lowercase(), e.involved_name)),
+            Some(e) => Cell::Name(format!(
+                "{}/{}",
+                e.involved_kind.to_lowercase(),
+                e.involved_name
+            )),
             None => muted(String::new()),
         },
         C::Message => match &o.data {
@@ -452,7 +527,10 @@ fn sort_key(o: &Object, col: ColumnId, ctx: &CellContext<'_>) -> SortKey {
         C::Active => num(o.workload().map(|w| w.active as i64).unwrap_or(0)),
         C::Count => num(o.event().map(|e| e.count as i64).unwrap_or(0)),
         C::LastSeen => num(-o.event().and_then(|e| e.last_seen).unwrap_or(i64::MAX)),
-        C::LastSchedule => num(-o.workload().and_then(|w| w.last_schedule).unwrap_or(i64::MAX)),
+        C::LastSchedule => num(-o
+            .workload()
+            .and_then(|w| w.last_schedule)
+            .unwrap_or(i64::MAX)),
         C::Duration => num(o
             .workload()
             .and_then(|w| w.started.map(|s| w.finished.unwrap_or(ctx.now) - s))
@@ -477,7 +555,11 @@ enum FilterTerm {
     Contains(String),
     /// `key=value` / `key!=value`. Keys: status, ns|namespace, cluster, node, name;
     /// anything else is a label key.
-    Field { key: String, value: String, negate: bool },
+    Field {
+        key: String,
+        value: String,
+        negate: bool,
+    },
 }
 
 impl TextFilter {
@@ -485,10 +567,18 @@ impl TextFilter {
         let mut terms = Vec::new();
         for tok in input.split_whitespace() {
             if let Some((k, v)) = tok.split_once("!=") {
-                terms.push(FilterTerm::Field { key: k.to_lowercase(), value: v.to_lowercase(), negate: true });
+                terms.push(FilterTerm::Field {
+                    key: k.to_lowercase(),
+                    value: v.to_lowercase(),
+                    negate: true,
+                });
             } else if let Some((k, v)) = tok.split_once('=') {
                 let v = v.trim_start_matches('=');
-                terms.push(FilterTerm::Field { key: k.to_lowercase(), value: v.to_lowercase(), negate: false });
+                terms.push(FilterTerm::Field {
+                    key: k.to_lowercase(),
+                    value: v.to_lowercase(),
+                    negate: false,
+                });
             } else {
                 terms.push(FilterTerm::Contains(tok.to_lowercase()));
             }
@@ -505,8 +595,12 @@ impl TextFilter {
             FilterTerm::Contains(s) => {
                 contains_ci(o.name(), s)
                     || contains_ci(o.namespace(), s)
-                    || o.labels.iter().any(|(k, v)| contains_ci(k, s) || contains_ci(v, s))
-                    || o.event().is_some_and(|e| contains_ci(&e.involved_name, s) || contains_ci(&e.reason, s))
+                    || o.labels
+                        .iter()
+                        .any(|(k, v)| contains_ci(k, s) || contains_ci(v, s))
+                    || o.event().is_some_and(|e| {
+                        contains_ci(&e.involved_name, s) || contains_ci(&e.reason, s)
+                    })
             }
             FilterTerm::Field { key, value, negate } => {
                 let actual: Option<String> = match key.as_str() {
@@ -534,7 +628,9 @@ fn contains_ci(hay: &str, needle_lower: &str) -> bool {
         if n.len() > h.len() {
             return false;
         }
-        return h.windows(n.len()).any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b));
+        return h
+            .windows(n.len())
+            .any(|w| w.iter().zip(n).all(|(a, b)| a.to_ascii_lowercase() == *b));
     }
     hay.to_lowercase().contains(needle_lower)
 }
@@ -552,7 +648,14 @@ pub struct TableQuery {
 
 impl TableQuery {
     pub fn new(kind: Kind, clusters: Vec<ClusterId>) -> Self {
-        Self { kind, clusters, namespace: None, text: String::new(), tab: StatusTab::All, sort: None }
+        Self {
+            kind,
+            clusters,
+            namespace: None,
+            text: String::new(),
+            tab: StatusTab::All,
+            sort: None,
+        }
     }
 }
 
@@ -601,15 +704,18 @@ pub fn run_query(
     }
 
     let default_order = |a: &Arc<Object>, b: &Arc<Object>| -> Ordering {
-        a.key.cluster
+        a.key
+            .cluster
             .cmp(&b.key.cluster)
             .then_with(|| a.key.namespace.cmp(&b.key.namespace))
             .then_with(|| a.key.name.cmp(&b.key.name))
     };
     match query.sort {
         Some((col, desc)) => {
-            let mut keyed: Vec<(SortKey, Arc<Object>)> =
-                rows.into_iter().map(|o| (sort_key(&o, col, ctx), o)).collect();
+            let mut keyed: Vec<(SortKey, Arc<Object>)> = rows
+                .into_iter()
+                .map(|o| (sort_key(&o, col, ctx), o))
+                .collect();
             keyed.sort_by(|(ka, a), (kb, b)| {
                 let ord = ka.cmp(kb);
                 let ord = if desc { ord.reverse() } else { ord };
@@ -629,15 +735,32 @@ pub fn run_query(
             }
         }
     }
-    TableView { rows, total, tab_counts, namespaces: namespaces.into_iter().collect() }
+    TableView {
+        rows,
+        total,
+        tab_counts,
+        namespaces: namespaces.into_iter().collect(),
+    }
 }
 
 /// Convenience: run a query directly against the store.
 pub fn query_store(store: &Store, query: &TableQuery, now: i64) -> TableView {
     let objects = store.list(&query.clusters, query.kind);
-    let usage = if matches!(query.kind, Kind::Pod) { store.pod_usage_map(&query.clusters) } else { HashMap::new() };
-    let node_usage = if matches!(query.kind, Kind::Node) { store.node_usage_map(&query.clusters) } else { HashMap::new() };
-    let ctx = CellContext { now, usage: &usage, node_usage: &node_usage };
+    let usage = if matches!(query.kind, Kind::Pod) {
+        store.pod_usage_map(&query.clusters)
+    } else {
+        HashMap::new()
+    };
+    let node_usage = if matches!(query.kind, Kind::Node) {
+        store.node_usage_map(&query.clusters)
+    } else {
+        HashMap::new()
+    };
+    let ctx = CellContext {
+        now,
+        usage: &usage,
+        node_usage: &node_usage,
+    };
     run_query(objects, query, &ctx)
 }
 
@@ -650,15 +773,34 @@ mod tests {
         usage: &'a HashMap<(ClusterId, Arc<str>, Arc<str>), Usage>,
         nodes: &'a HashMap<(ClusterId, Arc<str>), Usage>,
     ) -> CellContext<'a> {
-        CellContext { now: 1_700_000_100, usage, node_usage: nodes }
+        CellContext {
+            now: 1_700_000_100,
+            usage,
+            node_usage: nodes,
+        }
     }
 
     fn sample() -> Vec<Arc<Object>> {
         vec![
-            Arc::new(pod("prod-eu-1", "payments", "payment-api-x2k4q", "CrashLoopBackOff")),
-            Arc::new(pod("staging-eu", "payments", "payment-api-pl9zd", "CrashLoopBackOff")),
+            Arc::new(pod(
+                "prod-eu-1",
+                "payments",
+                "payment-api-x2k4q",
+                "CrashLoopBackOff",
+            )),
+            Arc::new(pod(
+                "staging-eu",
+                "payments",
+                "payment-api-pl9zd",
+                "CrashLoopBackOff",
+            )),
             Arc::new(pod("prod-eu-1", "search", "indexer-0", "Running")),
-            Arc::new(pod("staging-eu", "checkout", "checkout-web-qq2hn", "Pending")),
+            Arc::new(pod(
+                "staging-eu",
+                "checkout",
+                "checkout-web-qq2hn",
+                "Pending",
+            )),
             Arc::new(pod("dev-k3s", "jobs", "nightly-report-4hbtx", "Completed")),
         ]
     }
@@ -715,19 +857,42 @@ mod tests {
         let q = TableQuery::new(Kind::Pod, vec![]);
         let v = run_query(sample(), &q, &ctx);
         let names: Vec<_> = v.rows.iter().map(|r| r.key.cluster.to_string()).collect();
-        assert_eq!(names, vec!["dev-k3s", "prod-eu-1", "prod-eu-1", "staging-eu", "staging-eu"]);
+        assert_eq!(
+            names,
+            vec![
+                "dev-k3s",
+                "prod-eu-1",
+                "prod-eu-1",
+                "staging-eu",
+                "staging-eu"
+            ]
+        );
     }
 
     #[test]
     fn sort_by_name_desc_and_by_cpu() {
         let mut usage = HashMap::new();
         usage.insert(
-            (ClusterId::new("prod-eu-1"), Arc::from("search"), Arc::from("indexer-0")),
-            Usage { cpu_milli: 1900, mem_bytes: 1 },
+            (
+                ClusterId::new("prod-eu-1"),
+                Arc::from("search"),
+                Arc::from("indexer-0"),
+            ),
+            Usage {
+                cpu_milli: 1900,
+                mem_bytes: 1,
+            },
         );
         usage.insert(
-            (ClusterId::new("prod-eu-1"), Arc::from("payments"), Arc::from("payment-api-x2k4q")),
-            Usage { cpu_milli: 12, mem_bytes: 1 },
+            (
+                ClusterId::new("prod-eu-1"),
+                Arc::from("payments"),
+                Arc::from("payment-api-x2k4q"),
+            ),
+            Usage {
+                cpu_milli: 12,
+                mem_bytes: 1,
+            },
         );
         let n = HashMap::new();
         let ctx = ctx_empty(&usage, &n);
@@ -748,7 +913,10 @@ mod tests {
         let (u, n) = (HashMap::new(), HashMap::new());
         let ctx = ctx_empty(&u, &n);
         let o = pod("a", "ns", "p", "Running");
-        assert_eq!(cell(&o, ColumnId::Cpu, &ctx), Cell::Gauge(None, GaugeKind::Cpu));
+        assert_eq!(
+            cell(&o, ColumnId::Cpu, &ctx),
+            Cell::Gauge(None, GaugeKind::Cpu)
+        );
     }
 
     #[test]

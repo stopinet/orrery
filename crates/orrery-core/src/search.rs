@@ -55,7 +55,9 @@ pub struct SearchHit {
 
 fn state_of(o: &Object) -> (String, Tone) {
     match &o.data {
-        ObjectData::Workload(w) if !matches!(o.key.kind, crate::Kind::Job | crate::Kind::CronJob) => {
+        ObjectData::Workload(w)
+            if !matches!(o.key.kind, crate::Kind::Job | crate::Kind::CronJob) =>
+        {
             let tone = if w.desired == 0 || w.ready >= w.desired {
                 Tone::Ok
             } else if w.ready == 0 {
@@ -96,7 +98,11 @@ pub fn search_store(
             let s2 = fuzzy.score(&scratch).map(|s| s.saturating_sub(4));
             let Some(score) = s1.max(s2) else { return };
             // Exact name matches first; deployments before pods with the same score.
-            let bonus = if o.name().eq_ignore_ascii_case(query.trim()) { 1000 } else { 0 };
+            let bonus = if o.name().eq_ignore_ascii_case(query.trim()) {
+                1000
+            } else {
+                0
+            };
             let kind_bonus = match o.key.kind {
                 Kind::Deployment | Kind::StatefulSet | Kind::DaemonSet => 3,
                 Kind::Service => 2,
@@ -104,7 +110,12 @@ pub fn search_store(
                 _ => 0,
             };
             let (state, tone) = state_of(o);
-            hits.push(SearchHit { object: o.clone(), score: score + bonus + kind_bonus, state, tone });
+            hits.push(SearchHit {
+                object: o.clone(),
+                score: score + bonus + kind_bonus,
+                state,
+                tone,
+            });
         });
     }
     hits.sort_by(|a, b| {
@@ -142,7 +153,12 @@ mod tests {
     fn fuzzy_finds_across_clusters() {
         let store = Store::new();
         store.upsert(pod("prod", "payments", "payment-api-x2k4q", "Running"));
-        store.upsert(pod("staging", "payments", "payment-api-pl9zd", "CrashLoopBackOff"));
+        store.upsert(pod(
+            "staging",
+            "payments",
+            "payment-api-pl9zd",
+            "CrashLoopBackOff",
+        ));
         store.upsert(pod("staging", "search", "indexer-0", "Running"));
         let clusters = [ClusterId::new("prod"), ClusterId::new("staging")];
         let hits = search_store(&store, &clusters, &[Kind::Pod], "payapi", 10);
@@ -158,7 +174,10 @@ mod tests {
     #[test]
     fn rank_commands() {
         let items = vec!["Go to Pods", "Go to Health", "Switch cluster: kind-a"];
-        assert_eq!(rank(&items, "health", |s| s.to_string()), vec!["Go to Health"]);
+        assert_eq!(
+            rank(&items, "health", |s| s.to_string()),
+            vec!["Go to Health"]
+        );
         assert_eq!(rank(&items, "", |s| s.to_string()).len(), 3);
     }
 }

@@ -1,10 +1,12 @@
 //! Root view: sidebar + current page (+ command palette overlay).
 
 use gpui_kit::component::{h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::nav::Page;
+use crate::pages::detail::DetailPage;
+use crate::pages::hub::HubPage;
+use crate::pages::resources::ResourcesPage;
 use crate::sidebar::Sidebar;
 use crate::state::AppState;
 use crate::theme::*;
@@ -25,17 +27,40 @@ impl OrreryApp {
         let _observe = cx.observe(&state, |_, _, cx| cx.notify());
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        Self { state, sidebar, page: None, focus, _observe }
+        Self {
+            state,
+            sidebar,
+            page: None,
+            focus,
+            _observe,
+        }
     }
 
-    fn ensure_page(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyView {
+    fn ensure_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyView {
         let page = self.state.read(cx).page().clone();
         if let Some((p, view)) = &self.page {
             if *p == page {
                 return view.clone();
             }
         }
-        let view: AnyView = cx.new(|_| Placeholder { title: page.title() }).into();
+        let state = self.state.clone();
+        let view: AnyView = match &page {
+            Page::Clusters => cx.new(|cx| HubPage::new(state, cx)).into(),
+            Page::Resources(kind) => {
+                let kind = *kind;
+                cx.new(|cx| ResourcesPage::new(kind, state, window, cx))
+                    .into()
+            }
+            Page::Detail(key) => {
+                let key = key.clone();
+                cx.new(|cx| DetailPage::new(key, state, window, cx)).into()
+            }
+            _ => cx
+                .new(|_| Placeholder {
+                    title: page.title(),
+                })
+                .into(),
+        };
         self.page = Some((page, view.clone()));
         view
     }
@@ -52,8 +77,16 @@ impl Render for Placeholder {
             .px(px(36.))
             .py(px(28.))
             .gap(px(16.))
-            .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).child(self.title.clone()))
-            .child(empty_state("Nothing here yet", "This page is not implemented yet."))
+            .child(
+                div()
+                    .text_size(px(24.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.title.clone()),
+            )
+            .child(empty_state(
+                "Nothing here yet",
+                "This page is not implemented yet.",
+            ))
     }
 }
 
@@ -64,8 +97,12 @@ impl Render for OrreryApp {
             .id("orrery-root")
             .key_context("Orrery")
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &GoBack, _, cx| this.state.update(cx, |s, cx| s.back(cx))))
-            .on_action(cx.listener(|this, _: &GoForward, _, cx| this.state.update(cx, |s, cx| s.forward(cx))))
+            .on_action(
+                cx.listener(|this, _: &GoBack, _, cx| this.state.update(cx, |s, cx| s.back(cx))),
+            )
+            .on_action(cx.listener(|this, _: &GoForward, _, cx| {
+                this.state.update(cx, |s, cx| s.forward(cx))
+            }))
             .on_action(cx.listener(|_, _: &OpenPalette, _, _| {}))
             .size_full()
             .items_stretch()

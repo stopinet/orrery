@@ -1,0 +1,776 @@
+//! Live, virtualized resource tables across all selected clusters
+//! (matches `Workloads.dc.html`).
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::popover::Popover;
+use gpui_kit::component::table::{
+    Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState,
+};
+use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use orrery_core::object::StatusClass;
+use orrery_core::store::Usage;
+use orrery_core::view::{
+    Cell, CellContext, ColumnId, StatusTab, TableQuery, TableView, cell, columns, run_query,
+};
+use orrery_core::{ClusterId, Kind, Object, Store};
+
+use crate::nav::Page;
+use crate::state::{AppState, StoreTick};
+use crate::theme::*;
+use crate::widgets::*;
+
+/// Kinds whose rows open the detail page.
+fn kind_group(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Node | Kind::Namespace | Kind::Event => "Cluster",
+        Kind::Service | Kind::Ingress => "Networking",
+        Kind::ConfigMap | Kind::Secret => "Configuration",
+        k if k.is_flux() => "GitOps",
+        _ => "Workloads",
+    }
+}
+
+pub struct ResourceTable {
+    kind: Kind,
+    columns: Vec<ColumnId>,
+    view: TableView,
+    usage: HashMap<(ClusterId, Arc<str>, Arc<str>), Usage>,
+    node_usage: HashMap<(ClusterId, Arc<str>), Usage>,
+    now: i64,
+    sort: Option<(ColumnId, bool)>,
+    /// Set when the user changes the sort; the page re-runs the query.
+    sort_changed: bool,
+}
+
+impl ResourceTable {
+    fn new(kind: Kind) -> Self {
+        Self {
+            kind,
+            columns: columns(kind),
+            view: TableView::default(),
+            usage: HashMap::new(),
+            node_usage: HashMap::new(),
+            now: orrery_core::time::now_unix(),
+            sort: None,
+            sort_changed: false,
+        }
+    }
+
+    fn ctx(&self) -> CellContext<'_> {
+        CellContext {
+            now: self.now,
+            usage: &self.usage,
+            node_usage: &self.node_usage,
+        }
+    }
+
+    pub fn row(&self, ix: usize) -> Option<&Arc<Object>> {
+        self.view.rows.get(ix)
+    }
+}
+
+fn render_cell(id: ElementId, value: Cell) -> AnyElement {
+    match value {
+        Cell::Cluster(c) => cluster_chip(&c).into_any_element(),
+        Cell::Name(s) => mono()
+            .text_size(px(12.5))
+            .text_color(c(TEXT))
+            .overflow_hidden()
+            .text_ellipsis()
+            .whitespace_nowrap()
+            .child(s)
+            .into_any_element(),
+        Cell::Text(s, tone) => div()
+            .text_size(px(13.))
+            .text_color(tone_fg(tone))
+            .overflow_hidden()
+            .text_ellipsis()
+            .whitespace_nowrap()
+            .child(s)
+            .into_any_element(),
+        Cell::Pill(s, tone) => h_flex().child(tone_pill(s, tone)).into_any_element(),
+        Cell::Gauge(g, kind) => gauge_cell(id, g, kind),
+    }
+}
+
+impl TableDelegate for ResourceTable {
+    fn columns_count(&self, _: &App) -> usize {
+        self.columns.len()
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        self.view.rows.len()
+    }
+
+    fn column(&self, col_ix: usize, _: &App) -> Column {
+        let col = self.columns[col_ix];
+        let mut c = Column::new(SharedString::from(format!("{col:?}")), col.title())
+            .width(px(col.width()))
+            .sortable();
+        if let Some((sorted, desc)) = self.sort {
+            if sorted == col {
+                c = c.sort(if desc {
+                    ColumnSort::Descending
+                } else {
+                    ColumnSort::Ascending
+                });
+            }
+        }
+        c
+    }
+
+    fn perform_sort(
+        &mut self,
+        col_ix: usize,
+        sort: ColumnSort,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let col = self.columns[col_ix];
+        self.sort = match sort {
+            ColumnSort::Default => None,
+            ColumnSort::Ascending => Some((col, false)),
+            ColumnSort::Descending => Some((col, true)),
+        };
+        self.sort_changed = true;
+        cx.notify();
+    }
+
+    fn render_th(
+        &mut self,
+        col_ix: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        div()
+            .text_size(px(11.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(c(LABEL))
+            .child(self.columns[col_ix].title())
+    }
+
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let problem =
+            self.view.rows.get(row_ix).is_some_and(|o| {
+                o.key.kind == Kind::Pod && o.status_class() == StatusClass::Problem
+            });
+        div()
+            .id(("row", row_ix))
+            .when(problem, |d| d.bg(c(PROBLEM_ROW_BG)))
+            .cursor_pointer()
+    }
+
+    fn render_td(
+        &mut self,
+        row_ix: usize,
+        col_ix: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let Some(o) = self.view.rows.get(row_ix) else {
+            return div().into_any_element();
+        };
+        let col = self.columns[col_ix];
+        let value = cell(o, col, &self.ctx());
+        render_cell(
+            ElementId::from((SharedString::from(format!("{col:?}")), row_ix)),
+            value,
+        )
+    }
+
+    fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
+        let o = self.view.rows.get(row_ix)?;
+        Some(match cell(o, self.columns[col_ix], &self.ctx()) {
+            Cell::Cluster(c) => c.to_string().into(),
+            Cell::Name(s) | Cell::Text(s, _) | Cell::Pill(s, _) => s.into(),
+            Cell::Gauge(Some(g), k) => k.format(g.usage).into(),
+            Cell::Gauge(None, _) => "no metrics".into(),
+        })
+    }
+
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        empty_state(
+            "Nothing to show",
+            "No objects match the current scope and filters.",
+        )
+    }
+}
+
+pub struct ResourcesPage {
+    kind: Kind,
+    state: Entity<AppState>,
+    store: Arc<Store>,
+    table: Entity<TableState<ResourceTable>>,
+    filter: Entity<InputState>,
+    namespace: Option<String>,
+    tab: StatusTab,
+    ns_open: bool,
+    add_open: bool,
+    fingerprint: u64,
+    query_key: Option<(
+        Vec<ClusterId>,
+        Option<String>,
+        String,
+        StatusTab,
+        Option<(ColumnId, bool)>,
+    )>,
+    last_change_ms: u64,
+    _subs: Vec<Subscription>,
+}
+
+impl ResourcesPage {
+    pub fn new(
+        kind: Kind,
+        state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let store = state.read(cx).store.clone();
+        let table = cx.new(|cx| {
+            TableState::new(ResourceTable::new(kind), window, cx)
+                .col_movable(false)
+                .row_selectable(true)
+        });
+        let filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("name, label or status!=Running"));
+        let tick = state.read(cx).tick.clone();
+        let subs = vec![
+            cx.observe(&state, |this: &mut Self, _, cx| {
+                this.touch(cx);
+                this.refresh(false, cx);
+            }),
+            cx.observe(&tick, |this: &mut Self, tick: Entity<StoreTick>, cx| {
+                if tick.read(cx).ticks % 6 == 0 {
+                    this.touch(cx);
+                }
+                this.refresh(false, cx);
+            }),
+            cx.subscribe(&filter, |this: &mut Self, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.refresh(true, cx);
+                }
+            }),
+            cx.subscribe(&table, |this: &mut Self, table, ev: &TableEvent, cx| {
+                let row = match ev {
+                    TableEvent::SelectRow(ix) | TableEvent::DoubleClickedRow(ix) => Some(*ix),
+                    _ => None,
+                };
+                if let Some(ix) = row {
+                    let key = table.read(cx).delegate().row(ix).map(|o| o.key.clone());
+                    if let Some(key) = key {
+                        this.state
+                            .update(cx, |s, cx| s.navigate(Page::Detail(key), cx));
+                    }
+                }
+            }),
+            cx.observe(&table, |this: &mut Self, table, cx| {
+                if table.read(cx).delegate().sort_changed {
+                    table.update(cx, |t, _| t.delegate_mut().sort_changed = false);
+                    this.refresh(true, cx);
+                }
+            }),
+        ];
+        let mut this = Self {
+            kind,
+            state,
+            store,
+            table,
+            filter,
+            namespace: None,
+            tab: StatusTab::All,
+            ns_open: false,
+            add_open: false,
+            fingerprint: 0,
+            query_key: None,
+            last_change_ms: 0,
+            _subs: subs,
+        };
+        this.touch(cx);
+        this.refresh(true, cx);
+        this
+    }
+
+    fn touch(&self, cx: &App) {
+        let mut kinds = vec![self.kind];
+        if self.kind == Kind::Pod || self.kind == Kind::Node {
+            // Metrics are polled while pods or nodes are visible.
+            kinds.push(self.kind);
+        }
+        self.state.read(cx).watch(&kinds);
+    }
+
+    /// Re-runs the query when the store, scope or filters changed.
+    fn refresh(&mut self, force: bool, cx: &mut Context<Self>) {
+        let scope = self.state.read(cx).scope();
+        let with_metrics = matches!(self.kind, Kind::Pod | Kind::Node);
+        let fp = self.store.fingerprint(&scope, self.kind, with_metrics);
+        let text = self.filter.read(cx).value().to_string();
+        let sort = self.table.read(cx).delegate().sort;
+        let key = (
+            scope.clone(),
+            self.namespace.clone(),
+            text.clone(),
+            self.tab,
+            sort,
+        );
+        if !force && fp == self.fingerprint && self.query_key.as_ref() == Some(&key) {
+            // Only ages may have changed.
+            self.table.update(cx, |t, cx| {
+                t.delegate_mut().now = orrery_core::time::now_unix();
+                cx.notify();
+            });
+            return;
+        }
+        if fp != self.fingerprint {
+            self.last_change_ms = self.store.last_write_ms();
+        }
+        self.fingerprint = fp;
+        self.query_key = Some(key);
+
+        let query = TableQuery {
+            kind: self.kind,
+            clusters: scope.clone(),
+            namespace: self.namespace.clone(),
+            text,
+            tab: self.tab,
+            sort,
+        };
+        let usage = if self.kind == Kind::Pod {
+            self.store.pod_usage_map(&scope)
+        } else {
+            HashMap::new()
+        };
+        let node_usage = if self.kind == Kind::Node {
+            self.store.node_usage_map(&scope)
+        } else {
+            HashMap::new()
+        };
+        let now = orrery_core::time::now_unix();
+        let objects = self.store.list(&scope, self.kind);
+        let view = run_query(
+            objects,
+            &query,
+            &CellContext {
+                now,
+                usage: &usage,
+                node_usage: &node_usage,
+            },
+        );
+        self.table.update(cx, |t, cx| {
+            let d = t.delegate_mut();
+            d.view = view;
+            d.usage = usage;
+            d.node_usage = node_usage;
+            d.now = now;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn set_tab(&mut self, tab: StatusTab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        self.refresh(true, cx);
+    }
+
+    fn render_scope(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (scope, all) = {
+            let s = self.state.read(cx);
+            (
+                s.scope(),
+                s.clusters
+                    .iter()
+                    .map(|c| (c.id.clone(), c.state))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut row = h_flex().flex_wrap().gap(px(8.)).child(
+            div()
+                .mr(px(4.))
+                .text_size(px(12.5))
+                .text_color(c(LABEL))
+                .child("Scope"),
+        );
+        for id in &scope {
+            let remove = id.clone();
+            let info_state = all.iter().find(|(c, _)| c == id).map(|(_, s)| *s);
+            let unusable = info_state.is_some_and(|s| !s.is_usable());
+            row = row.child(
+                h_flex()
+                    .gap(px(6.))
+                    .h(px(28.))
+                    .px(px(10.))
+                    .rounded_full()
+                    .bg(c(CONTROL_BG))
+                    .border_1()
+                    .border_color(c(CONTROL_BORDER))
+                    .child(cluster_dot(id, 8.))
+                    .child(mono().text_size(px(12.)).child(id.to_string()))
+                    .when(unusable, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(c(WARNING))
+                                .child(info_state.map(|s| s.label()).unwrap_or_default()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("scope-x-{id}")))
+                            .text_color(c(FAINT))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(c(TEXT)))
+                            .child("×")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state.update(cx, |s, cx| s.toggle_cluster(&remove, cx));
+                            })),
+                    ),
+            );
+        }
+        let unselected: Vec<ClusterId> = all
+            .iter()
+            .filter(|(c, _)| !scope.contains(c))
+            .map(|(c, _)| c.clone())
+            .collect();
+        if !unselected.is_empty() {
+            let state = self.state.clone();
+            row = row.child(
+                Popover::new("scope-add")
+                    .trigger(
+                        Button::new("scope-add-btn")
+                            .ghost()
+                            .h(px(28.))
+                            .px(px(10.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_dashed()
+                            .border_color(c(CONTROL_BORDER))
+                            .text_color(c(MUTED))
+                            .text_size(px(13.))
+                            .label("+ Add cluster"),
+                    )
+                    .open(self.add_open)
+                    .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                        this.add_open = *open;
+                        cx.notify();
+                    }))
+                    .p(px(6.))
+                    .w(px(240.))
+                    .content(move |_, _, cx| {
+                        let s = state.read(cx);
+                        let mut list = v_flex().gap(px(2.));
+                        for id in s
+                            .clusters
+                            .iter()
+                            .map(|c| c.id.clone())
+                            .filter(|c| !s.selected.contains(c))
+                        {
+                            let st = state.clone();
+                            let add = id.clone();
+                            list = list.child(
+                                h_flex()
+                                    .id(SharedString::from(format!("add-{id}")))
+                                    .gap(px(8.))
+                                    .h(px(28.))
+                                    .px(px(8.))
+                                    .rounded(px(6.))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(c(SELECTED_BG)))
+                                    .child(cluster_dot(&id, 8.))
+                                    .child(mono().text_size(px(12.5)).child(id.to_string()))
+                                    .on_click(move |_, _, cx| {
+                                        st.update(cx, |s, cx| s.toggle_cluster(&add, cx))
+                                    }),
+                            );
+                        }
+                        list
+                    }),
+            );
+        }
+        row = row.child(div().flex_1());
+        if self.kind.namespaced() {
+            row = row.child(self.render_namespace_picker(cx));
+        }
+        row.child(
+            h_flex()
+                .gap(px(8.))
+                .h(px(32.))
+                .w(px(300.))
+                .px(px(12.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(c(CONTROL_BORDER))
+                .bg(c(SIDEBAR))
+                .child(
+                    Icon::new(IconName::Funnel)
+                        .with_size(px(14.))
+                        .text_color(c(LABEL)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .font_family(MONO_FONT)
+                        .text_size(px(12.5))
+                        .child(
+                            Input::new(&self.filter)
+                                .appearance(false)
+                                .small()
+                                .cleanable(true),
+                        ),
+                ),
+        )
+    }
+
+    fn render_namespace_picker(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = match &self.namespace {
+            None => "All namespaces".to_string(),
+            Some(ns) => ns.clone(),
+        };
+        let namespaces = self.table.read(cx).delegate().view.namespaces.clone();
+        let this = cx.entity();
+        Popover::new("ns-picker")
+            .trigger(
+                Button::new("ns-picker-btn")
+                    .ghost()
+                    .h(px(32.))
+                    .px(px(12.))
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(c(CONTROL_BORDER))
+                    .bg(c(CONTROL_BG))
+                    .text_size(px(13.))
+                    .label(format!("{label} ▾")),
+            )
+            .open(self.ns_open)
+            .on_open_change(cx.listener(|this, open: &bool, _, cx| {
+                this.ns_open = *open;
+                cx.notify();
+            }))
+            .p(px(6.))
+            .w(px(240.))
+            .max_h(px(420.))
+            .content(move |_, _, _| {
+                let mut list = v_flex()
+                    .id("ns-list")
+                    .max_h(px(400.))
+                    .overflow_y_scroll()
+                    .gap(px(1.));
+                let mut items: Vec<Option<String>> = vec![None];
+                items.extend(namespaces.iter().cloned().map(Some));
+                for ns in items {
+                    let page = this.clone();
+                    let label = ns.clone().unwrap_or_else(|| "All namespaces".into());
+                    list = list.child(
+                        div()
+                            .id(SharedString::from(format!("ns-{label}")))
+                            .h(px(26.))
+                            .px(px(8.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.))
+                            .text_size(px(12.5))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c(SELECTED_BG)))
+                            .when(ns.is_some(), |d| d.font_family(MONO_FONT))
+                            .child(label)
+                            .on_click(move |_, _, cx| {
+                                page.update(cx, |p, cx| {
+                                    p.namespace = ns.clone();
+                                    p.ns_open = false;
+                                    p.refresh(true, cx);
+                                })
+                            }),
+                    );
+                }
+                list
+            })
+    }
+
+    fn render_tabs(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let counts = self.table.read(cx).delegate().view.tab_counts;
+        let mut row = h_flex()
+            .gap(px(22.))
+            .border_b_1()
+            .border_color(c(BORDER_SOFT));
+        for (i, tab) in StatusTab::ALL.iter().enumerate() {
+            let on = *tab == self.tab;
+            let n = counts[i];
+            let count_color = if *tab == StatusTab::Problems && n > 0 {
+                DANGER_TEXT
+            } else {
+                LABEL
+            };
+            let t = *tab;
+            row = row.child(
+                h_flex()
+                    .id(SharedString::from(format!("tab-{}", tab.label())))
+                    .gap(px(6.))
+                    .py(px(10.))
+                    .px(px(2.))
+                    .mb(px(-1.))
+                    .border_b_2()
+                    .border_color(if on { c(ACCENT) } else { transparent_black() })
+                    .text_size(px(13.))
+                    .text_color(c(if on { TEXT } else { MUTED }))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(c(TEXT)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.set_tab(t, cx)))
+                    .child(tab.label())
+                    .child(
+                        div()
+                            .text_color(c(count_color))
+                            .child(crate::pages::hub::fmt_count(n)),
+                    ),
+            );
+        }
+        row
+    }
+
+    fn render_footer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (scope, unavailable) = {
+            let s = self.state.read(cx);
+            let scope = s.scope();
+            let unavailable = s.manager.unavailable(&scope);
+            (scope, unavailable)
+        };
+        let view = &self.table.read(cx).delegate().view;
+        let shown = view.rows.len();
+        let total = view.total;
+        let syncing = scope
+            .iter()
+            .filter(|c| !self.store.status(c, self.kind).is_some_and(|b| b.synced))
+            .count();
+        let errors: Vec<String> = scope
+            .iter()
+            .filter_map(|c| {
+                self.store
+                    .status(c, self.kind)
+                    .and_then(|b| b.error)
+                    .map(|e| format!("{c}: {e}"))
+            })
+            .collect();
+        let since = self.store.elapsed_ms().saturating_sub(self.last_change_ms) as f64 / 1000.0;
+        let live = scope.len() - unavailable.len();
+        let gauges = matches!(self.kind, Kind::Pod | Kind::Node);
+        let legend = |w: f32, h: f32, col: u32, label: &'static str| {
+            h_flex()
+                .gap(px(6.))
+                .child(div().w(px(w)).h(px(h)).rounded(px(h / 2.)).bg(c(col)))
+                .child(label)
+        };
+        h_flex()
+            .flex_wrap()
+            .gap(px(18.))
+            .text_size(px(12.))
+            .text_color(c(LABEL))
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .child(div().size(px(6.)).rounded_full().bg(c(if live > 0 {
+                        OK
+                    } else {
+                        NEUTRAL
+                    })))
+                    .child(format!(
+                        "Watching live · {live} {}",
+                        if live == 1 { "cluster" } else { "clusters" }
+                    )),
+            )
+            .child(format!(
+                "Showing {} of {}",
+                crate::pages::hub::fmt_count(shown),
+                crate::pages::hub::fmt_count(total)
+            ))
+            .when(self.last_change_ms > 0, |d| {
+                d.child(format!("Last event {since:.1} s ago"))
+            })
+            .when(syncing > 0 && live > 0, |d| {
+                d.child(
+                    div()
+                        .text_color(c(INFO))
+                        .child(format!("Loading {syncing}…")),
+                )
+            })
+            .children(unavailable.iter().map(|(id, why)| {
+                div()
+                    .text_color(c(WARNING))
+                    .child(format!("{id} not shown: {why}"))
+            }))
+            .children(
+                errors
+                    .into_iter()
+                    .map(|e| div().text_color(c(DANGER_TEXT)).child(e)),
+            )
+            .child(div().flex_1())
+            .when(gauges, |d| {
+                d.child(legend(18., 6., INFO, "usage"))
+                    .child(legend(2., 12., REQUEST_TICK, "request"))
+                    .child(legend(2., 12., LIMIT_TICK, "limit"))
+                    .child(legend(18., 6., WARNING, "over request"))
+                    .child(legend(18., 6., DANGER, "near limit"))
+            })
+    }
+}
+
+impl Render for ResourcesPage {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let n = self.state.read(cx).scope().len();
+        let title = format!(
+            "{} across {} {}",
+            self.kind.title(),
+            n,
+            if n == 1 { "cluster" } else { "clusters" }
+        );
+        v_flex()
+            .size_full()
+            .px(px(32.))
+            .pt(px(24.))
+            .pb(px(20.))
+            .gap(px(16.))
+            .child(
+                v_flex()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(c(LABEL))
+                            .child(format!("{} / {}", kind_group(self.kind), self.kind.title())),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(22.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(title),
+                    ),
+            )
+            .child(self.render_scope(cx))
+            .child(self.render_tabs(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .border_1()
+                    .border_color(c(BORDER))
+                    .rounded(px(10.))
+                    .overflow_hidden()
+                    .bg(c(TABLE))
+                    .child(DataTable::new(&self.table).bordered(false).stripe(false)),
+            )
+            .child(self.render_footer(cx))
+    }
+}

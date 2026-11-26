@@ -70,8 +70,15 @@ pub fn detect_level(text: &str) -> LogLevel {
     }
     let upper = head.to_ascii_uppercase();
     let has = |needle: &str| upper.contains(needle);
-    if has("ERROR") || has("FATAL") || has("PANIC") || has("EXCEPTION") || has("LEVEL=ERR")
-        || has("\"LEVEL\":\"ERR") || has("TRACEBACK") || has(" ERR ") || has("[ERR]")
+    if has("ERROR")
+        || has("FATAL")
+        || has("PANIC")
+        || has("EXCEPTION")
+        || has("LEVEL=ERR")
+        || has("\"LEVEL\":\"ERR")
+        || has("TRACEBACK")
+        || has(" ERR ")
+        || has("[ERR]")
         || has("CRITICAL")
     {
         LogLevel::Error
@@ -111,7 +118,9 @@ pub struct LogBuffer {
 impl LogBuffer {
     pub fn new(capacity: usize) -> Self {
         Self {
-            ring: Mutex::new(Ring { lines: VecDeque::with_capacity(capacity.min(4096)) }),
+            ring: Mutex::new(Ring {
+                lines: VecDeque::with_capacity(capacity.min(4096)),
+            }),
             capacity,
             next_seq: AtomicU64::new(0),
             evicted: AtomicU64::new(0),
@@ -197,7 +206,11 @@ impl LogBuffer {
         let ring = self.ring.lock().unwrap();
         let first = ring.lines.front().map(|l| l.seq).unwrap_or(0);
         seqs.iter()
-            .filter_map(|s| s.checked_sub(first).and_then(|i| ring.lines.get(i as usize)).cloned())
+            .filter_map(|s| {
+                s.checked_sub(first)
+                    .and_then(|i| ring.lines.get(i as usize))
+                    .cloned()
+            })
             .collect()
     }
 }
@@ -214,17 +227,29 @@ mod tests {
         assert_eq!(buf.pushed(), 5);
         assert_eq!(buf.first_seq(), 2);
         let lines = buf.range(0..10);
-        assert_eq!(lines.iter().map(|l| l.seq).collect::<Vec<_>>(), vec![2, 3, 4]);
+        assert_eq!(
+            lines.iter().map(|l| l.seq).collect::<Vec<_>>(),
+            vec![2, 3, 4]
+        );
         assert_eq!(buf.range(3..4)[0].text, "line 3");
         assert_eq!(buf.get_many(&[1, 4]).len(), 1);
     }
 
     #[test]
     fn levels() {
-        assert_eq!(detect_level("ERROR fatal: could not initialise"), LogLevel::Error);
+        assert_eq!(
+            detect_level("ERROR fatal: could not initialise"),
+            LogLevel::Error
+        );
         assert_eq!(detect_level("level=error msg=boom"), LogLevel::Error);
-        assert_eq!(detect_level(r#"{"level":"error","msg":"x"}"#), LogLevel::Error);
-        assert_eq!(detect_level("E1126 10:41:06.514 main.go:12] failed"), LogLevel::Error);
+        assert_eq!(
+            detect_level(r#"{"level":"error","msg":"x"}"#),
+            LogLevel::Error
+        );
+        assert_eq!(
+            detect_level("E1126 10:41:06.514 main.go:12] failed"),
+            LogLevel::Error
+        );
         assert_eq!(detect_level("WARN postgres not ready"), LogLevel::Warn);
         assert_eq!(detect_level("INFO GET /healthz 200"), LogLevel::Info);
         assert_eq!(detect_level("hello"), LogLevel::Other);

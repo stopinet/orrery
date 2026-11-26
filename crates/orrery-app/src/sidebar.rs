@@ -70,21 +70,30 @@ fn groups(flux: bool) -> Vec<Group> {
             id: GroupId::Workloads,
             title: "Workloads",
             icon: IconName::Box,
-            items: Kind::WORKLOADS.iter().map(|k| SidebarItem::Kind(*k)).collect(),
+            items: Kind::WORKLOADS
+                .iter()
+                .map(|k| SidebarItem::Kind(*k))
+                .collect(),
             default_open: true,
         },
         Group {
             id: GroupId::Networking,
             title: "Networking",
             icon: IconName::MapPin,
-            items: vec![SidebarItem::Kind(Kind::Service), SidebarItem::Kind(Kind::Ingress)],
+            items: vec![
+                SidebarItem::Kind(Kind::Service),
+                SidebarItem::Kind(Kind::Ingress),
+            ],
             default_open: false,
         },
         Group {
             id: GroupId::Configuration,
             title: "Configuration",
             icon: IconName::SlidersHorizontal,
-            items: vec![SidebarItem::Kind(Kind::ConfigMap), SidebarItem::Kind(Kind::Secret)],
+            items: vec![
+                SidebarItem::Kind(Kind::ConfigMap),
+                SidebarItem::Kind(Kind::Secret),
+            ],
             default_open: false,
         },
     ]);
@@ -130,7 +139,12 @@ pub struct Sidebar {
 impl Sidebar {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let _observe = cx.observe(&state, |_, _, cx| cx.notify());
-        Self { state, open: HashMap::new(), switcher_open: false, _observe }
+        Self {
+            state,
+            open: HashMap::new(),
+            switcher_open: false,
+            _observe,
+        }
     }
 
     fn render_header(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -175,8 +189,9 @@ impl Sidebar {
                             .on_click(|_, window, cx| window.dispatch_action(Box::new(GoBack), cx)),
                     )
                     .child(
-                        nav_btn("nav-forward", IconName::ArrowRight, can_forward)
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(GoForward), cx)),
+                        nav_btn("nav-forward", IconName::ArrowRight, can_forward).on_click(
+                            |_, window, cx| window.dispatch_action(Box::new(GoForward), cx),
+                        ),
                     ),
             )
             .child(self.render_switcher(scope, window, cx))
@@ -197,7 +212,9 @@ impl Sidebar {
                             .text_size(px(12.5))
                             .cursor_pointer()
                             .hover(|s| s.bg(c(0x12171E)))
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenPalette), cx))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(OpenPalette), cx)
+                            })
                             .child(Icon::new(IconName::Search).with_size(px(13.)))
                             .child(div().flex_1().child("Search"))
                             .child(
@@ -209,7 +226,11 @@ impl Sidebar {
                                     .px(px(4.))
                                     .py(px(1.))
                                     .rounded(px(4.))
-                                    .child(if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl K" }),
+                                    .child(if cfg!(target_os = "macos") {
+                                        "⌘K"
+                                    } else {
+                                        "Ctrl K"
+                                    }),
                             ),
                     )
                     .child(
@@ -260,7 +281,13 @@ impl Sidebar {
             );
         }
         if scope.is_empty() {
-            dots = dots.child(div().size(px(16.)).rounded_full().border_1().border_color(c(CONTROL_BORDER)));
+            dots = dots.child(
+                div()
+                    .size(px(16.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(c(CONTROL_BORDER)),
+            );
         }
 
         let trigger = Button::new("cluster-switcher")
@@ -289,7 +316,11 @@ impl Sidebar {
                             .text_color(c(TEXT))
                             .child(label),
                     )
-                    .child(Icon::new(IconName::ChevronDown).with_size(px(14.)).text_color(c(MUTED))),
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .with_size(px(14.))
+                            .text_color(c(MUTED)),
+                    ),
             );
 
         let state = self.state.clone();
@@ -325,8 +356,13 @@ impl Sidebar {
 
         for group in groups(flux) {
             let has_active = group.items.contains(&active);
-            let is_open = self.open.get(&group.id).copied().unwrap_or(group.default_open || has_active);
-            let alert = group.id == GroupId::GitOps && !is_open && flux_failing.values().any(|n| *n > 0);
+            let is_open = self
+                .open
+                .get(&group.id)
+                .copied()
+                .unwrap_or(group.default_open || has_active);
+            let alert =
+                group.id == GroupId::GitOps && !is_open && flux_failing.values().any(|n| *n > 0);
             let gid = group.id;
             let header = h_flex()
                 .id(SharedString::from(format!("group-{}", group.title)))
@@ -345,7 +381,9 @@ impl Sidebar {
                 }))
                 .child(Icon::new(group.icon.clone()).with_size(px(14.)))
                 .child(div().flex_1().child(group.title))
-                .when(alert, |d| d.child(div().size(px(6.)).rounded_full().bg(c(DANGER))));
+                .when(alert, |d| {
+                    d.child(div().size(px(6.)).rounded_full().bg(c(DANGER)))
+                });
 
             let mut col = v_flex().child(header);
             if is_open {
@@ -375,11 +413,16 @@ impl Sidebar {
                             .rounded_r(px(6.))
                             .text_size(px(12.5))
                             .cursor_pointer()
-                            .bg(if on { c(ACTIVE_ITEM_BG) } else { transparent_black() })
+                            .bg(if on {
+                                c(ACTIVE_ITEM_BG)
+                            } else {
+                                transparent_black()
+                            })
                             .text_color(if on { gpui_kit::white() } else { c(TEXT_SOFT) })
                             .when(!on, |d| d.hover(|s| s.bg(c(0x12171E))))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.update(cx, |s, cx| s.navigate(item_page(item), cx));
+                                this.state
+                                    .update(cx, |s, cx| s.navigate(item_page(item), cx));
                             }))
                             .child(div().flex_1().child(item_label(item)))
                             .when(failing > 0, |d| {
@@ -401,24 +444,34 @@ impl Sidebar {
 
     fn render_footer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let on = self.state.read(cx).page().sidebar_item() == SidebarItem::Connections;
-        v_flex().p(px(8.)).border_t_1().border_color(c(ROW_BORDER)).gap(px(1.)).child(
-            h_flex()
-                .id("item-connections")
-                .gap(px(8.))
-                .h(px(26.))
-                .px(px(6.))
-                .rounded(px(6.))
-                .text_size(px(12.5))
-                .cursor_pointer()
-                .bg(if on { c(ACTIVE_ITEM_BG) } else { transparent_black() })
-                .text_color(if on { gpui_kit::white() } else { c(MUTED) })
-                .when(!on, |d| d.hover(|s| s.bg(c(0x12171E))))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.state.update(cx, |s, cx| s.navigate(Page::Connections, cx));
-                }))
-                .child(Icon::new(IconName::Share2).with_size(px(14.)))
-                .child(div().flex_1().child("Connections")),
-        )
+        v_flex()
+            .p(px(8.))
+            .border_t_1()
+            .border_color(c(ROW_BORDER))
+            .gap(px(1.))
+            .child(
+                h_flex()
+                    .id("item-connections")
+                    .gap(px(8.))
+                    .h(px(26.))
+                    .px(px(6.))
+                    .rounded(px(6.))
+                    .text_size(px(12.5))
+                    .cursor_pointer()
+                    .bg(if on {
+                        c(ACTIVE_ITEM_BG)
+                    } else {
+                        transparent_black()
+                    })
+                    .text_color(if on { gpui_kit::white() } else { c(MUTED) })
+                    .when(!on, |d| d.hover(|s| s.bg(c(0x12171E))))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.state
+                            .update(cx, |s, cx| s.navigate(Page::Connections, cx));
+                    }))
+                    .child(Icon::new(IconName::Share2).with_size(px(14.)))
+                    .child(div().flex_1().child("Connections")),
+            )
     }
 }
 
@@ -446,7 +499,13 @@ fn render_switcher_list(state: &Entity<AppState>, cx: &mut App) -> AnyElement {
             }),
     );
     if s.clusters.is_empty() {
-        list = list.child(div().p(px(8.)).text_size(px(12.5)).text_color(c(MUTED)).child("No contexts found in kubeconfig"));
+        list = list.child(
+            div()
+                .p(px(8.))
+                .text_size(px(12.5))
+                .text_color(c(MUTED))
+                .child("No contexts found in kubeconfig"),
+        );
     }
     for info in &s.clusters {
         let id = info.id.clone();
@@ -465,7 +524,9 @@ fn render_switcher_list(state: &Entity<AppState>, cx: &mut App) -> AnyElement {
                 .rounded(px(6.))
                 .cursor_pointer()
                 .hover(|s| s.bg(c(SELECTED_BG)))
-                .on_click(move |_, _, cx| toggle_state.update(cx, |s, cx| s.toggle_cluster(&toggle_id, cx)))
+                .on_click(move |_, _, cx| {
+                    toggle_state.update(cx, |s, cx| s.toggle_cluster(&toggle_id, cx))
+                })
                 .child(
                     div()
                         .size(px(14.))
@@ -475,11 +536,29 @@ fn render_switcher_list(state: &Entity<AppState>, cx: &mut App) -> AnyElement {
                         .rounded(px(4.))
                         .border_1()
                         .border_color(c(if checked { ACCENT } else { CONTROL_BORDER }))
-                        .bg(if checked { c(ACCENT) } else { transparent_black() })
-                        .when(checked, |d| d.child(Icon::new(IconName::Check).with_size(px(11.)).text_color(gpui_kit::white()))),
+                        .bg(if checked {
+                            c(ACCENT)
+                        } else {
+                            transparent_black()
+                        })
+                        .when(checked, |d| {
+                            d.child(
+                                Icon::new(IconName::Check)
+                                    .with_size(px(11.))
+                                    .text_color(gpui_kit::white()),
+                            )
+                        }),
                 )
                 .child(div().size(px(8.)).rounded(px(2.)).bg(c(id.color())))
-                .child(mono().flex_1().min_w_0().overflow_hidden().text_ellipsis().text_size(px(12.5)).child(id.to_string()))
+                .child(
+                    mono()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .text_size(px(12.5))
+                        .child(id.to_string()),
+                )
                 .child(div().size(px(6.)).rounded_full().bg(c(fg)))
                 .child(
                     div()
@@ -505,7 +584,12 @@ pub fn logo(size: f32) -> Div {
         .size(px(size))
         .rounded(px(size * 7. / 26.))
         .bg(c(ACCENT))
-        .child(svg().path(ORBIT_ICON).size(px(size)).text_color(gpui_kit::white()))
+        .child(
+            svg()
+                .path(ORBIT_ICON)
+                .size(px(size))
+                .text_color(gpui_kit::white()),
+        )
 }
 
 impl Render for Sidebar {

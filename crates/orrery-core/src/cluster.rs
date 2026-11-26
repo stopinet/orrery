@@ -17,8 +17,14 @@ impl ClusterId {
         &self.0
     }
 
-    /// The cluster's colour, stable for its name.
+    /// The cluster's colour: the assigned one (see [`assign_colors`]) or the
+    /// hash-based default.
     pub fn color(&self) -> u32 {
+        if let Some(map) = ASSIGNED.read().unwrap().as_ref() {
+            if let Some(c) = map.get(&*self.0) {
+                return *c;
+            }
+        }
         cluster_color(&self.0)
     }
 
@@ -62,6 +68,38 @@ pub fn fnv1a(s: &str) -> u32 {
 /// Picks a palette colour for a context name.
 pub fn cluster_color(name: &str) -> u32 {
     CLUSTER_PALETTE[(fnv1a(name) % CLUSTER_PALETTE.len() as u32) as usize]
+}
+
+static ASSIGNED: std::sync::RwLock<Option<std::collections::HashMap<String, u32>>> =
+    std::sync::RwLock::new(None);
+
+/// Assigns colours for a set of contexts: each context starts at its hash slot and
+/// probes forward to the next unused palette colour, so up to six contexts never
+/// share a colour. Contexts are processed in name order, which keeps the result
+/// stable for a given kubeconfig regardless of file order.
+pub fn plan_colors(names: &[&str]) -> std::collections::HashMap<String, u32> {
+    let mut sorted: Vec<&str> = names.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let n = CLUSTER_PALETTE.len();
+    let mut used = [0usize; CLUSTER_PALETTE.len()];
+    let mut out = std::collections::HashMap::new();
+    for name in sorted {
+        let start = (fnv1a(name) % n as u32) as usize;
+        let min_use = *used.iter().min().unwrap();
+        let slot = (0..n)
+            .map(|i| (start + i) % n)
+            .find(|s| used[*s] == min_use)
+            .unwrap_or(start);
+        used[slot] += 1;
+        out.insert(name.to_string(), CLUSTER_PALETTE[slot]);
+    }
+    out
+}
+
+/// Installs the colours for the loaded contexts (used by [`ClusterId::color`]).
+pub fn assign_colors(names: &[&str]) {
+    *ASSIGNED.write().unwrap() = Some(plan_colors(names));
 }
 
 /// Contexts whose name contains `prod` get a Production badge (and are read-only;
@@ -175,6 +213,20 @@ mod tests {
             seen.insert(cluster_color(&format!("ctx-{i}")));
         }
         assert_eq!(seen.len(), CLUSTER_PALETTE.len());
+    }
+
+    #[test]
+    fn planned_colours_avoid_collisions() {
+        let names = ["kind-orrery-dev", "kind-orrery-prod", "a", "b", "c", "d"];
+        let plan = plan_colors(&names);
+        let distinct: std::collections::HashSet<_> = plan.values().collect();
+        assert_eq!(distinct.len(), 6);
+        // Stable regardless of input order.
+        let mut rev = names;
+        rev.reverse();
+        assert_eq!(plan, plan_colors(&rev));
+        // A single context keeps its hash colour.
+        assert_eq!(plan_colors(&["x"])["x"], cluster_color("x"));
     }
 
     #[test]

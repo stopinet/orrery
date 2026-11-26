@@ -99,7 +99,8 @@ impl Store {
 
     fn bump(&self) -> u64 {
         let rev = self.counter.fetch_add(1, Ordering::AcqRel) + 1;
-        self.last_write_ms.store(self.elapsed_ms(), Ordering::Relaxed);
+        self.last_write_ms
+            .store(self.elapsed_ms(), Ordering::Relaxed);
         self.tx.send_replace(rev);
         rev
     }
@@ -129,7 +130,9 @@ impl Store {
         let rev = self.next_rev();
         {
             let mut buckets = self.buckets.write().unwrap();
-            let bucket = buckets.entry((object.key.cluster.clone(), object.key.kind)).or_default();
+            let bucket = buckets
+                .entry((object.key.cluster.clone(), object.key.kind))
+                .or_default();
             bucket.objects.insert(
                 (object.key.namespace.clone(), object.key.name.clone()),
                 Arc::new(object),
@@ -148,8 +151,9 @@ impl Store {
         {
             let mut buckets = self.buckets.write().unwrap();
             for object in upserts {
-                let bucket =
-                    buckets.entry((object.key.cluster.clone(), object.key.kind)).or_default();
+                let bucket = buckets
+                    .entry((object.key.cluster.clone(), object.key.kind))
+                    .or_default();
                 bucket.objects.insert(
                     (object.key.namespace.clone(), object.key.name.clone()),
                     Arc::new(object),
@@ -158,7 +162,9 @@ impl Store {
             }
             for key in removals {
                 if let Some(bucket) = buckets.get_mut(&(key.cluster.clone(), key.kind)) {
-                    bucket.objects.remove(&(key.namespace.clone(), key.name.clone()));
+                    bucket
+                        .objects
+                        .remove(&(key.namespace.clone(), key.name.clone()));
                     bucket.rev = rev;
                 }
             }
@@ -172,8 +178,10 @@ impl Store {
             let mut buckets = self.buckets.write().unwrap();
             match buckets.get_mut(&(key.cluster.clone(), key.kind)) {
                 Some(bucket) => {
-                    let removed =
-                        bucket.objects.remove(&(key.namespace.clone(), key.name.clone())).is_some();
+                    let removed = bucket
+                        .objects
+                        .remove(&(key.namespace.clone(), key.name.clone()))
+                        .is_some();
                     if removed {
                         bucket.rev = rev;
                     }
@@ -204,7 +212,12 @@ impl Store {
 
     /// Drops one bucket (watch stopped after being idle).
     pub fn clear_bucket(&self, cluster: &ClusterId, kind: Kind) {
-        let removed = self.buckets.write().unwrap().remove(&(cluster.clone(), kind)).is_some();
+        let removed = self
+            .buckets
+            .write()
+            .unwrap()
+            .remove(&(cluster.clone(), kind))
+            .is_some();
         if removed {
             self.bump();
         }
@@ -212,7 +225,10 @@ impl Store {
 
     /// Drops everything known about a cluster.
     pub fn clear_cluster(&self, cluster: &ClusterId) {
-        self.buckets.write().unwrap().retain(|(c, _), _| c != cluster);
+        self.buckets
+            .write()
+            .unwrap()
+            .retain(|(c, _), _| c != cluster);
         self.metrics.write().unwrap().remove(cluster);
         self.bump();
     }
@@ -257,11 +273,15 @@ impl Store {
     }
 
     pub fn status(&self, cluster: &ClusterId, kind: Kind) -> Option<BucketStatus> {
-        self.buckets.read().unwrap().get(&(cluster.clone(), kind)).map(|b| BucketStatus {
-            synced: b.synced,
-            error: b.error.clone(),
-            count: b.objects.len(),
-        })
+        self.buckets
+            .read()
+            .unwrap()
+            .get(&(cluster.clone(), kind))
+            .map(|b| BucketStatus {
+                synced: b.synced,
+                error: b.error.clone(),
+                count: b.objects.len(),
+            })
     }
 
     /// A value that changes whenever any bucket of `kind` in `clusters` changes
@@ -331,12 +351,20 @@ impl Store {
     }
 
     pub fn has_metrics(&self, cluster: &ClusterId) -> bool {
-        self.metrics.read().unwrap().get(cluster).is_some_and(|m| !m.pods.is_empty())
+        self.metrics
+            .read()
+            .unwrap()
+            .get(cluster)
+            .is_some_and(|m| !m.pods.is_empty())
     }
 
     pub fn pod_usage(&self, cluster: &ClusterId, namespace: &str, name: &str) -> Option<Usage> {
         let metrics = self.metrics.read().unwrap();
-        metrics.get(cluster)?.pods.get(&(Arc::from(namespace), Arc::from(name))).copied()
+        metrics
+            .get(cluster)?
+            .pods
+            .get(&(Arc::from(namespace), Arc::from(name)))
+            .copied()
     }
 
     pub fn container_usage(
@@ -441,8 +469,11 @@ mod tests {
         let a = ClusterId::new("a");
         store.upsert(pod("a", "ns", "old", "Running"));
         store.replace_all(&a, Kind::Pod, vec![pod("a", "ns", "new", "Running")]);
-        let names: Vec<_> =
-            store.list(&[a.clone()], Kind::Pod).iter().map(|o| o.name().to_string()).collect();
+        let names: Vec<_> = store
+            .list(&[a.clone()], Kind::Pod)
+            .iter()
+            .map(|o| o.name().to_string())
+            .collect();
         assert_eq!(names, vec!["new"]);
         assert!(store.status(&a, Kind::Pod).unwrap().synced);
     }
@@ -457,7 +488,10 @@ mod tests {
         let fa = store.fingerprint(std::slice::from_ref(&a), Kind::Pod, false);
         let fab = store.fingerprint(&[a.clone(), b.clone()], Kind::Pod, false);
         store.upsert(pod("b", "ns", "q", "Running"));
-        assert_eq!(fa, store.fingerprint(std::slice::from_ref(&a), Kind::Pod, false));
+        assert_eq!(
+            fa,
+            store.fingerprint(std::slice::from_ref(&a), Kind::Pod, false)
+        );
         assert_ne!(fab, store.fingerprint(&[a, b], Kind::Pod, false));
     }
 
@@ -489,12 +523,30 @@ mod tests {
         m.insert(
             (Arc::from("ns"), Arc::from("p")),
             vec![
-                ("app".to_string(), Usage { cpu_milli: 10, mem_bytes: 100 }),
-                ("sidecar".to_string(), Usage { cpu_milli: 5, mem_bytes: 50 }),
+                (
+                    "app".to_string(),
+                    Usage {
+                        cpu_milli: 10,
+                        mem_bytes: 100,
+                    },
+                ),
+                (
+                    "sidecar".to_string(),
+                    Usage {
+                        cpu_milli: 5,
+                        mem_bytes: 50,
+                    },
+                ),
             ],
         );
         store.set_pod_metrics(&a, m);
-        assert_eq!(store.pod_usage(&a, "ns", "p"), Some(Usage { cpu_milli: 15, mem_bytes: 150 }));
+        assert_eq!(
+            store.pod_usage(&a, "ns", "p"),
+            Some(Usage {
+                cpu_milli: 15,
+                mem_bytes: 150
+            })
+        );
         assert!(store.has_metrics(&a));
     }
 }

@@ -1,14 +1,32 @@
 //! Application state shared by all views: cluster list, cluster selection and
 //! navigation. Views hold an `Entity<AppState>` and observe it.
+//!
+//! The bridge (`AppState::start_bridge`) moves updates from the tokio side to the
+//! UI: it awaits the manager's runtime-agnostic watch channels on the GPUI
+//! executor, so the UI thread never waits on network I/O.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::*;
-use orrery_core::{ClusterId, ClusterInfo, Kind};
+use orrery_core::object::ObjectData;
+use orrery_core::{ClusterId, ClusterInfo, Kind, Store};
+use orrery_kube::ClusterManager;
 
 use crate::nav::{History, Page};
 
+/// Ticks whenever the store changes (coalesced to one per frame) or every few
+/// seconds. Pages observe it and rebuild only when their fingerprint changed.
+pub struct StoreTick {
+    pub rev: u64,
+    pub ticks: u64,
+}
+
 pub struct AppState {
+    pub manager: Arc<ClusterManager>,
+    pub store: Arc<Store>,
+    pub tick: Entity<StoreTick>,
     pub clusters: Vec<ClusterInfo>,
     /// Clusters the views are scoped to (the cluster switcher selection).
     pub selected: BTreeSet<ClusterId>,
@@ -17,19 +35,121 @@ pub struct AppState {
     pub sources: Vec<String>,
     /// Failing Flux objects per kind in the selected clusters.
     pub flux_failing: HashMap<Kind, usize>,
+    pub palette_open: bool,
     /// Startup timestamp for measuring time-to-first-list.
     pub started: std::time::Instant,
+    _tasks: Vec<Task<()>>,
 }
 
 impl AppState {
-    pub fn new() -> Self {
-        Self {
-            clusters: Vec::new(),
-            selected: BTreeSet::new(),
+    pub fn new(manager: Arc<ClusterManager>, cx: &mut Context<Self>) -> Self {
+        let clusters = manager.clusters();
+        let selected = clusters.iter().map(|c| c.id.clone()).collect();
+        let store = manager.store();
+        let tick = cx.new(|_| StoreTick { rev: 0, ticks: 0 });
+        let mut this = Self {
+            sources: manager.sources(),
+            manager,
+            store,
+            tick,
+            clusters,
+            selected,
             history: History::new(Page::Clusters),
-            sources: Vec::new(),
             flux_failing: HashMap::new(),
+            palette_open: false,
             started: std::time::Instant::now(),
+            _tasks: Vec::new(),
+        };
+        this.start_bridge(cx);
+        this
+    }
+
+    fn start_bridge(&mut self, cx: &mut Context<Self>) {
+        // Cluster info changes.
+        let mut info_rx = self.manager.subscribe_clusters();
+        let info_task = cx.spawn(async move |this, cx| {
+            while info_rx.changed().await.is_ok() {
+                let ok = this.update(cx, |s, cx| {
+                    s.clusters = s.manager.clusters();
+                    // Newly flux-enabled clusters: keep the GitOps alert fresh.
+                    s.refresh_flux(cx);
+                    cx.notify();
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        });
+
+        // Store changes, coalesced to at most one UI update per ~16 ms.
+        let mut store_rx = self.store.subscribe();
+        let tick = self.tick.downgrade();
+        let store_task = cx.spawn(async move |this, cx| {
+            while store_rx.changed().await.is_ok() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let rev = *store_rx.borrow_and_update();
+                if tick
+                    .update(cx, |t, cx| {
+                        t.rev = rev;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                let _ = this.update(cx, |s, cx| s.refresh_flux(cx));
+            }
+        });
+
+        // Periodic tick: refreshes ages and keeps visible watches alive.
+        let tick = self.tick.downgrade();
+        let clock = cx.spawn(async move |_, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                if tick
+                    .update(cx, |t, cx| {
+                        t.ticks += 1;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self._tasks = vec![info_task, store_task, clock];
+    }
+
+    fn refresh_flux(&mut self, cx: &mut Context<Self>) {
+        let scope = self.scope();
+        let mut failing = HashMap::new();
+        for kind in Kind::FLUX {
+            let n = self
+                .store
+                .list(&scope, kind)
+                .iter()
+                .filter(|o| matches!(&o.data, ObjectData::Flux(f) if f.ready == Some(false) && !f.suspended))
+                .count();
+            if n > 0 {
+                failing.insert(kind, n);
+            }
+        }
+        if failing != self.flux_failing {
+            self.flux_failing = failing;
+            cx.notify();
+        }
+        // Flux is cheap to watch and drives the sidebar alert.
+        let flux_clusters: Vec<ClusterId> = self
+            .clusters
+            .iter()
+            .filter(|c| c.flux && self.selected.contains(&c.id))
+            .map(|c| c.id.clone())
+            .collect();
+        if !flux_clusters.is_empty() {
+            self.manager
+                .watch(&flux_clusters, &[Kind::HelmRelease, Kind::Kustomization]);
         }
     }
 
@@ -56,7 +176,20 @@ impl AppState {
 
     /// Selected clusters in display order (as listed in the kubeconfig).
     pub fn scope(&self) -> Vec<ClusterId> {
-        self.clusters.iter().filter(|c| self.selected.contains(&c.id)).map(|c| c.id.clone()).collect()
+        self.clusters
+            .iter()
+            .filter(|c| self.selected.contains(&c.id))
+            .map(|c| c.id.clone())
+            .collect()
+    }
+
+    /// Selected clusters that can be read right now.
+    pub fn usable_scope(&self) -> Vec<ClusterId> {
+        self.clusters
+            .iter()
+            .filter(|c| self.selected.contains(&c.id) && c.state.is_usable())
+            .map(|c| c.id.clone())
+            .collect()
     }
 
     pub fn info(&self, id: &ClusterId) -> Option<&ClusterInfo> {
@@ -67,6 +200,7 @@ impl AppState {
         if !self.selected.remove(id) {
             self.selected.insert(id.clone());
         }
+        self.refresh_flux(cx);
         cx.notify();
     }
 
@@ -74,22 +208,25 @@ impl AppState {
     pub fn select_only(&mut self, id: &ClusterId, cx: &mut Context<Self>) {
         self.selected.clear();
         self.selected.insert(id.clone());
+        self.refresh_flux(cx);
         cx.notify();
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         self.selected = self.clusters.iter().map(|c| c.id.clone()).collect();
+        self.refresh_flux(cx);
         cx.notify();
     }
 
     /// Whether Flux CRDs exist in a selected cluster.
     pub fn flux_available(&self) -> bool {
-        self.clusters.iter().any(|c| c.flux && self.selected.contains(&c.id))
+        self.clusters
+            .iter()
+            .any(|c| c.flux && self.selected.contains(&c.id))
     }
-}
 
-impl Default for AppState {
-    fn default() -> Self {
-        Self::new()
+    /// Declares the kinds a visible view needs (lazy watches).
+    pub fn watch(&self, kinds: &[Kind]) {
+        self.manager.watch(&self.usable_scope(), kinds);
     }
 }

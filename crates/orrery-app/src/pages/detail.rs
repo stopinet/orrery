@@ -1,0 +1,877 @@
+//! Object detail (matches `PodDetail.dc.html`): breadcrumb, header, and tabs
+//! Summary, Logs (pods), YAML (read-only) and Events.
+
+use std::sync::Arc;
+
+use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use orrery_core::object::{ContainerInfo, ContainerState, ObjectData};
+use orrery_core::time::{ago, format_age_long, now_unix};
+use orrery_core::view::{Tone, class_tone};
+use orrery_core::{Kind, Object, ObjectKey};
+
+use crate::nav::Page;
+use crate::pages::logs::LogsPanel;
+use crate::state::{AppState, StoreTick};
+use crate::theme::*;
+use crate::widgets::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Summary,
+    Logs,
+    Yaml,
+    Events,
+}
+
+enum YamlState {
+    Idle,
+    Loading,
+    Loaded(serde_json::Value),
+    Failed(String),
+}
+
+pub struct DetailPage {
+    key: ObjectKey,
+    state: Entity<AppState>,
+    tab: Tab,
+    logs: Option<Entity<LogsPanel>>,
+    yaml: YamlState,
+    show_managed: bool,
+    editor: Entity<EditorState>,
+    _subs: Vec<Subscription>,
+    _fetch: Option<Task<()>>,
+}
+
+impl DetailPage {
+    pub fn new(
+        key: ObjectKey,
+        state: Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("yaml")
+                .line_number(true)
+                .searchable(true)
+        });
+        let tick = state.read(cx).tick.clone();
+        let subs = vec![
+            cx.observe(&tick, |this: &mut Self, tick: Entity<StoreTick>, cx| {
+                if tick.read(cx).ticks % 6 == 0 {
+                    this.touch(cx);
+                }
+                cx.notify();
+            }),
+            cx.observe(&state, |_, _, cx| cx.notify()),
+        ];
+        let is_pod = key.kind == Kind::Pod;
+        let mut this = Self {
+            key,
+            state,
+            tab: if is_pod { Tab::Logs } else { Tab::Summary },
+            logs: None,
+            yaml: YamlState::Idle,
+            show_managed: false,
+            editor,
+            _subs: subs,
+            _fetch: None,
+        };
+        this.touch(cx);
+        if is_pod {
+            this.ensure_logs(window, cx);
+        }
+        this
+    }
+
+    fn touch(&self, cx: &App) {
+        let s = self.state.read(cx);
+        s.manager.watch(
+            std::slice::from_ref(&self.key.cluster),
+            &[self.key.kind, Kind::Event],
+        );
+        if self.key.kind == Kind::Pod {
+            s.manager
+                .watch(std::slice::from_ref(&self.key.cluster), &[Kind::Pod]);
+        }
+    }
+
+    fn ensure_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.logs.is_none() {
+            let state = self.state.clone();
+            let key = self.key.clone();
+            self.logs = Some(cx.new(|cx| LogsPanel::new(state, key, window, cx)));
+        }
+    }
+
+    fn set_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab = tab;
+        match tab {
+            Tab::Logs => self.ensure_logs(window, cx),
+            Tab::Yaml if matches!(self.yaml, YamlState::Idle | YamlState::Failed(_)) => {
+                self.fetch_yaml(window, cx)
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn fetch_yaml(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.yaml = YamlState::Loading;
+        let rx = self.state.read(cx).manager.fetch_object(&self.key);
+        self._fetch = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = rx.await.unwrap_or_else(|_| Err("request cancelled".into()));
+            let _ = this.update_in(cx, |p, window, cx| {
+                p.yaml = match result {
+                    Ok(v) => YamlState::Loaded(v),
+                    Err(e) => YamlState::Failed(e),
+                };
+                p.sync_editor(window, cx);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn sync_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let YamlState::Loaded(v) = &self.yaml {
+            let mut v = v.clone();
+            if !self.show_managed {
+                orrery_core::yaml::strip_managed_fields(&mut v);
+            }
+            let text = orrery_core::yaml::to_yaml(&v);
+            self.editor
+                .update(cx, |e, cx| e.set_value(text, window, cx));
+        }
+    }
+
+    fn object(&self, cx: &App) -> Option<Arc<Object>> {
+        self.state.read(cx).store.get(&self.key)
+    }
+
+    fn events(&self, cx: &App) -> Vec<Arc<Object>> {
+        let store = self.state.read(cx).store.clone();
+        let kind_name = self.key.kind.kind_name();
+        let mut evs: Vec<Arc<Object>> = store
+            .list(std::slice::from_ref(&self.key.cluster), Kind::Event)
+            .into_iter()
+            .filter(|o| {
+                o.event().is_some_and(|e| {
+                    e.involved_name == *self.key.name
+                        && e.involved_kind == kind_name
+                        && e.involved_namespace.as_deref() == self.key.namespace.as_deref()
+                })
+            })
+            .collect();
+        evs.sort_by_key(|o| std::cmp::Reverse(o.event().and_then(|e| e.last_seen).unwrap_or(0)));
+        evs
+    }
+
+    fn header_status(&self, o: Option<&Arc<Object>>) -> Option<(String, Tone)> {
+        let o = o?;
+        let tone = class_tone(o.status_class());
+        let text = match &o.data {
+            ObjectData::Pod(p) if p.restarts > 0 => {
+                format!("{} · {} restarts", o.status_text(), p.restarts)
+            }
+            ObjectData::Meta => return None,
+            _ => o.status_text(),
+        };
+        Some((text, tone))
+    }
+}
+
+fn container_pill(cinfo: &ContainerInfo) -> Div {
+    match &cinfo.state {
+        ContainerState::Running { .. } if cinfo.ready => tone_pill("Running", Tone::Ok),
+        ContainerState::Running { .. } => tone_pill("Running · not ready", Tone::Warning),
+        ContainerState::Waiting { reason, .. } => {
+            let tone = if orrery_core::object::is_problem_reason(reason) {
+                Tone::Danger
+            } else {
+                Tone::Warning
+            };
+            let text = match &cinfo.last_terminated {
+                Some((code, _)) => format!("{reason} · exit {code}"),
+                None => reason.clone(),
+            };
+            tone_pill(text, tone)
+        }
+        ContainerState::Terminated {
+            exit_code, reason, ..
+        } => {
+            let tone = if *exit_code == 0 {
+                Tone::Neutral
+            } else {
+                Tone::Danger
+            };
+            tone_pill(format!("{reason} · exit {exit_code}"), tone)
+        }
+        ContainerState::Unknown => tone_pill("Unknown", Tone::Neutral),
+    }
+}
+
+fn kv(label: impl Into<SharedString>, value: impl IntoElement) -> Div {
+    v_flex()
+        .min_w_0()
+        .child(caption(label))
+        .child(div().mt(px(2.)).text_size(px(13.)).child(value))
+}
+
+fn mono_v(s: impl Into<SharedString>) -> Div {
+    mono()
+        .text_size(px(12.))
+        .overflow_hidden()
+        .text_ellipsis()
+        .whitespace_nowrap()
+        .child(s.into())
+}
+
+impl DetailPage {
+    fn render_events_card(&self, events: &[Arc<Object>], limit: usize, now: i64) -> Div {
+        let mut list = v_flex().gap(px(10.)).text_size(px(12.5));
+        if events.is_empty() {
+            list = list.child(
+                div()
+                    .text_color(c(MUTED))
+                    .child("No recent events (events expire after about an hour)."),
+            );
+        }
+        for e in events.iter().take(limit) {
+            let Some(ev) = e.event() else { continue };
+            list = list.child(
+                v_flex()
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_color(c(if ev.warning { WARNING } else { MUTED }))
+                                    .child(if ev.warning { "Warning" } else { "Normal" }),
+                            )
+                            .child(div().text_color(c(MUTED)).child(format!(
+                                "{} · {}{}",
+                                ev.reason,
+                                ago(ev.last_seen, now),
+                                if ev.count > 1 {
+                                    format!(" · ×{}", ev.count)
+                                } else {
+                                    String::new()
+                                }
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .mt(px(2.))
+                            .text_color(c(TEXT_SOFT))
+                            .child(ev.message.clone()),
+                    ),
+            );
+        }
+        card()
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Recent events"),
+            )
+            .child(list)
+    }
+
+    fn owner_link(&self, o: &Object, cx: &mut Context<Self>) -> AnyElement {
+        let Some(owner) = o.controller().cloned() else {
+            return div().text_color(c(MUTED)).child("–").into_any_element();
+        };
+        // A ReplicaSet owned by a Deployment: show the Deployment.
+        let (kind, name) = {
+            let store = self.state.read(cx).store.clone();
+            let rs_key = ObjectKey::new(
+                o.key.cluster.clone(),
+                Kind::ReplicaSet,
+                o.key.namespace.as_deref(),
+                &owner.name,
+            );
+            match (
+                owner.kind.as_str(),
+                store.get(&rs_key).and_then(|rs| rs.controller().cloned()),
+            ) {
+                ("ReplicaSet", Some(dep)) if dep.kind == "Deployment" => {
+                    (Kind::Deployment, dep.name)
+                }
+                ("ReplicaSet", None) => {
+                    // Derive the Deployment name from the ReplicaSet's hash suffix.
+                    let base = owner
+                        .name
+                        .rsplit_once('-')
+                        .map(|(b, _)| b.to_string())
+                        .unwrap_or(owner.name.clone());
+                    (Kind::Deployment, base)
+                }
+                ("StatefulSet", _) => (Kind::StatefulSet, owner.name.clone()),
+                ("DaemonSet", _) => (Kind::DaemonSet, owner.name.clone()),
+                ("Job", _) => (Kind::Job, owner.name.clone()),
+                ("ReplicaSet", Some(other)) => (Kind::ReplicaSet, other.name),
+                _ => (Kind::ReplicaSet, owner.name.clone()),
+            }
+        };
+        let key = ObjectKey::new(
+            o.key.cluster.clone(),
+            kind,
+            o.key.namespace.as_deref(),
+            &name,
+        );
+        div()
+            .id("owner-link")
+            .text_color(c(LINK))
+            .cursor_pointer()
+            .hover(|s| s.text_color(c(0xB2C8E3)))
+            .child(format!("{} {}", kind.kind_name(), name))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let key = key.clone();
+                this.state
+                    .update(cx, |s, cx| s.navigate(Page::Detail(key), cx));
+            }))
+            .into_any_element()
+    }
+
+    /// Left column used by Summary and Logs (compact) tabs.
+    fn render_summary_cards(
+        &self,
+        o: Option<&Arc<Object>>,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let now = now_unix();
+        let events = self.events(cx);
+        let mut col = v_flex().gap(px(14.));
+        let Some(o) = o else {
+            return col.child(card().child(div().text_color(c(MUTED)).child(
+                "Waiting for this object to appear in the watch (it may have been deleted).",
+            )));
+        };
+        match &o.data {
+            ObjectData::Pod(p) => {
+                let mut ctrs = card().child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Containers"),
+                );
+                for ci in &p.containers {
+                    let mut row = v_flex().gap(px(4.)).child(
+                        h_flex()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                h_flex()
+                                    .gap(px(6.))
+                                    .min_w_0()
+                                    .child(mono().text_size(px(12.5)).child(ci.name.clone()))
+                                    .when(ci.init, |d| {
+                                        d.child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(c(LABEL))
+                                                .child("init"),
+                                        )
+                                    }),
+                            )
+                            .child(container_pill(ci)),
+                    );
+                    if !compact {
+                        let restarts = if ci.restarts > 0 {
+                            format!(" · {} restarts", ci.restarts)
+                        } else {
+                            String::new()
+                        };
+                        let last = ci
+                            .last_terminated
+                            .as_ref()
+                            .map(|(code, reason)| format!(" · last exit {code} ({reason})"))
+                            .unwrap_or_default();
+                        row = row.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(c(MUTED))
+                                .child(format!("{}{restarts}{last}", ci.image)),
+                        );
+                        if let ContainerState::Waiting {
+                            message: Some(m), ..
+                        } = &ci.state
+                        {
+                            row = row.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(c(LABEL))
+                                    .line_clamp(2)
+                                    .child(m.clone()),
+                            );
+                        }
+                    }
+                    ctrs = ctrs.child(row);
+                }
+                let image = p
+                    .containers
+                    .iter()
+                    .find(|c| !c.init)
+                    .map(|c| c.image.clone())
+                    .unwrap_or_default();
+                let image_short = image.rsplit('/').next().unwrap_or(&image).to_string();
+                let grid = card()
+                    .child(
+                        h_flex()
+                            .gap(px(12.))
+                            .child(
+                                kv("Node", mono_v(p.node.clone().unwrap_or_else(|| "–".into())))
+                                    .flex_1(),
+                            )
+                            .child(
+                                kv(
+                                    "Pod IP",
+                                    mono_v(p.pod_ip.clone().unwrap_or_else(|| "–".into())),
+                                )
+                                .flex_1(),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(12.))
+                            .child(kv("Owner", self.owner_link(o, cx)).flex_1())
+                            .child(
+                                kv(
+                                    "QoS",
+                                    div().child(p.qos.clone().unwrap_or_else(|| "–".into())),
+                                )
+                                .flex_1(),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(12.))
+                            .child(kv("Image", mono_v(image_short)).flex_1())
+                            .child(
+                                kv(
+                                    "Age",
+                                    div().child(
+                                        o.created
+                                            .map(|c| format_age_long(now - c))
+                                            .unwrap_or_default(),
+                                    ),
+                                )
+                                .flex_1(),
+                            ),
+                    );
+                col = col.child(ctrs).child(grid);
+            }
+            other => {
+                let mut info = card().child(
+                    h_flex()
+                        .gap(px(12.))
+                        .child(kv("Status", div().child(o.status_text())).flex_1())
+                        .child(
+                            kv(
+                                "Age",
+                                div().child(
+                                    o.created
+                                        .map(|c| format_age_long(now - c))
+                                        .unwrap_or_default(),
+                                ),
+                            )
+                            .flex_1(),
+                        ),
+                );
+                match other {
+                    ObjectData::Workload(w) => {
+                        if let Some(s) = &w.schedule {
+                            info = info.child(kv("Schedule", mono_v(s.clone())));
+                        } else if o.key.kind == Kind::Job {
+                            info = info.child(kv(
+                                "Completions",
+                                div().child(format!(
+                                    "{}/{}",
+                                    w.succeeded,
+                                    w.completions.unwrap_or(1)
+                                )),
+                            ));
+                        } else {
+                            info = info.child(kv(
+                                "Replicas",
+                                div().child(format!(
+                                    "{} desired · {} ready · {} up-to-date · {} available",
+                                    w.desired, w.ready, w.up_to_date, w.available
+                                )),
+                            ));
+                        }
+                        if !w.images.is_empty() {
+                            info = info.child(kv("Images", mono_v(w.images.join(", "))));
+                        }
+                    }
+                    ObjectData::Node(n) => {
+                        info = info
+                            .child(kv(
+                                "Roles",
+                                div().child(if n.roles.is_empty() {
+                                    "<none>".into()
+                                } else {
+                                    n.roles.join(", ")
+                                }),
+                            ))
+                            .child(kv("Kubelet", div().child(n.version.clone())))
+                            .child(kv("OS image", div().child(n.os_image.clone())))
+                            .child(kv(
+                                "Allocatable",
+                                div().child(format!(
+                                    "{} CPU · {} memory",
+                                    n.allocatable
+                                        .cpu_milli
+                                        .map(orrery_core::quantity::format_cpu)
+                                        .unwrap_or_default(),
+                                    n.allocatable
+                                        .mem_bytes
+                                        .map(orrery_core::quantity::format_mem)
+                                        .unwrap_or_default()
+                                )),
+                            ));
+                    }
+                    ObjectData::Service(s) => {
+                        info = info
+                            .child(kv("Type", div().child(s.type_.clone())))
+                            .child(kv(
+                                "Cluster IP",
+                                mono_v(s.cluster_ip.clone().unwrap_or_default()),
+                            ))
+                            .child(kv("Ports", mono_v(s.ports.clone())));
+                    }
+                    ObjectData::Ingress(i) => {
+                        info = info.child(kv("Hosts", mono_v(i.hosts.join(", "))));
+                    }
+                    ObjectData::Flux(f) => {
+                        if let Some(m) = &f.message {
+                            info = info.child(kv("Message", div().child(m.clone())));
+                        }
+                    }
+                    ObjectData::Meta if o.key.kind == Kind::Secret => {
+                        info = info.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(c(MUTED))
+                                .child("Secret values are never shown."),
+                        );
+                    }
+                    _ => {}
+                }
+                if !o.labels.is_empty() {
+                    let mut labels = h_flex().flex_wrap().gap(px(6.));
+                    for (k, v) in o.labels.iter().take(12) {
+                        labels = labels.child(
+                            pill(format!("{k}={v}"), c(MUTED), c(NEUTRAL_BG))
+                                .font_family(MONO_FONT),
+                        );
+                    }
+                    info = info.child(kv("Labels", labels));
+                }
+                if o.controller().is_some() {
+                    info = info.child(kv("Owner", self.owner_link(o, cx)));
+                }
+                col = col.child(info);
+            }
+        }
+        col.child(self.render_events_card(&events, if compact { 3 } else { 8 }, now))
+    }
+
+    fn render_events_tab(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let now = now_unix();
+        let events = self.events(cx);
+        let mut rows = v_flex()
+            .border_1()
+            .border_color(c(BORDER))
+            .rounded(px(10.))
+            .bg(c(TABLE))
+            .child(
+                h_flex()
+                    .px(px(12.))
+                    .py(px(9.))
+                    .border_b_1()
+                    .border_color(c(BORDER))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(LABEL))
+                    .child(div().w(px(90.)).child("Type"))
+                    .child(div().w(px(160.)).child("Reason"))
+                    .child(div().w(px(90.)).child("Last seen"))
+                    .child(div().w(px(60.)).child("Count"))
+                    .child(div().flex_1().child("Message")),
+            );
+        if events.is_empty() {
+            rows = rows.child(empty_state(
+                "No events",
+                "Kubernetes keeps events for about an hour.",
+            ));
+        }
+        for e in &events {
+            let Some(ev) = e.event() else { continue };
+            rows = rows.child(
+                h_flex()
+                    .items_start()
+                    .px(px(12.))
+                    .py(px(9.))
+                    .border_b_1()
+                    .border_color(c(ROW_BORDER))
+                    .text_size(px(13.))
+                    .child(div().w(px(90.)).child(tone_pill(
+                        if ev.warning { "Warning" } else { "Normal" },
+                        if ev.warning {
+                            Tone::Warning
+                        } else {
+                            Tone::Neutral
+                        },
+                    )))
+                    .child(div().w(px(160.)).child(ev.reason.clone()))
+                    .child(
+                        div()
+                            .w(px(90.))
+                            .text_color(c(MUTED))
+                            .child(ago(ev.last_seen, now)),
+                    )
+                    .child(
+                        div()
+                            .w(px(60.))
+                            .text_color(c(MUTED))
+                            .child(ev.count.to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_color(c(TEXT_SOFT))
+                            .child(ev.message.clone()),
+                    ),
+            );
+        }
+        v_flex()
+            .id("events-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .child(rows)
+    }
+
+    fn render_yaml_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let toolbar = h_flex()
+            .gap(px(8.))
+            .child(
+                btn(
+                    "yaml-managed",
+                    if self.show_managed {
+                        "Hide managedFields"
+                    } else {
+                        "Show managedFields"
+                    },
+                )
+                .h(px(30.))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.show_managed = !this.show_managed;
+                    this.sync_editor(window, cx);
+                    cx.notify();
+                })),
+            )
+            .child(
+                btn("yaml-reload", "Reload")
+                    .h(px(30.))
+                    .on_click(cx.listener(|this, _, window, cx| this.fetch_yaml(window, cx))),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(c(LABEL))
+                    .child("Read-only · editing arrives after v0.1"),
+            );
+        let body: AnyElement = match &self.yaml {
+            YamlState::Idle | YamlState::Loading => {
+                empty_state("Loading YAML…", "Fetching the object from the API server.")
+                    .into_any_element()
+            }
+            YamlState::Failed(e) => {
+                empty_state("Could not load YAML", e.clone()).into_any_element()
+            }
+            YamlState::Loaded(_) => div()
+                .size_full()
+                .border_1()
+                .border_color(c(BORDER))
+                .rounded(px(10.))
+                .overflow_hidden()
+                .bg(c(CODE))
+                .font_family(MONO_FONT)
+                .child(
+                    Editor::new(&self.editor)
+                        .readonly(true)
+                        .bordered(false)
+                        .h_full(),
+                )
+                .into_any_element(),
+        };
+        v_flex()
+            .size_full()
+            .gap(px(10.))
+            .child(toolbar)
+            .child(div().flex_1().min_h_0().child(body))
+            .into_any_element()
+    }
+}
+
+impl Render for DetailPage {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let object = self.object(cx);
+        let is_pod = self.key.kind == Kind::Pod;
+        let production = self.key.cluster.is_production();
+        let event_count = self
+            .events(cx)
+            .iter()
+            .filter(|e| e.event().is_some_and(|ev| ev.warning))
+            .count();
+        let status = self.header_status(object.as_ref());
+        let kind = self.key.kind;
+
+        let mut tabs = h_flex()
+            .gap(px(22.))
+            .border_b_1()
+            .border_color(c(BORDER_SOFT));
+        let mut tab_list = vec![(Tab::Summary, "Summary")];
+        if is_pod {
+            tab_list.push((Tab::Logs, "Logs"));
+        }
+        tab_list.push((Tab::Yaml, "YAML"));
+        tab_list.push((Tab::Events, "Events"));
+        for (tab, label) in tab_list {
+            let on = self.tab == tab;
+            tabs = tabs.child(
+                h_flex()
+                    .id(SharedString::from(format!("dtab-{label}")))
+                    .gap(px(6.))
+                    .py(px(10.))
+                    .px(px(2.))
+                    .mb(px(-1.))
+                    .border_b_2()
+                    .border_color(if on { c(ACCENT) } else { transparent_black() })
+                    .text_size(px(13.))
+                    .text_color(c(if on { TEXT } else { MUTED }))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(c(TEXT)))
+                    .on_click(cx.listener(move |this, _, window, cx| this.set_tab(tab, window, cx)))
+                    .child(label)
+                    .when(tab == Tab::Events && event_count > 0, |d| {
+                        d.child(div().text_color(c(WARNING)).child(event_count.to_string()))
+                    }),
+            );
+        }
+
+        let body: AnyElement = match self.tab {
+            Tab::Summary => v_flex()
+                .id("summary-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .child(div().max_w(px(760.)).child(self.render_summary_cards(
+                    object.as_ref(),
+                    false,
+                    cx,
+                )))
+                .into_any_element(),
+            Tab::Logs => h_flex()
+                .size_full()
+                .items_stretch()
+                .gap(px(14.))
+                .child(
+                    div()
+                        .id("logs-side")
+                        .w(px(340.))
+                        .flex_none()
+                        .overflow_y_scroll()
+                        .child(self.render_summary_cards(object.as_ref(), true, cx)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .children(self.logs.clone()),
+                )
+                .into_any_element(),
+            Tab::Yaml => self.render_yaml_tab(cx),
+            Tab::Events => self.render_events_tab(cx).into_any_element(),
+        };
+
+        let cluster = self.key.cluster.clone();
+        v_flex()
+            .size_full()
+            .px(px(28.))
+            .pt(px(22.))
+            .pb(px(20.))
+            .gap(px(14.))
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .text_size(px(12.5))
+                    .text_color(c(LABEL))
+                    .child(cluster_dot(&cluster, 8.))
+                    .child(mono().child(cluster.to_string()))
+                    .when_some(self.key.namespace.clone(), |d, ns| {
+                        d.child("/").child(ns.to_string())
+                    })
+                    .child("/")
+                    .child(
+                        div()
+                            .id("crumb-kind")
+                            .text_color(c(LINK))
+                            .cursor_pointer()
+                            .child(kind.title())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.state
+                                    .update(cx, |s, cx| s.navigate(Page::Resources(kind), cx));
+                            })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        h_flex()
+                            .gap(px(12.))
+                            .min_w_0()
+                            .child(
+                                mono()
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(self.key.name.to_string()),
+                            )
+                            .when_some(status, |d, (text, tone)| d.child(tone_pill(text, tone))),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .when(production, |d| {
+                                d.child(
+                                    pill("Production · read-only", c(DANGER_TEXT), c(DANGER_BG))
+                                        .h(px(34.))
+                                        .px(px(12.))
+                                        .rounded(px(8.)),
+                                )
+                            })
+                            .when(!production, |d| {
+                                d.child(
+                                    pill("Read-only", c(MUTED), c(NEUTRAL_BG))
+                                        .h(px(34.))
+                                        .px(px(12.))
+                                        .rounded(px(8.)),
+                                )
+                            }),
+                    ),
+            )
+            .child(tabs)
+            .child(div().flex_1().min_h_0().child(body))
+    }
+}

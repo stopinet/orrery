@@ -8,7 +8,7 @@ pub enum Page {
     Clusters,
     Health,
     Resources(Kind),
-    PodDetail(ObjectKey),
+    Detail(ObjectKey),
     Connections,
 }
 
@@ -18,7 +18,7 @@ impl Page {
             Page::Clusters => "Clusters".into(),
             Page::Health => "Health".into(),
             Page::Resources(k) => k.title().into(),
-            Page::PodDetail(k) => k.name.to_string(),
+            Page::Detail(k) => k.name.to_string(),
             Page::Connections => "Connections".into(),
         }
     }
@@ -29,7 +29,7 @@ impl Page {
             Page::Clusters => SidebarItem::Clusters,
             Page::Health => SidebarItem::Health,
             Page::Resources(k) => SidebarItem::Kind(*k),
-            Page::PodDetail(_) => SidebarItem::Kind(Kind::Pod),
+            Page::Detail(k) => SidebarItem::Kind(k.kind),
             Page::Connections => SidebarItem::Connections,
         }
     }
@@ -52,7 +52,10 @@ pub struct History {
 
 impl History {
     pub fn new(start: Page) -> Self {
-        Self { entries: vec![start], index: 0 }
+        Self {
+            entries: vec![start],
+            index: 0,
+        }
     }
 
     pub fn current(&self) -> &Page {

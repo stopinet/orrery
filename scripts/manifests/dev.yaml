@@ -1,0 +1,236 @@
+# Sample workloads for kind-orrery-dev.
+apiVersion: v1
+kind: Namespace
+metadata: {name: payments}
+---
+apiVersion: v1
+kind: Namespace
+metadata: {name: search}
+---
+apiVersion: v1
+kind: Namespace
+metadata: {name: checkout}
+---
+apiVersion: v1
+kind: Namespace
+metadata: {name: jobs}
+---
+apiVersion: v1
+kind: Namespace
+metadata: {name: data}
+---
+# Healthy web deployment with a sidecar that logs steadily.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web, namespace: payments, labels: {app: web}}
+spec:
+  replicas: 3
+  selector: {matchLabels: {app: web}}
+  template:
+    metadata: {labels: {app: web}}
+    spec:
+      containers:
+      - name: web
+        image: busybox:1.37
+        command: ["sh", "-c", "i=0; while true; do i=$((i+1)); echo \"INFO GET /v1/charges/$i 200 $((RANDOM%50))ms\"; if [ $((i%20)) -eq 0 ]; then echo \"WARN slow upstream ledger-db latency=$((RANDOM%900))ms\"; fi; if [ $((i%57)) -eq 0 ]; then echo \"ERROR payment declined: card_expired id=$i\"; fi; sleep 0.5; done"]
+        resources:
+          requests: {cpu: 20m, memory: 16Mi}
+          limits: {cpu: 200m, memory: 64Mi}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: web, namespace: payments}
+spec:
+  selector: {app: web}
+  ports: [{name: http, port: 80, targetPort: 8080}]
+---
+# Crash-looping deployment.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: payment-api, namespace: payments, labels: {app: payment-api}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: payment-api}}
+  template:
+    metadata: {labels: {app: payment-api}}
+    spec:
+      containers:
+      - name: payment-api
+        image: busybox:1.37
+        command: ["sh", "-c", "echo 'INFO starting payment-api version=2.14.0'; echo 'INFO connecting to postgres host=ledger-db.payments.svc port=5432'; sleep 2; echo 'WARN postgres not ready, retrying (1/3)'; sleep 1; echo 'ERROR dial tcp 10.0.7.23:5432: connect: connection refused'; echo 'ERROR fatal: could not initialise ledger store'; exit 1"]
+        resources:
+          requests: {cpu: 50m, memory: 32Mi}
+          limits: {cpu: 250m, memory: 64Mi}
+---
+# Holds ~58Mi in a memory-backed volume against a 64Mi limit (near limit).
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: indexer, namespace: search, labels: {app: indexer}}
+spec:
+  serviceName: indexer
+  replicas: 1
+  selector: {matchLabels: {app: indexer}}
+  template:
+    metadata: {labels: {app: indexer}}
+    spec:
+      containers:
+      - name: indexer
+        image: busybox:1.37
+        command: ["sh", "-c", "head -c 58m /dev/zero > /cache/blob; echo 'INFO index loaded into memory'; while true; do sleep 30; echo 'INFO indexed 1200 documents'; done"]
+        resources:
+          requests: {cpu: 10m, memory: 32Mi}
+          limits: {cpu: 100m, memory: 64Mi}
+        volumeMounts: [{name: cache, mountPath: /cache}]
+      volumes:
+      - name: cache
+        emptyDir: {medium: Memory}
+---
+# Exceeds its memory limit and is OOM killed.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: report-builder, namespace: search, labels: {app: report-builder}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: report-builder}}
+  template:
+    metadata: {labels: {app: report-builder}}
+    spec:
+      containers:
+      - name: builder
+        image: busybox:1.37
+        command: ["sh", "-c", "echo 'INFO building report'; sleep 5; head -c 200m /dev/zero > /cache/blob; sleep 3600"]
+        resources:
+          requests: {cpu: 10m, memory: 32Mi}
+          limits: {cpu: 100m, memory: 48Mi}
+        volumeMounts: [{name: cache, mountPath: /cache}]
+      volumes:
+      - name: cache
+        emptyDir: {medium: Memory}
+---
+# Never schedules (requests more CPU than any node has).
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: checkout-web, namespace: checkout, labels: {app: checkout-web}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: checkout-web}}
+  template:
+    metadata: {labels: {app: checkout-web}}
+    spec:
+      containers:
+      - name: web
+        image: busybox:1.37
+        command: ["sleep", "3600"]
+        resources:
+          requests: {cpu: "64", memory: 64Mi}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: node-agent, namespace: kube-system, labels: {app: node-agent}}
+spec:
+  selector: {matchLabels: {app: node-agent}}
+  template:
+    metadata: {labels: {app: node-agent}}
+    spec:
+      containers:
+      - name: agent
+        image: busybox:1.37
+        command: ["sh", "-c", "while true; do echo \"INFO scraped node metrics\"; sleep 10; done"]
+        resources:
+          requests: {cpu: 100m, memory: 16Mi}
+---
+apiVersion: batch/v1
+kind: Job
+metadata: {name: nightly-report, namespace: jobs}
+spec:
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+      - name: report
+        image: busybox:1.37
+        command: ["sh", "-c", "echo 'INFO report generated'; exit 0"]
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: cleanup, namespace: jobs}
+spec:
+  schedule: "*/5 * * * *"
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+          - name: cleanup
+            image: busybox:1.37
+            command: ["sh", "-c", "echo 'INFO cleaned up 3 files'"]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: payment-api-config, namespace: payments}
+data:
+  config.yaml: |
+    ledger:
+      host: ledger-db.payments.svc
+      port: 5432
+---
+apiVersion: v1
+kind: Secret
+metadata: {name: payment-api-db, namespace: payments}
+type: Opaque
+stringData:
+  password: not-a-real-password
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata: {name: web, namespace: payments}
+spec:
+  rules:
+  - host: pay.orrery.local
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend: {service: {name: web, port: {number: 80}}}
+---
+# Minimal Flux CRDs (status only) so the GitOps group shows up.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: helmreleases.helm.toolkit.fluxcd.io}
+spec:
+  group: helm.toolkit.fluxcd.io
+  names: {kind: HelmRelease, plural: helmreleases, singular: helmrelease, shortNames: [hr]}
+  scope: Namespaced
+  versions:
+  - name: v2
+    served: true
+    storage: true
+    subresources: {status: {}}
+    schema:
+      openAPIV3Schema: {type: object, x-kubernetes-preserve-unknown-fields: true}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: kustomizations.kustomize.toolkit.fluxcd.io}
+spec:
+  group: kustomize.toolkit.fluxcd.io
+  names: {kind: Kustomization, plural: kustomizations, singular: kustomization, shortNames: [ks]}
+  scope: Namespaced
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    subresources: {status: {}}
+    schema:
+      openAPIV3Schema: {type: object, x-kubernetes-preserve-unknown-fields: true}
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata: {name: ledger-db, namespace: data}
+spec: {interval: 5m, chart: {spec: {chart: postgresql, sourceRef: {kind: HelmRepository, name: bitnami}}}}
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata: {name: redis, namespace: data}
+spec: {interval: 5m, chart: {spec: {chart: redis, sourceRef: {kind: HelmRepository, name: bitnami}}}}

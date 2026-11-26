@@ -1,0 +1,260 @@
+//! Minimal, deterministic JSON-to-YAML emitter for the read-only YAML view.
+//!
+//! Kubernetes objects are JSON on the wire; YAML here is only for display, so a
+//! small emitter avoids depending on a YAML crate. Strings that YAML would read as
+//! something else are quoted; multi-line strings use block scalars.
+
+use serde_json::Value;
+
+/// Removes `metadata.managedFields` (hidden by default in the YAML view).
+pub fn strip_managed_fields(v: &mut Value) {
+    if let Some(meta) = v.get_mut("metadata").and_then(Value::as_object_mut) {
+        meta.remove("managedFields");
+    }
+}
+
+/// Replaces Secret values so they are never displayed.
+pub fn redact_secret(v: &mut Value) {
+    for field in ["data", "stringData"] {
+        if let Some(map) = v.get_mut(field).and_then(Value::as_object_mut) {
+            for val in map.values_mut() {
+                *val = Value::String("••••••••".into());
+            }
+        }
+    }
+    if let Some(ann) = v
+        .get_mut("metadata")
+        .and_then(|m| m.get_mut("annotations"))
+        .and_then(Value::as_object_mut)
+    {
+        // kubectl apply stores the full manifest (including values) here.
+        if ann.contains_key("kubectl.kubernetes.io/last-applied-configuration") {
+            ann.insert(
+                "kubectl.kubernetes.io/last-applied-configuration".into(),
+                Value::String("••••••••".into()),
+            );
+        }
+    }
+}
+
+pub fn to_yaml(v: &Value) -> String {
+    let mut out = String::new();
+    match v {
+        Value::Object(map) if !map.is_empty() => write_map(&mut out, map, 0),
+        Value::Array(items) if !items.is_empty() => write_seq(&mut out, items, 0),
+        other => {
+            out.push_str(&scalar(other));
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn indent(out: &mut String, n: usize) {
+    for _ in 0..n {
+        out.push(' ');
+    }
+}
+
+fn write_map(out: &mut String, map: &serde_json::Map<String, Value>, level: usize) {
+    for (k, v) in map {
+        indent(out, level);
+        out.push_str(&key(k));
+        out.push(':');
+        write_value_after_key(out, v, level);
+    }
+}
+
+fn write_value_after_key(out: &mut String, v: &Value, level: usize) {
+    match v {
+        Value::Object(m) if !m.is_empty() => {
+            out.push('\n');
+            write_map(out, m, level + 2);
+        }
+        Value::Array(a) if !a.is_empty() => {
+            out.push('\n');
+            write_seq(out, a, level);
+        }
+        Value::String(s) if s.contains('\n') => {
+            out.push_str(if s.ends_with('\n') { " |\n" } else { " |-\n" });
+            for line in s.trim_end_matches('\n').split('\n') {
+                if !line.is_empty() {
+                    indent(out, level + 2);
+                    out.push_str(line);
+                }
+                out.push('\n');
+            }
+        }
+        other => {
+            out.push(' ');
+            out.push_str(&scalar(other));
+            out.push('\n');
+        }
+    }
+}
+
+fn write_seq(out: &mut String, items: &[Value], level: usize) {
+    for item in items {
+        indent(out, level);
+        out.push_str("- ");
+        match item {
+            Value::Object(m) if !m.is_empty() => {
+                let mut first = true;
+                for (k, v) in m {
+                    if !first {
+                        indent(out, level + 2);
+                    }
+                    first = false;
+                    out.push_str(&key(k));
+                    out.push(':');
+                    write_value_after_key(out, v, level + 2);
+                }
+            }
+            Value::Array(a) if !a.is_empty() => {
+                out.push('\n');
+                write_seq(out, a, level + 2);
+            }
+            Value::String(s) if s.contains('\n') => {
+                out.push_str(&quote(s));
+                out.push('\n');
+            }
+            other => {
+                out.push_str(&scalar(other));
+                out.push('\n');
+            }
+        }
+    }
+}
+
+fn key(k: &str) -> String {
+    if needs_quotes(k) {
+        quote(k)
+    } else {
+        k.to_string()
+    }
+}
+
+fn scalar(v: &Value) -> String {
+    match v {
+        Value::Null => "null".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => {
+            if needs_quotes(s) {
+                quote(s)
+            } else {
+                s.clone()
+            }
+        }
+        Value::Object(_) => "{}".into(),
+        Value::Array(_) => "[]".into(),
+    }
+}
+
+fn needs_quotes(s: &str) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    let lower = s.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "true" | "false" | "yes" | "no" | "on" | "off" | "null" | "~" | "y" | "n"
+    ) {
+        return true;
+    }
+    if s.parse::<f64>().is_ok() || s.starts_with("0x") || s.starts_with("0o") {
+        return true;
+    }
+    let first = s.chars().next().unwrap();
+    if "-?:,[]{}#&*!|>'\"%@` ".contains(first) {
+        return true;
+    }
+    if s.ends_with(' ') || s.ends_with(':') {
+        return true;
+    }
+    s.contains(": ") || s.contains(" #") || s.contains('\t') || s.contains('\n')
+}
+
+fn quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn emits_nested_maps_and_lists() {
+        let v = json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "web-0", "labels": {"app": "web"}, "managedFields": [{"manager": "x"}]},
+            "spec": {"containers": [{"name": "web", "image": "nginx:1.27", "ports": [{"containerPort": 80}]}], "restartPolicy": "Always"},
+            "status": {"ready": true, "empty": {}, "none": [], "n": null}
+        });
+        let mut v2 = v.clone();
+        strip_managed_fields(&mut v2);
+        let y = to_yaml(&v2);
+        let expected = "\
+apiVersion: v1
+kind: Pod
+metadata:
+  name: web-0
+  labels:
+    app: web
+spec:
+  containers:
+  - name: web
+    image: nginx:1.27
+    ports:
+    - containerPort: 80
+  restartPolicy: Always
+status:
+  ready: true
+  empty: {}
+  none: []
+  \"n\": null
+";
+        assert_eq!(y, expected);
+    }
+
+    #[test]
+    fn quotes_ambiguous_strings() {
+        let v = json!({"a": "true", "b": "123", "c": "", "d": "x: y", "e": "plain", "f": "*", "g": "1.5"});
+        let y = to_yaml(&v);
+        assert!(y.contains("a: \"true\""));
+        assert!(y.contains("b: \"123\""));
+        assert!(y.contains("c: \"\""));
+        assert!(y.contains("d: \"x: y\""));
+        assert!(y.contains("e: plain"));
+        assert!(y.contains("f: \"*\""));
+        assert!(y.contains("g: \"1.5\""));
+    }
+
+    #[test]
+    fn block_scalars() {
+        let v = json!({"data": {"config.yaml": "a: 1\nb: 2\n"}});
+        assert_eq!(to_yaml(&v), "data:\n  config.yaml: |\n    a: 1\n    b: 2\n");
+    }
+
+    #[test]
+    fn redacts_secrets() {
+        let mut v = json!({"kind": "Secret", "data": {"password": "aHVudGVyMg=="}});
+        redact_secret(&mut v);
+        assert_eq!(v["data"]["password"], "••••••••");
+    }
+}

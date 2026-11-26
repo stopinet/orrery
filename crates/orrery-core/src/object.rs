@@ -20,7 +20,12 @@ pub struct ObjectKey {
 
 impl ObjectKey {
     pub fn new(cluster: ClusterId, kind: Kind, namespace: Option<&str>, name: &str) -> Self {
-        Self { cluster, kind, namespace: namespace.map(Arc::from), name: Arc::from(name) }
+        Self {
+            cluster,
+            kind,
+            namespace: namespace.map(Arc::from),
+            name: Arc::from(name),
+        }
     }
 
     pub fn namespace(&self) -> &str {
@@ -58,7 +63,10 @@ impl Resources {
         if !any {
             return Resources::default();
         }
-        Resources { cpu_milli: cpu, mem_bytes: mem }
+        Resources {
+            cpu_milli: cpu,
+            mem_bytes: mem,
+        }
     }
 
     /// Like [`Resources::sum`] but treats missing values as zero, returning `None`
@@ -79,9 +87,18 @@ impl Resources {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContainerState {
-    Running { started_at: Option<i64> },
-    Waiting { reason: String, message: Option<String> },
-    Terminated { exit_code: i32, reason: String, finished_at: Option<i64> },
+    Running {
+        started_at: Option<i64>,
+    },
+    Waiting {
+        reason: String,
+        message: Option<String>,
+    },
+    Terminated {
+        exit_code: i32,
+        reason: String,
+        finished_at: Option<i64>,
+    },
     Unknown,
 }
 
@@ -213,7 +230,9 @@ pub enum ObjectData {
     Event(EventInfo),
     Service(ServiceInfo),
     Ingress(IngressInfo),
-    Namespace { phase: String },
+    Namespace {
+        phase: String,
+    },
     /// ConfigMaps and Secrets are watched metadata-only.
     Meta,
     Flux(FluxInfo),
@@ -278,11 +297,17 @@ impl Object {
     }
 
     pub fn controller(&self) -> Option<&OwnerRef> {
-        self.owners.iter().find(|o| o.controller).or(self.owners.first())
+        self.owners
+            .iter()
+            .find(|o| o.controller)
+            .or(self.owners.first())
     }
 
     pub fn label(&self, key: &str) -> Option<&str> {
-        self.labels.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+        self.labels
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
     }
 
     /// Text for the Status column.
@@ -331,7 +356,11 @@ impl Object {
                 }
             },
             ObjectData::Node(n) => {
-                let mut s = if n.ready { "Ready".to_string() } else { "NotReady".to_string() };
+                let mut s = if n.ready {
+                    "Ready".to_string()
+                } else {
+                    "NotReady".to_string()
+                };
                 if n.unschedulable {
                     s.push_str(", SchedulingDisabled");
                 }
@@ -508,20 +537,47 @@ mod tests {
 
     #[test]
     fn pod_classes() {
-        assert_eq!(pod("c", "ns", "a", "Running").status_class(), StatusClass::Ok);
-        assert_eq!(pod("c", "ns", "a", "CrashLoopBackOff").status_class(), StatusClass::Problem);
-        assert_eq!(pod("c", "ns", "a", "Pending").status_class(), StatusClass::Pending);
-        assert_eq!(pod("c", "ns", "a", "Completed").status_class(), StatusClass::Completed);
+        assert_eq!(
+            pod("c", "ns", "a", "Running").status_class(),
+            StatusClass::Ok
+        );
+        assert_eq!(
+            pod("c", "ns", "a", "CrashLoopBackOff").status_class(),
+            StatusClass::Problem
+        );
+        assert_eq!(
+            pod("c", "ns", "a", "Pending").status_class(),
+            StatusClass::Pending
+        );
+        assert_eq!(
+            pod("c", "ns", "a", "Completed").status_class(),
+            StatusClass::Completed
+        );
     }
 
     #[test]
     fn resource_sums() {
-        let a = Resources { cpu_milli: Some(100), mem_bytes: Some(10) };
-        let b = Resources { cpu_milli: None, mem_bytes: Some(5) };
-        assert_eq!(Resources::sum([&a, &b]), Resources { cpu_milli: None, mem_bytes: Some(15) });
+        let a = Resources {
+            cpu_milli: Some(100),
+            mem_bytes: Some(10),
+        };
+        let b = Resources {
+            cpu_milli: None,
+            mem_bytes: Some(5),
+        };
+        assert_eq!(
+            Resources::sum([&a, &b]),
+            Resources {
+                cpu_milli: None,
+                mem_bytes: Some(15)
+            }
+        );
         assert_eq!(
             Resources::sum_partial([&a, &b]),
-            Resources { cpu_milli: Some(100), mem_bytes: Some(15) }
+            Resources {
+                cpu_milli: Some(100),
+                mem_bytes: Some(15)
+            }
         );
         assert_eq!(Resources::sum(std::iter::empty()), Resources::default());
     }

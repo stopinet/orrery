@@ -1,0 +1,765 @@
+//! Converts Kubernetes API objects into compact `orrery_core::Object` summaries.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use k8s_openapi::api::apps::v1::{DaemonSet, Deployment, ReplicaSet, StatefulSet};
+use k8s_openapi::api::batch::v1::{CronJob, Job};
+use k8s_openapi::api::core::v1::{
+    Container, ContainerStatus, Event, Namespace, Node, Pod, ResourceRequirements, Service,
+};
+use k8s_openapi::api::networking::v1::Ingress;
+use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
+use kube::core::DynamicObject;
+use orrery_core::object::{
+    ContainerInfo, ContainerState, EventInfo, FluxInfo, IngressInfo, NodeInfo, OwnerRef, PodInfo,
+    PodPhase, Resources, ServiceInfo, WorkloadInfo,
+};
+use orrery_core::quantity::{parse_cpu_milli, parse_mem_bytes};
+use orrery_core::{ClusterId, Kind, Object, ObjectData, ObjectKey};
+
+pub fn ts(t: &Option<Time>) -> Option<i64> {
+    t.as_ref().map(|t| t.0.as_second())
+}
+
+pub fn base(cluster: &ClusterId, kind: Kind, meta: &ObjectMeta, data: ObjectData) -> Object {
+    Object {
+        key: ObjectKey {
+            cluster: cluster.clone(),
+            kind,
+            namespace: meta.namespace.as_deref().map(Arc::from),
+            name: Arc::from(meta.name.as_deref().unwrap_or("")),
+        },
+        uid: meta.uid.clone().unwrap_or_default(),
+        resource_version: meta.resource_version.clone().unwrap_or_default(),
+        created: ts(&meta.creation_timestamp),
+        labels: meta
+            .labels
+            .as_ref()
+            .map(|l| l.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default(),
+        owners: meta
+            .owner_references
+            .as_ref()
+            .map(|refs| {
+                refs.iter()
+                    .map(|r| OwnerRef {
+                        kind: r.kind.clone(),
+                        name: r.name.clone(),
+                        uid: r.uid.clone(),
+                        controller: r.controller.unwrap_or(false),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        data,
+    }
+}
+
+fn q_cpu(m: Option<&BTreeMap<String, Quantity>>) -> Option<u64> {
+    m.and_then(|m| m.get("cpu"))
+        .and_then(|q| parse_cpu_milli(&q.0))
+}
+
+fn q_mem(m: Option<&BTreeMap<String, Quantity>>) -> Option<u64> {
+    m.and_then(|m| m.get("memory"))
+        .and_then(|q| parse_mem_bytes(&q.0))
+}
+
+fn reqs(r: Option<&ResourceRequirements>) -> (Resources, Resources) {
+    let requests = Resources {
+        cpu_milli: q_cpu(r.and_then(|r| r.requests.as_ref())),
+        mem_bytes: q_mem(r.and_then(|r| r.requests.as_ref())),
+    };
+    let limits = Resources {
+        cpu_milli: q_cpu(r.and_then(|r| r.limits.as_ref())),
+        mem_bytes: q_mem(r.and_then(|r| r.limits.as_ref())),
+    };
+    // Kubernetes defaults requests to limits when only limits are set.
+    let requests = Resources {
+        cpu_milli: requests.cpu_milli.or(limits.cpu_milli),
+        mem_bytes: requests.mem_bytes.or(limits.mem_bytes),
+    };
+    (requests, limits)
+}
+
+fn container_info(c: &Container, status: Option<&ContainerStatus>, init: bool) -> ContainerInfo {
+    let (requests, limits) = reqs(c.resources.as_ref());
+    let state = match status.and_then(|s| s.state.as_ref()) {
+        Some(s) => {
+            if let Some(r) = &s.running {
+                ContainerState::Running {
+                    started_at: ts(&r.started_at),
+                }
+            } else if let Some(w) = &s.waiting {
+                ContainerState::Waiting {
+                    reason: w.reason.clone().unwrap_or_else(|| "Waiting".into()),
+                    message: w.message.clone(),
+                }
+            } else if let Some(t) = &s.terminated {
+                ContainerState::Terminated {
+                    exit_code: t.exit_code,
+                    reason: t.reason.clone().unwrap_or_else(|| "Terminated".into()),
+                    finished_at: ts(&t.finished_at),
+                }
+            } else {
+                ContainerState::Unknown
+            }
+        }
+        None => ContainerState::Unknown,
+    };
+    let last_terminated = status
+        .and_then(|s| s.last_state.as_ref())
+        .and_then(|s| s.terminated.as_ref())
+        .map(|t| (t.exit_code, t.reason.clone().unwrap_or_default()));
+    ContainerInfo {
+        name: c.name.clone(),
+        image: c.image.clone().unwrap_or_default(),
+        init,
+        ready: status.map(|s| s.ready).unwrap_or(false),
+        restarts: status.map(|s| s.restart_count.max(0) as u32).unwrap_or(0),
+        state,
+        last_terminated,
+        requests,
+        limits,
+    }
+}
+
+/// kubectl-style pod status (mirrors `kubectl get pods` STATUS column).
+fn pod_status_text(pod: &Pod, phase: PodPhase) -> String {
+    let status = pod.status.as_ref();
+    let mut reason = status.and_then(|s| s.reason.clone()).unwrap_or_else(|| {
+        match phase {
+            PodPhase::Pending => "Pending",
+            PodPhase::Running => "Running",
+            PodPhase::Succeeded => "Completed",
+            PodPhase::Failed => "Failed",
+            PodPhase::Unknown => "Unknown",
+        }
+        .to_string()
+    });
+
+    // Init containers.
+    let init_total = pod
+        .spec
+        .as_ref()
+        .and_then(|s| s.init_containers.as_ref())
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let mut initializing = false;
+    if let Some(statuses) = status.and_then(|s| s.init_container_statuses.as_ref()) {
+        for (i, cs) in statuses.iter().enumerate() {
+            let st = cs.state.as_ref();
+            if let Some(t) = st.and_then(|s| s.terminated.as_ref()) {
+                if t.exit_code == 0 {
+                    continue;
+                }
+                reason = match &t.reason {
+                    Some(r) if !r.is_empty() => format!("Init:{r}"),
+                    _ => format!("Init:ExitCode:{}", t.exit_code),
+                };
+                initializing = true;
+            } else if let Some(w) = st
+                .and_then(|s| s.waiting.as_ref())
+                .filter(|w| w.reason.as_deref().is_some_and(|r| r != "PodInitializing"))
+            {
+                reason = format!("Init:{}", w.reason.clone().unwrap_or_default());
+                initializing = true;
+            } else {
+                reason = format!("Init:{i}/{init_total}");
+                initializing = true;
+            }
+            break;
+        }
+    }
+    if !initializing {
+        let mut has_running = false;
+        if let Some(statuses) = status.and_then(|s| s.container_statuses.as_ref()) {
+            for cs in statuses.iter().rev() {
+                let st = cs.state.as_ref();
+                if let Some(w) = st.and_then(|s| s.waiting.as_ref()) {
+                    if let Some(r) = w.reason.as_ref().filter(|r| !r.is_empty()) {
+                        reason = r.clone();
+                    }
+                } else if let Some(t) = st.and_then(|s| s.terminated.as_ref()) {
+                    reason = match &t.reason {
+                        Some(r) if !r.is_empty() => r.clone(),
+                        _ => {
+                            if t.signal.unwrap_or(0) != 0 {
+                                format!("Signal:{}", t.signal.unwrap_or(0))
+                            } else {
+                                format!("ExitCode:{}", t.exit_code)
+                            }
+                        }
+                    };
+                } else if cs.ready && st.and_then(|s| s.running.as_ref()).is_some() {
+                    has_running = true;
+                }
+            }
+        }
+        if reason == "Completed" && has_running {
+            reason = "Running".into();
+        }
+        // A running pod whose last restart was an OOM kill and is now backing off
+        // already shows CrashLoopBackOff; surface OOMKilled when the container is
+        // currently terminated by OOM.
+    }
+    reason
+}
+
+pub fn pod(cluster: &ClusterId, p: &Pod) -> Object {
+    let phase = match p.status.as_ref().and_then(|s| s.phase.as_deref()) {
+        Some("Pending") => PodPhase::Pending,
+        Some("Running") => PodPhase::Running,
+        Some("Succeeded") => PodPhase::Succeeded,
+        Some("Failed") => PodPhase::Failed,
+        _ => PodPhase::Unknown,
+    };
+    let spec = p.spec.as_ref();
+    let status = p.status.as_ref();
+    let find_status = |name: &str, init: bool| -> Option<&ContainerStatus> {
+        let list = if init {
+            status.and_then(|s| s.init_container_statuses.as_ref())
+        } else {
+            status.and_then(|s| s.container_statuses.as_ref())
+        };
+        list.and_then(|l| l.iter().find(|cs| cs.name == name))
+    };
+    let mut containers: Vec<ContainerInfo> = Vec::new();
+    if let Some(spec) = spec {
+        for c in spec.init_containers.iter().flatten() {
+            containers.push(container_info(c, find_status(&c.name, true), true));
+        }
+        for c in &spec.containers {
+            containers.push(container_info(c, find_status(&c.name, false), false));
+        }
+    }
+    let main: Vec<&ContainerInfo> = containers.iter().filter(|c| !c.init).collect();
+    let ready = main.iter().filter(|c| c.ready).count() as u16;
+    let total = main.len() as u16;
+    let restarts = main.iter().map(|c| c.restarts).sum();
+    let requests = Resources::sum_partial(main.iter().map(|c| &c.requests));
+    let limits = Resources::sum(main.iter().map(|c| &c.limits));
+    let oom_killed = containers.iter().any(|c| {
+        c.last_terminated.as_ref().is_some_and(|(_, r)| r == "OOMKilled")
+            || matches!(&c.state, ContainerState::Terminated { reason, .. } if reason == "OOMKilled")
+    });
+    let text = pod_status_text(p, phase);
+    let info = PodInfo {
+        phase,
+        status: Arc::from(text.as_str()),
+        ready,
+        total,
+        restarts,
+        node: spec.and_then(|s| s.node_name.clone()),
+        pod_ip: status.and_then(|s| s.pod_ip.clone()),
+        qos: status.and_then(|s| s.qos_class.clone()),
+        containers,
+        requests,
+        limits,
+        deleting: p.metadata.deletion_timestamp.is_some(),
+        oom_killed,
+    };
+    base(cluster, Kind::Pod, &p.metadata, ObjectData::Pod(info))
+}
+
+fn images(spec: Option<&k8s_openapi::api::core::v1::PodTemplateSpec>) -> Vec<String> {
+    spec.and_then(|t| t.spec.as_ref())
+        .map(|s| {
+            s.containers
+                .iter()
+                .filter_map(|c| c.image.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn u(v: Option<i32>) -> u32 {
+    v.unwrap_or(0).max(0) as u32
+}
+
+pub fn deployment(cluster: &ClusterId, d: &Deployment) -> Object {
+    let s = d.status.as_ref();
+    let w = WorkloadInfo {
+        desired: d
+            .spec
+            .as_ref()
+            .and_then(|s| s.replicas)
+            .map(|r| r.max(0) as u32)
+            .unwrap_or(1),
+        ready: u(s.and_then(|s| s.ready_replicas)),
+        current: u(s.and_then(|s| s.replicas)),
+        up_to_date: u(s.and_then(|s| s.updated_replicas)),
+        available: u(s.and_then(|s| s.available_replicas)),
+        images: images(d.spec.as_ref().map(|s| &s.template)),
+        ..Default::default()
+    };
+    base(
+        cluster,
+        Kind::Deployment,
+        &d.metadata,
+        ObjectData::Workload(w),
+    )
+}
+
+pub fn replicaset(cluster: &ClusterId, r: &ReplicaSet) -> Object {
+    let s = r.status.as_ref();
+    let w = WorkloadInfo {
+        desired: r
+            .spec
+            .as_ref()
+            .and_then(|s| s.replicas)
+            .map(|r| r.max(0) as u32)
+            .unwrap_or(1),
+        ready: u(s.and_then(|s| s.ready_replicas)),
+        current: s.map(|s| s.replicas.max(0) as u32).unwrap_or(0),
+        up_to_date: s.map(|s| s.replicas.max(0) as u32).unwrap_or(0),
+        available: u(s.and_then(|s| s.available_replicas)),
+        images: images(r.spec.as_ref().and_then(|s| s.template.as_ref())),
+        ..Default::default()
+    };
+    base(
+        cluster,
+        Kind::ReplicaSet,
+        &r.metadata,
+        ObjectData::Workload(w),
+    )
+}
+
+pub fn daemonset(cluster: &ClusterId, d: &DaemonSet) -> Object {
+    let s = d.status.as_ref();
+    let w = WorkloadInfo {
+        desired: s
+            .map(|s| s.desired_number_scheduled.max(0) as u32)
+            .unwrap_or(0),
+        current: s
+            .map(|s| s.current_number_scheduled.max(0) as u32)
+            .unwrap_or(0),
+        ready: s.map(|s| s.number_ready.max(0) as u32).unwrap_or(0),
+        up_to_date: u(s.and_then(|s| s.updated_number_scheduled)),
+        available: u(s.and_then(|s| s.number_available)),
+        images: images(d.spec.as_ref().map(|s| &s.template)),
+        ..Default::default()
+    };
+    base(
+        cluster,
+        Kind::DaemonSet,
+        &d.metadata,
+        ObjectData::Workload(w),
+    )
+}
+
+pub fn statefulset(cluster: &ClusterId, d: &StatefulSet) -> Object {
+    let s = d.status.as_ref();
+    let w = WorkloadInfo {
+        desired: d
+            .spec
+            .as_ref()
+            .and_then(|s| s.replicas)
+            .map(|r| r.max(0) as u32)
+            .unwrap_or(1),
+        ready: u(s.and_then(|s| s.ready_replicas)),
+        current: s.map(|s| s.replicas.max(0) as u32).unwrap_or(0),
+        up_to_date: u(s.and_then(|s| s.updated_replicas)),
+        available: u(s.and_then(|s| s.available_replicas)),
+        images: images(d.spec.as_ref().map(|s| &s.template)),
+        ..Default::default()
+    };
+    base(
+        cluster,
+        Kind::StatefulSet,
+        &d.metadata,
+        ObjectData::Workload(w),
+    )
+}
+
+pub fn job(cluster: &ClusterId, j: &Job) -> Object {
+    let s = j.status.as_ref();
+    let cond = |t: &str| {
+        s.and_then(|s| s.conditions.as_ref())
+            .is_some_and(|c| c.iter().any(|c| c.type_ == t && c.status == "True"))
+    };
+    let w = WorkloadInfo {
+        desired: j
+            .spec
+            .as_ref()
+            .and_then(|s| s.completions)
+            .map(|c| c.max(0) as u32)
+            .unwrap_or(1),
+        succeeded: u(s.and_then(|s| s.succeeded)),
+        failed: u(s.and_then(|s| s.failed)),
+        active: u(s.and_then(|s| s.active)),
+        completions: j
+            .spec
+            .as_ref()
+            .and_then(|s| s.completions)
+            .map(|c| c.max(0) as u32),
+        started: s.and_then(|s| ts(&s.start_time)),
+        finished: s.and_then(|s| ts(&s.completion_time)),
+        complete: cond("Complete"),
+        job_failed: cond("Failed"),
+        images: images(j.spec.as_ref().map(|s| &s.template)),
+        ..Default::default()
+    };
+    base(cluster, Kind::Job, &j.metadata, ObjectData::Workload(w))
+}
+
+pub fn cronjob(cluster: &ClusterId, c: &CronJob) -> Object {
+    let s = c.status.as_ref();
+    let w = WorkloadInfo {
+        schedule: c.spec.as_ref().map(|s| s.schedule.clone()),
+        suspend: c.spec.as_ref().and_then(|s| s.suspend).unwrap_or(false),
+        active: s
+            .and_then(|s| s.active.as_ref())
+            .map(|a| a.len() as u32)
+            .unwrap_or(0),
+        last_schedule: s.and_then(|s| ts(&s.last_schedule_time)),
+        ..Default::default()
+    };
+    base(cluster, Kind::CronJob, &c.metadata, ObjectData::Workload(w))
+}
+
+pub fn node(cluster: &ClusterId, n: &Node) -> Object {
+    let s = n.status.as_ref();
+    let ready_cond = s
+        .and_then(|s| s.conditions.as_ref())
+        .and_then(|c| c.iter().find(|c| c.type_ == "Ready"));
+    let ready = ready_cond.is_some_and(|c| c.status == "True");
+    let roles: Vec<String> = n
+        .metadata
+        .labels
+        .as_ref()
+        .map(|l| {
+            l.keys()
+                .filter_map(|k| k.strip_prefix("node-role.kubernetes.io/"))
+                .filter(|r| !r.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let info = NodeInfo {
+        ready,
+        unschedulable: n
+            .spec
+            .as_ref()
+            .and_then(|s| s.unschedulable)
+            .unwrap_or(false),
+        roles,
+        version: s
+            .and_then(|s| s.node_info.as_ref())
+            .map(|i| i.kubelet_version.clone())
+            .unwrap_or_default(),
+        internal_ip: s
+            .and_then(|s| s.addresses.as_ref())
+            .and_then(|a| a.iter().find(|a| a.type_ == "InternalIP"))
+            .map(|a| a.address.clone()),
+        allocatable: Resources {
+            cpu_milli: q_cpu(s.and_then(|s| s.allocatable.as_ref())),
+            mem_bytes: q_mem(s.and_then(|s| s.allocatable.as_ref())),
+        },
+        capacity: Resources {
+            cpu_milli: q_cpu(s.and_then(|s| s.capacity.as_ref())),
+            mem_bytes: q_mem(s.and_then(|s| s.capacity.as_ref())),
+        },
+        os_image: s
+            .and_then(|s| s.node_info.as_ref())
+            .map(|i| i.os_image.clone())
+            .unwrap_or_default(),
+        not_ready_reason: (!ready).then(|| {
+            ready_cond
+                .and_then(|c| c.message.clone().or(c.reason.clone()))
+                .unwrap_or_else(|| "no Ready condition".into())
+        }),
+        ready_transition: ready_cond.and_then(|c| ts(&c.last_transition_time)),
+    };
+    base(cluster, Kind::Node, &n.metadata, ObjectData::Node(info))
+}
+
+pub fn namespace(cluster: &ClusterId, n: &Namespace) -> Object {
+    let phase = n
+        .status
+        .as_ref()
+        .and_then(|s| s.phase.clone())
+        .unwrap_or_else(|| "Active".into());
+    base(
+        cluster,
+        Kind::Namespace,
+        &n.metadata,
+        ObjectData::Namespace { phase },
+    )
+}
+
+pub fn event(cluster: &ClusterId, e: &Event) -> Object {
+    let last_seen = ts(&e.last_timestamp)
+        .or_else(|| e.event_time.as_ref().map(|t| t.0.as_second()))
+        .or_else(|| {
+            e.series
+                .as_ref()
+                .and_then(|s| s.last_observed_time.as_ref())
+                .map(|t| t.0.as_second())
+        })
+        .or_else(|| ts(&e.first_timestamp))
+        .or_else(|| ts(&e.metadata.creation_timestamp));
+    let info = EventInfo {
+        warning: e.type_.as_deref() == Some("Warning"),
+        reason: e.reason.clone().unwrap_or_default(),
+        message: e.message.clone().unwrap_or_default().trim().to_string(),
+        involved_kind: e.involved_object.kind.clone().unwrap_or_default(),
+        involved_name: e.involved_object.name.clone().unwrap_or_default(),
+        involved_namespace: e.involved_object.namespace.clone(),
+        count: e
+            .count
+            .map(|c| c.max(1) as u32)
+            .or_else(|| {
+                e.series
+                    .as_ref()
+                    .and_then(|s| s.count)
+                    .map(|c| c.max(1) as u32)
+            })
+            .unwrap_or(1),
+        last_seen,
+        source: e
+            .source
+            .as_ref()
+            .and_then(|s| s.component.clone())
+            .or_else(|| e.reporting_component.clone())
+            .unwrap_or_default(),
+    };
+    base(cluster, Kind::Event, &e.metadata, ObjectData::Event(info))
+}
+
+pub fn service(cluster: &ClusterId, s: &Service) -> Object {
+    let spec = s.spec.as_ref();
+    let ports = spec
+        .and_then(|s| s.ports.as_ref())
+        .map(|ports| {
+            ports
+                .iter()
+                .map(|p| {
+                    let proto = p.protocol.clone().unwrap_or_else(|| "TCP".into());
+                    match p.node_port {
+                        Some(np) => format!("{}:{}/{}", p.port, np, proto),
+                        None => format!("{}/{}", p.port, proto),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    let external = s
+        .status
+        .as_ref()
+        .and_then(|st| st.load_balancer.as_ref())
+        .and_then(|lb| lb.ingress.as_ref())
+        .map(|ing| {
+            ing.iter()
+                .filter_map(|i| i.ip.clone().or(i.hostname.clone()))
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            spec.and_then(|s| s.external_ips.as_ref())
+                .map(|e| e.join(","))
+        })
+        .or_else(|| spec.and_then(|s| s.external_name.clone()));
+    let info = ServiceInfo {
+        type_: spec
+            .and_then(|s| s.type_.clone())
+            .unwrap_or_else(|| "ClusterIP".into()),
+        cluster_ip: spec.and_then(|s| s.cluster_ip.clone()),
+        external,
+        ports,
+    };
+    base(
+        cluster,
+        Kind::Service,
+        &s.metadata,
+        ObjectData::Service(info),
+    )
+}
+
+pub fn ingress(cluster: &ClusterId, i: &Ingress) -> Object {
+    let spec = i.spec.as_ref();
+    let info = IngressInfo {
+        class: spec.and_then(|s| s.ingress_class_name.clone()),
+        hosts: spec
+            .and_then(|s| s.rules.as_ref())
+            .map(|r| r.iter().filter_map(|r| r.host.clone()).collect())
+            .unwrap_or_default(),
+        address: i
+            .status
+            .as_ref()
+            .and_then(|s| s.load_balancer.as_ref())
+            .and_then(|lb| lb.ingress.as_ref())
+            .map(|ing| {
+                ing.iter()
+                    .filter_map(|x| x.ip.clone().or(x.hostname.clone()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .filter(|s| !s.is_empty()),
+    };
+    base(
+        cluster,
+        Kind::Ingress,
+        &i.metadata,
+        ObjectData::Ingress(info),
+    )
+}
+
+pub fn meta_only(cluster: &ClusterId, kind: Kind, meta: &ObjectMeta) -> Object {
+    base(cluster, kind, meta, ObjectData::Meta)
+}
+
+/// Flux objects: read `status.conditions[type=Ready]` and `spec.suspend`.
+pub fn flux(cluster: &ClusterId, kind: Kind, o: &DynamicObject) -> Object {
+    let ready_cond = o
+        .data
+        .get("status")
+        .and_then(|s| s.get("conditions"))
+        .and_then(|c| c.as_array())
+        .and_then(|c| {
+            c.iter()
+                .find(|c| c.get("type").and_then(|t| t.as_str()) == Some("Ready"))
+        });
+    let str_of = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_str()).map(str::to_string);
+    let info = FluxInfo {
+        ready: ready_cond
+            .and_then(|c| c.get("status"))
+            .and_then(|s| s.as_str())
+            .and_then(|s| match s {
+                "True" => Some(true),
+                "False" => Some(false),
+                _ => None,
+            }),
+        reason: str_of(ready_cond.and_then(|c| c.get("reason"))),
+        message: str_of(ready_cond.and_then(|c| c.get("message"))),
+        suspended: o
+            .data
+            .get("spec")
+            .and_then(|s| s.get("suspend"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        revision: str_of(
+            o.data
+                .get("status")
+                .and_then(|s| s.get("lastAppliedRevision")),
+        ),
+    };
+    base(cluster, kind, &o.metadata, ObjectData::Flux(info))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn cid() -> ClusterId {
+        ClusterId::new("kind-test")
+    }
+
+    #[test]
+    fn crashloop_pod() {
+        let p: Pod = serde_json::from_value(json!({
+            "metadata": {"name": "api-1", "namespace": "payments", "uid": "u1",
+                "creationTimestamp": "2026-11-26T10:00:00Z",
+                "ownerReferences": [{"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "api-7d9f", "uid": "rs1", "controller": true}]},
+            "spec": {"nodeName": "node-1", "containers": [
+                {"name": "api", "image": "api:2.14", "resources": {"requests": {"cpu": "250m", "memory": "256Mi"}, "limits": {"cpu": "500m", "memory": "512Mi"}}},
+                {"name": "proxy", "image": "envoy", "resources": {"limits": {"memory": "128Mi"}}}
+            ]},
+            "status": {"phase": "Running", "podIP": "10.0.3.181", "qosClass": "Burstable", "containerStatuses": [
+                {"name": "api", "ready": false, "restartCount": 14, "image": "api:2.14", "imageID": "",
+                 "state": {"waiting": {"reason": "CrashLoopBackOff", "message": "back-off"}},
+                 "lastState": {"terminated": {"exitCode": 1, "reason": "Error"}}},
+                {"name": "proxy", "ready": true, "restartCount": 0, "image": "envoy", "imageID": "",
+                 "state": {"running": {"startedAt": "2026-11-26T10:00:05Z"}}}
+            ]}
+        }))
+        .unwrap();
+        let o = pod(&cid(), &p);
+        let pi = o.pod().unwrap();
+        assert_eq!(&*pi.status, "CrashLoopBackOff");
+        assert_eq!((pi.ready, pi.total, pi.restarts), (1, 2, 14));
+        assert_eq!(pi.requests.cpu_milli, Some(250));
+        // proxy has only a memory limit -> request defaults to it
+        assert_eq!(pi.requests.mem_bytes, Some((256 + 128) * 1024 * 1024));
+        // cpu limit not set on proxy -> pod cpu limit unknown
+        assert_eq!(pi.limits.cpu_milli, None);
+        assert_eq!(pi.limits.mem_bytes, Some((512 + 128) * 1024 * 1024));
+        assert_eq!(pi.containers[0].last_terminated, Some((1, "Error".into())));
+        assert_eq!(o.controller().unwrap().name, "api-7d9f");
+        assert_eq!(o.created, Some(1_795_687_200));
+        assert_eq!(o.status_class(), orrery_core::object::StatusClass::Problem);
+    }
+
+    #[test]
+    fn completed_and_oom() {
+        let p: Pod = serde_json::from_value(json!({
+            "metadata": {"name": "job-1", "namespace": "jobs"},
+            "spec": {"containers": [{"name": "c"}]},
+            "status": {"phase": "Succeeded", "containerStatuses": [{"name": "c", "ready": false, "restartCount": 0, "image": "", "imageID": "",
+                "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}}]}
+        }))
+        .unwrap();
+        assert_eq!(&*pod(&cid(), &p).pod().unwrap().status, "Completed");
+
+        let p: Pod = serde_json::from_value(json!({
+            "metadata": {"name": "oom", "namespace": "x"},
+            "spec": {"containers": [{"name": "c"}]},
+            "status": {"phase": "Running", "containerStatuses": [{"name": "c", "ready": false, "restartCount": 3, "image": "", "imageID": "",
+                "state": {"terminated": {"exitCode": 137, "reason": "OOMKilled"}}}]}
+        }))
+        .unwrap();
+        let o = pod(&cid(), &p);
+        assert_eq!(&*o.pod().unwrap().status, "OOMKilled");
+        assert!(o.pod().unwrap().oom_killed);
+    }
+
+    #[test]
+    fn deployment_and_node() {
+        let d: Deployment = serde_json::from_value(json!({
+            "metadata": {"name": "web", "namespace": "default"},
+            "spec": {"replicas": 3, "selector": {}, "template": {"spec": {"containers": [{"name": "w", "image": "nginx"}]}}},
+            "status": {"replicas": 3, "readyReplicas": 2, "updatedReplicas": 3, "availableReplicas": 2}
+        }))
+        .unwrap();
+        let o = deployment(&cid(), &d);
+        assert_eq!(o.status_text(), "Degraded");
+        let w = o.workload().unwrap();
+        assert_eq!((w.desired, w.ready, w.images.len()), (3, 2, 1));
+
+        let n: Node = serde_json::from_value(json!({
+            "metadata": {"name": "n1", "labels": {"node-role.kubernetes.io/control-plane": ""}},
+            "status": {"conditions": [{"type": "Ready", "status": "False", "reason": "KubeletNotReady", "message": "kubelet stopped posting node status"}],
+                "allocatable": {"cpu": "4", "memory": "8Gi"},
+                "addresses": [{"type": "InternalIP", "address": "172.18.0.2"}]}
+        }))
+        .unwrap();
+        let o = node(&cid(), &n);
+        let ni = o.node().unwrap();
+        assert!(!ni.ready);
+        assert_eq!(ni.roles, vec!["control-plane"]);
+        assert_eq!(ni.allocatable.cpu_milli, Some(4000));
+        assert_eq!(ni.internal_ip.as_deref(), Some("172.18.0.2"));
+        assert_eq!(
+            ni.not_ready_reason.as_deref(),
+            Some("kubelet stopped posting node status")
+        );
+    }
+
+    #[test]
+    fn flux_ready_condition() {
+        let o: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "helm.toolkit.fluxcd.io/v2", "kind": "HelmRelease",
+            "metadata": {"name": "ledger-db", "namespace": "data"},
+            "status": {"conditions": [{"type": "Ready", "status": "False", "reason": "InstallFailed", "message": "boom"}]}
+        }))
+        .unwrap();
+        let x = flux(&cid(), Kind::HelmRelease, &o);
+        assert_eq!(x.status_text(), "InstallFailed");
+        assert_eq!(x.status_class(), orrery_core::object::StatusClass::Problem);
+    }
+}

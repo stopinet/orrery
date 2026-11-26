@@ -1,0 +1,45 @@
+# Sample workloads for kind-orrery-prod.
+apiVersion: v1
+kind: Namespace
+metadata: {name: payments}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: payment-api, namespace: payments, labels: {app: payment-api}}
+spec:
+  replicas: 3
+  selector: {matchLabels: {app: payment-api}}
+  template:
+    metadata: {labels: {app: payment-api}}
+    spec:
+      containers:
+      - name: payment-api
+        image: busybox:1.37
+        command: ["sh", "-c", "i=0; while true; do i=$((i+1)); echo \"INFO POST /v1/charges 201 $((RANDOM%60))ms\"; if [ $((i%40)) -eq 0 ]; then echo \"ERROR upstream timeout after 5000ms\"; fi; sleep 1; done"]
+        resources:
+          requests: {cpu: 20m, memory: 16Mi}
+          limits: {cpu: 200m, memory: 64Mi}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: payment-api, namespace: payments}
+spec:
+  selector: {app: payment-api}
+  ports: [{name: http, port: 80, targetPort: 8080}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: payment-worker, namespace: payments, labels: {app: payment-worker}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: payment-worker}}
+  template:
+    metadata: {labels: {app: payment-worker}}
+    spec:
+      containers:
+      - name: worker
+        image: busybox:1.37
+        command: ["sh", "-c", "echo 'INFO worker starting'; sleep 4; echo 'ERROR panic: nil pointer dereference'; exit 2"]
+        resources:
+          requests: {cpu: 10m, memory: 16Mi}
+          limits: {cpu: 100m, memory: 32Mi}

@@ -12,7 +12,9 @@ pub struct OrreryAssets;
 impl AssetSource for OrreryAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         match path {
-            ORBIT_ICON => Ok(Some(Cow::Borrowed(include_bytes!("../assets/icons/orrery-orbit.svg")))),
+            ORBIT_ICON => Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/icons/orrery-orbit.svg"
+            )))),
             _ => AllAssets.load(path),
         }
     }

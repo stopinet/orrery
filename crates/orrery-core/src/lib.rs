@@ -15,6 +15,7 @@ pub mod search;
 pub mod store;
 pub mod time;
 pub mod view;
+pub mod yaml;
 
 pub use cluster::{ClusterId, ClusterInfo, SessionState};
 pub use kind::{Gvk, Kind};

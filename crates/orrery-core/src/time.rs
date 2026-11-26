@@ -3,7 +3,10 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn now_unix() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// kubectl-style compact age: `45s`, `41m`, `2h`, `9d`, `2y`.
@@ -16,7 +19,11 @@ pub fn format_age(seconds: i64) -> String {
     } else if s < 48 * 3600 {
         let h = s / 3600;
         let m = (s % 3600) / 60;
-        if h < 10 && m > 0 { format!("{h}h{m}m") } else { format!("{h}h") }
+        if h < 10 && m > 0 {
+            format!("{h}h{m}m")
+        } else {
+            format!("{h}h")
+        }
     } else if s < 365 * 86400 {
         format!("{}d", s / 86400)
     } else {

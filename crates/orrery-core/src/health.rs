@@ -238,12 +238,14 @@ pub fn build_report(input: &HealthInput<'_>) -> HealthReport {
         let ns = p.namespace().to_string();
         let class = p.status_class();
         let restarts = p.pod().map(|x| x.restarts).unwrap_or(0);
-        let row = by_cluster.entry((ns.clone(), p.key.cluster.clone())).or_insert_with(|| NamespaceRow {
-            namespace: ns.clone(),
-            clusters: vec![p.key.cluster.clone()],
-            pods: PodCounts::default(),
-            restarts: 0,
-        });
+        let row = by_cluster
+            .entry((ns.clone(), p.key.cluster.clone()))
+            .or_insert_with(|| NamespaceRow {
+                namespace: ns.clone(),
+                clusters: vec![p.key.cluster.clone()],
+                pods: PodCounts::default(),
+                restarts: 0,
+            });
         row.pods.add(class);
         row.restarts += restarts;
         let e = by_ns.entry(ns).or_default();
@@ -274,7 +276,11 @@ pub fn build_report(input: &HealthInput<'_>) -> HealthReport {
 
     // ---- needs attention ----
     report.issues = issues(input, &report);
-    report.flux_failing = report.issues.iter().filter(|i| i.kind == IssueKind::FluxFailed).count();
+    report.flux_failing = report
+        .issues
+        .iter()
+        .filter(|i| i.kind == IssueKind::FluxFailed)
+        .count();
     report
 }
 
@@ -308,7 +314,9 @@ fn issues(input: &HealthInput<'_>, report: &HealthReport) -> Vec<Issue> {
     let mut groups: BTreeMap<(IssueKind, String, String), Group> = BTreeMap::new();
     for p in input.pods {
         if let Some((kind, _)) = pod_reason(p) {
-            let g = groups.entry((kind, workload_name(p), p.namespace().to_string())).or_default();
+            let g = groups
+                .entry((kind, workload_name(p), p.namespace().to_string()))
+                .or_default();
             g.clusters.insert(p.key.cluster.to_string());
             g.pods.push(p.clone());
         }
@@ -317,12 +325,22 @@ fn issues(input: &HealthInput<'_>, report: &HealthReport) -> Vec<Issue> {
         let n = g.pods.len();
         let clusters = g.clusters.iter().cloned().collect::<Vec<_>>().join(", ");
         let first = &g.pods[0];
-        let mut detail = format!("{} {} · {} · {}", n, if n == 1 { "pod" } else { "pods" }, clusters, ns);
+        let mut detail = format!(
+            "{} {} · {} · {}",
+            n,
+            if n == 1 { "pod" } else { "pods" },
+            clusters,
+            ns
+        );
         let why = pod_reason(first).map(|r| r.1).unwrap_or("");
         if kind == IssueKind::OomKilled {
             if let (Some(pi), Some(u)) = (
                 first.pod(),
-                input.pod_usage.get(&(first.key.cluster.clone(), first.key.namespace.clone().unwrap_or_default(), first.key.name.clone())),
+                input.pod_usage.get(&(
+                    first.key.cluster.clone(),
+                    first.key.namespace.clone().unwrap_or_default(),
+                    first.key.name.clone(),
+                )),
             ) {
                 if let Some(l) = pi.limits.mem_bytes.filter(|l| *l > 0) {
                     detail = format!(
@@ -335,10 +353,18 @@ fn issues(input: &HealthInput<'_>, report: &HealthReport) -> Vec<Issue> {
             }
         }
         if kind == IssueKind::Pending {
-            let age = first.created.map(|c| format_age(input.now - c)).unwrap_or_default();
+            let age = first
+                .created
+                .map(|c| format_age(input.now - c))
+                .unwrap_or_default();
             detail = format!("{detail} · waiting {age}");
         }
-        let restarts: u32 = g.pods.iter().filter_map(|p| p.pod()).map(|p| p.restarts).sum();
+        let restarts: u32 = g
+            .pods
+            .iter()
+            .filter_map(|p| p.pod())
+            .map(|p| p.restarts)
+            .sum();
         out.push(Issue {
             kind,
             what: name,
@@ -353,8 +379,14 @@ fn issues(input: &HealthInput<'_>, report: &HealthReport) -> Vec<Issue> {
     for n in input.nodes {
         if let Some(ni) = n.node() {
             if !ni.ready {
-                let since = ni.ready_transition.map(|t| format!(" {} ago", format_age(input.now - t))).unwrap_or_default();
-                let reason = ni.not_ready_reason.clone().unwrap_or_else(|| "kubelet stopped posting status".into());
+                let since = ni
+                    .ready_transition
+                    .map(|t| format!(" {} ago", format_age(input.now - t)))
+                    .unwrap_or_default();
+                let reason = ni
+                    .not_ready_reason
+                    .clone()
+                    .unwrap_or_else(|| "kubelet stopped posting status".into());
                 out.push(Issue {
                     kind: IssueKind::NodeNotReady,
                     what: n.name().to_string(),
@@ -373,14 +405,22 @@ fn issues(input: &HealthInput<'_>, report: &HealthReport) -> Vec<Issue> {
         if let ObjectData::Flux(fi) = &f.data {
             if fi.ready == Some(false) && !fi.suspended {
                 flux_groups
-                    .entry((f.key.cluster.to_string(), f.namespace().to_string(), f.key.kind))
+                    .entry((
+                        f.key.cluster.to_string(),
+                        f.namespace().to_string(),
+                        f.key.kind,
+                    ))
                     .or_default()
                     .push(f.clone());
             }
         }
     }
     for ((cluster, ns, kind), objs) in flux_groups {
-        let names = objs.iter().map(|o| o.name().to_string()).collect::<Vec<_>>().join(", ");
+        let names = objs
+            .iter()
+            .map(|o| o.name().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
         out.push(Issue {
             kind: IssueKind::FluxFailed,
             what: names,
@@ -392,25 +432,46 @@ fn issues(input: &HealthInput<'_>, report: &HealthReport) -> Vec<Issue> {
     }
 
     // Usage-based issues (need metrics).
-    let mut over_request: BTreeMap<(String, String, String), (usize, f64, ObjectKey)> = BTreeMap::new();
+    let mut over_request: BTreeMap<(String, String, String), (usize, f64, ObjectKey)> =
+        BTreeMap::new();
     for p in input.pods {
         let Some(pi) = p.pod() else { continue };
         if pi.phase != PodPhase::Running {
             continue;
         }
-        let Some(u) = input.pod_usage.get(&(p.key.cluster.clone(), p.key.namespace.clone().unwrap_or_default(), p.key.name.clone())) else {
+        let Some(u) = input.pod_usage.get(&(
+            p.key.cluster.clone(),
+            p.key.namespace.clone().unwrap_or_default(),
+            p.key.name.clone(),
+        )) else {
             continue;
         };
         // near a limit (≥ 90%)
-        let mem_near = pi.limits.mem_bytes.filter(|l| *l > 0).map(|l| u.mem_bytes as f64 / l as f64).filter(|f| *f >= 0.9);
-        let cpu_near = pi.limits.cpu_milli.filter(|l| *l > 0).map(|l| u.cpu_milli as f64 / l as f64).filter(|f| *f >= 0.9);
+        let mem_near = pi
+            .limits
+            .mem_bytes
+            .filter(|l| *l > 0)
+            .map(|l| u.mem_bytes as f64 / l as f64)
+            .filter(|f| *f >= 0.9);
+        let cpu_near = pi
+            .limits
+            .cpu_milli
+            .filter(|l| *l > 0)
+            .map(|l| u.cpu_milli as f64 / l as f64)
+            .filter(|f| *f >= 0.9);
         if let Some(f) = mem_near.or(cpu_near) {
             let what = if mem_near.is_some() { "memory" } else { "CPU" };
             out.push(Issue {
                 kind: IssueKind::NearLimit,
                 what: p.name().to_string(),
                 why: "near limit".into(),
-                detail: format!("{} · {} · {} at {:.0}% of limit", p.key.cluster, p.namespace(), what, f * 100.0),
+                detail: format!(
+                    "{} · {} · {} at {:.0}% of limit",
+                    p.key.cluster,
+                    p.namespace(),
+                    what,
+                    f * 100.0
+                ),
                 target: Some(p.key.clone()),
                 weight: (f * 1000.0) as i64,
             });
@@ -419,7 +480,11 @@ fn issues(input: &HealthInput<'_>, report: &HealthReport) -> Vec<Issue> {
         if let Some(r) = pi.requests.mem_bytes.filter(|r| *r > 0) {
             if u.mem_bytes > r {
                 let e = over_request
-                    .entry((workload_name(p), p.key.cluster.to_string(), p.namespace().to_string()))
+                    .entry((
+                        workload_name(p),
+                        p.key.cluster.to_string(),
+                        p.namespace().to_string(),
+                    ))
                     .or_insert((0, 0.0, p.key.clone()));
                 e.0 += 1;
                 e.1 = e.1.max(u.mem_bytes as f64 / r as f64);
@@ -480,7 +545,12 @@ fn issues(input: &HealthInput<'_>, report: &HealthReport) -> Vec<Issue> {
         }
     }
 
-    out.sort_by(|a, b| a.kind.cmp(&b.kind).then(b.weight.cmp(&a.weight)).then(a.what.cmp(&b.what)));
+    out.sort_by(|a, b| {
+        a.kind
+            .cmp(&b.kind)
+            .then(b.weight.cmp(&a.weight))
+            .then(a.what.cmp(&b.what))
+    });
     // Keep the "unused request" tail short.
     let mut unused = 0;
     out.retain(|i| {
@@ -502,8 +572,10 @@ pub fn report_from_store(store: &Store, clusters: &[ClusterId], now: i64) -> Hea
     let mut flux = store.list(clusters, Kind::HelmRelease);
     flux.extend(store.list(clusters, Kind::Kustomization));
     let pod_usage = store.pod_usage_map(clusters);
-    let cluster_usage: HashMap<ClusterId, Usage> =
-        clusters.iter().filter_map(|c| store.cluster_usage(c).map(|u| (c.clone(), u))).collect();
+    let cluster_usage: HashMap<ClusterId, Usage> = clusters
+        .iter()
+        .filter_map(|c| store.cluster_usage(c).map(|u| (c.clone(), u)))
+        .collect();
     build_report(&HealthInput {
         clusters,
         pods: &pods,
@@ -546,7 +618,10 @@ mod tests {
             owners: vec![],
             data: ObjectData::Node(NodeInfo {
                 ready,
-                allocatable: Resources { cpu_milli: Some(4000), mem_bytes: Some(8 << 30) },
+                allocatable: Resources {
+                    cpu_milli: Some(4000),
+                    mem_bytes: Some(8 << 30),
+                },
                 ..Default::default()
             }),
         })
@@ -555,7 +630,12 @@ mod tests {
     #[test]
     fn report_counts_and_ranking() {
         let clusters = vec![ClusterId::new("a"), ClusterId::new("b")];
-        let mut crash = pod("a", "payments", "payment-api-7d9f8c6b5-x2k4q", "CrashLoopBackOff");
+        let mut crash = pod(
+            "a",
+            "payments",
+            "payment-api-7d9f8c6b5-x2k4q",
+            "CrashLoopBackOff",
+        );
         crash.labels.clear();
         crash.owners = vec![OwnerRef {
             kind: "ReplicaSet".into(),
@@ -583,14 +663,26 @@ mod tests {
             cluster_usage: &HashMap::new(),
             now: 1_700_000_000,
         });
-        assert_eq!(report.clusters[0].pods, PodCounts { ready: 1, not_ready: 1, pending: 1, completed: 0 });
+        assert_eq!(
+            report.clusters[0].pods,
+            PodCounts {
+                ready: 1,
+                not_ready: 1,
+                pending: 1,
+                completed: 0
+            }
+        );
         assert_eq!(report.clusters[1].nodes_ready, 0);
         assert_eq!(report.nodes_down, 1);
         assert_eq!(report.pods_not_ready, 2);
         // CrashLoop first (grouped over two clusters), then node, then pending.
         assert_eq!(report.issues[0].kind, IssueKind::CrashLoop);
         assert_eq!(report.issues[0].what, "payment-api");
-        assert!(report.issues[0].detail.starts_with("2 pods · a, b · payments"));
+        assert!(
+            report.issues[0]
+                .detail
+                .starts_with("2 pods · a, b · payments")
+        );
         assert_eq!(report.issues[1].kind, IssueKind::NodeNotReady);
         assert_eq!(report.issues[2].kind, IssueKind::Pending);
         // Namespace table: problems first.
@@ -604,18 +696,42 @@ mod tests {
         let clusters = vec![ClusterId::new("a")];
         let mut p = pod("a", "ns", "api-1", "Running");
         if let ObjectData::Pod(pi) = &mut p.data {
-            pi.requests = Resources { cpu_milli: Some(1000), mem_bytes: Some(100) };
-            pi.limits = Resources { cpu_milli: None, mem_bytes: Some(1000) };
+            pi.requests = Resources {
+                cpu_milli: Some(1000),
+                mem_bytes: Some(100),
+            };
+            pi.limits = Resources {
+                cpu_milli: None,
+                mem_bytes: Some(1000),
+            };
         }
         let mut near = pod("a", "ns", "indexer-0", "Running");
         if let ObjectData::Pod(pi) = &mut near.data {
-            pi.requests = Resources { cpu_milli: Some(10), mem_bytes: Some(100) };
-            pi.limits = Resources { cpu_milli: None, mem_bytes: Some(1000) };
+            pi.requests = Resources {
+                cpu_milli: Some(10),
+                mem_bytes: Some(100),
+            };
+            pi.limits = Resources {
+                cpu_milli: None,
+                mem_bytes: Some(1000),
+            };
         }
         let pods = vec![Arc::new(p), Arc::new(near)];
         let mut usage = HashMap::new();
-        usage.insert((ClusterId::new("a"), Arc::from("ns"), Arc::from("api-1")), Usage { cpu_milli: 5, mem_bytes: 160 });
-        usage.insert((ClusterId::new("a"), Arc::from("ns"), Arc::from("indexer-0")), Usage { cpu_milli: 5, mem_bytes: 950 });
+        usage.insert(
+            (ClusterId::new("a"), Arc::from("ns"), Arc::from("api-1")),
+            Usage {
+                cpu_milli: 5,
+                mem_bytes: 160,
+            },
+        );
+        usage.insert(
+            (ClusterId::new("a"), Arc::from("ns"), Arc::from("indexer-0")),
+            Usage {
+                cpu_milli: 5,
+                mem_bytes: 950,
+            },
+        );
         let report = build_report(&HealthInput {
             clusters: &clusters,
             pods: &pods,
@@ -627,16 +743,29 @@ mod tests {
             now: 0,
         });
         let kinds: Vec<_> = report.issues.iter().map(|i| i.kind).collect();
-        assert_eq!(kinds, vec![IssueKind::OverRequest, IssueKind::NearLimit, IssueKind::UnusedRequest]);
+        assert_eq!(
+            kinds,
+            vec![
+                IssueKind::OverRequest,
+                IssueKind::NearLimit,
+                IssueKind::UnusedRequest
+            ]
+        );
     }
 
     #[test]
     fn workload_names() {
         let mut p = pod("a", "ns", "web-5f6d7b8c9-qq2hn", "Running");
         p.labels.clear();
-        p.owners = vec![OwnerRef { kind: "ReplicaSet".into(), name: "web-5f6d7b8c9".into(), uid: "x".into(), controller: true }];
+        p.owners = vec![OwnerRef {
+            kind: "ReplicaSet".into(),
+            name: "web-5f6d7b8c9".into(),
+            uid: "x".into(),
+            controller: true,
+        }];
         assert_eq!(workload_name(&p), "web");
-        p.labels.push(("app.kubernetes.io/name".into(), "frontend".into()));
+        p.labels
+            .push(("app.kubernetes.io/name".into(), "frontend".into()));
         assert_eq!(workload_name(&p), "frontend");
     }
 }
