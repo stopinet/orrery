@@ -124,6 +124,7 @@ pub fn populate(store: &Store, n: usize) -> ClusterInfo {
     info.warnings = Some(0);
     info.metrics = true;
     info.discovered = true;
+    info.custom_discovered = true;
     info.provider = "None".into();
     info
 }

@@ -419,7 +419,10 @@ impl ClusterSession {
             }
         };
 
-        let discovered = discover(&client).await;
+        // Flux and metrics are found before the cluster goes live; the other API
+        // groups (custom resources, one request each) are discovered afterwards.
+        let (mut discovered, custom_groups) = discover(&client).await;
+        discovered.custom.extend(self.discovered().custom);
         tracing::info!(cluster = %self.id, version = %version.git_version, flux = discovered.flux.len(), custom = discovered.custom.len(), metrics = discovered.metrics, "connected");
         *self.client.write().unwrap() = Some(client);
         *self.discovered.write().unwrap() = discovered.clone();
@@ -436,6 +439,7 @@ impl ClusterSession {
                 .copied()
                 .collect();
             kinds.sort();
+            kinds.dedup();
             i.optional_kinds = kinds;
             i.discovered = true;
             i.metrics = discovered.metrics;
@@ -461,7 +465,55 @@ impl ClusterSession {
             self.handle
                 .spawn(async move { this.poll_metrics(generation).await });
         }
+        let this = self.clone();
+        let client = self.client().expect("client was just set");
+        self.handle.spawn(async move {
+            let custom = discover_custom(&client, custom_groups).await;
+            this.apply_custom_discovery(generation, custom);
+        });
         Ok(())
+    }
+
+    /// Publishes background custom resource discovery and starts watches that
+    /// were requested before it finished.
+    fn apply_custom_discovery(
+        self: &Arc<Self>,
+        generation: u64,
+        custom: HashMap<Kind, ApiResource>,
+    ) {
+        if self.generation.load(Ordering::Acquire) != generation {
+            return; // reconnected meanwhile; that connect runs its own discovery
+        }
+        tracing::info!(cluster = %self.id, custom = custom.len(), "custom resources discovered");
+        let flux: Vec<Kind> = {
+            let mut d = self.discovered.write().unwrap();
+            // Custom kinds found in Flux groups during connect stay.
+            d.custom.retain(|k, _| {
+                orrery_core::custom::group_of(*k).is_some_and(|g| {
+                    orrery_core::custom::group_name(g).ends_with(".toolkit.fluxcd.io")
+                })
+            });
+            d.custom.extend(custom);
+            d.flux.keys().chain(d.custom.keys()).copied().collect()
+        };
+        self.update_info(|i| {
+            let mut kinds = flux;
+            kinds.sort();
+            kinds.dedup();
+            i.optional_kinds = kinds;
+            i.custom_discovered = true;
+        });
+        let waiting: Vec<Kind> = self
+            .watches
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(k, w)| k.is_custom() && w.task.is_none())
+            .map(|(k, _)| *k)
+            .collect();
+        for kind in waiting {
+            self.spawn_watch(kind);
+        }
     }
 
     async fn refresh_counts(&self) {
@@ -940,12 +992,15 @@ async fn fetch_helm_charts(
         .await;
 }
 
-/// Per-cluster discovery of the optional APIs Orrery uses: Flux, metrics and
-/// every other non-built-in API group (custom resources).
-async fn discover(client: &Client) -> Discovered {
+/// `(group, group/version, version)` of an API group to look up.
+type GroupRef = (String, String, String);
+
+/// Discovery before a cluster goes live: metrics and the Flux groups. Returns the
+/// remaining non-built-in groups for [`discover_custom`].
+async fn discover(client: &Client) -> (Discovered, Vec<GroupRef>) {
     let mut d = Discovered::default();
     let Ok(groups) = client.list_api_groups().await else {
-        return d;
+        return (d, Vec::new());
     };
     let mut wanted = Vec::new();
     for g in &groups.groups {
@@ -963,8 +1018,34 @@ async fn discover(client: &Client) -> Discovered {
             ));
         }
     }
-    // One request per group, a few at a time.
-    let results: Vec<_> = futures::stream::iter(wanted)
+    let (flux, rest): (Vec<GroupRef>, Vec<GroupRef>) = wanted
+        .into_iter()
+        .partition(|(g, _, _)| g.ends_with(".toolkit.fluxcd.io"));
+    let found = resolve_groups(client, flux).await;
+    for (kind, ar) in found {
+        if kind.is_flux() {
+            d.flux.insert(kind, ar);
+        } else {
+            d.custom.insert(kind, ar);
+        }
+    }
+    (d, rest)
+}
+
+/// Custom resource discovery, after the cluster is live.
+async fn discover_custom(client: &Client, groups: Vec<GroupRef>) -> HashMap<Kind, ApiResource> {
+    resolve_groups(client, groups)
+        .await
+        .into_iter()
+        .filter(|(k, _)| !k.is_flux())
+        .collect()
+}
+
+/// Lists the resources of each group (8 requests at a time) and maps them to
+/// Flux or registered custom kinds.
+async fn resolve_groups(client: &Client, groups: Vec<GroupRef>) -> Vec<(Kind, ApiResource)> {
+    let mut out = Vec::new();
+    let results: Vec<_> = futures::stream::iter(groups)
         .map(|(group, gv, version)| async move {
             let res = client.list_api_group_resources(&gv).await;
             (group, version, res)
@@ -981,22 +1062,17 @@ async fn discover(client: &Client) -> Discovered {
             }
             let gvk = GroupVersionKind::gvk(&group, &version, &r.kind);
             let ar = ApiResource::from_gvk_with_plural(&gvk, &r.name);
-            match Kind::FLUX
+            let kind = match Kind::FLUX
                 .iter()
                 .find(|k| k.group_kind() == (group.as_str(), r.kind.as_str()))
             {
-                Some(flux) => {
-                    d.flux.insert(*flux, ar);
-                }
-                None => {
-                    let kind =
-                        orrery_core::custom::register(&group, &r.kind, &r.name, r.namespaced);
-                    d.custom.insert(kind, ar);
-                }
-            }
+                Some(flux) => *flux,
+                None => orrery_core::custom::register(&group, &r.kind, &r.name, r.namespaced),
+            };
+            out.push((kind, ar));
         }
     }
-    d
+    out
 }
 
 /// Reads a CRD's printer columns (priority 0, served storage version first)

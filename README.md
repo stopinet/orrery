@@ -104,7 +104,9 @@ crates/
   single-cluster and combined views are the same code.
 - Watches are lazy: a view declares the kinds it shows; a watch stops after 5 minutes
   without a visible view. ConfigMaps and Secrets use metadata-only watches.
-- Discovery runs per cluster (Flux CRD versions, metrics.k8s.io, custom API groups).
+- Discovery runs per cluster. Flux CRD versions and metrics.k8s.io are found before
+  a cluster goes live; custom API groups (one request per group) are discovered in
+  the background right after, so many operators do not delay *Live*.
   Kinds without a dedicated summary (most of the newer tables and all custom
   resources) are watched as dynamic objects and reduced to a generic row: a status
   and a few typed fields per kind (`orrery_core::generic`).

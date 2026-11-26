@@ -316,6 +316,13 @@ fn generic_kinds_helm_and_custom_resources() {
     let store = m.store();
 
     // Discovery registers the sample CRDs as custom kinds of the dev cluster only.
+    // It runs after the clusters are live.
+    wait_for("custom discovery", Duration::from_secs(10), || {
+        m.clusters()
+            .iter()
+            .filter(|c| c.id == dev() || c.id == prod())
+            .all(|c| c.custom_discovered)
+    });
     let cert = orrery_core::custom::lookup("cert-manager.io", "Certificate")
         .expect("Certificate discovered");
     let clusters = m.clusters();

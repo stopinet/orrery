@@ -167,6 +167,9 @@ pub struct ClusterInfo {
     pub optional_kinds: Vec<crate::Kind>,
     /// Discovery has run at least once.
     pub discovered: bool,
+    /// Custom resource discovery (which runs after the cluster is live) has
+    /// finished at least once.
+    pub custom_discovered: bool,
     /// metrics.k8s.io is served.
     pub metrics: bool,
     /// Kubeconfig file the context came from.
@@ -193,6 +196,7 @@ impl ClusterInfo {
             flux: false,
             optional_kinds: Vec::new(),
             discovered: false,
+            custom_discovered: false,
             metrics: false,
             source: String::new(),
         }
@@ -205,6 +209,8 @@ impl ClusterInfo {
     pub fn serves(&self, kind: crate::Kind) -> Option<bool> {
         if !kind.is_optional() {
             Some(true)
+        } else if kind.is_custom() && !self.custom_discovered {
+            None
         } else if self.discovered {
             Some(self.optional_kinds.contains(&kind))
         } else {
@@ -257,6 +263,14 @@ mod tests {
         assert_eq!(info.serves(Kind::GitRepository), None);
         info.discovered = true;
         info.optional_kinds = vec![Kind::HelmRelease];
+        // Custom kinds stay unknown until the background discovery has run.
+        let custom = crate::custom::register("serves.orrery.dev", "Thing", "things", true);
+        assert_eq!(info.serves(custom), None);
+        info.custom_discovered = true;
+        assert_eq!(info.serves(custom), Some(false));
+        info.optional_kinds.push(custom);
+        assert_eq!(info.serves(custom), Some(true));
+        info.optional_kinds.pop();
         assert_eq!(info.serves(Kind::HelmRelease), Some(true));
         assert_eq!(info.serves(Kind::GitRepository), Some(false));
     }
