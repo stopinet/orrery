@@ -146,7 +146,7 @@ redaction, offline and auth-expired contexts):
 cargo test -p orrery-kube --test kind -- --ignored --test-threads=1
 ```
 
-CI (`.github/workflows/ci.yml`) builds, lints and tests on Linux, macOS and Windows
+CI (`.github/workflows/ci.yml`, started manually from the Actions tab) builds, lints and tests on Linux, macOS and Windows
 and runs the integration tests against kind on Linux.
 
 ## Performance

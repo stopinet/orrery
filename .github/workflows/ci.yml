@@ -1,9 +1,8 @@
 name: CI
 
+# Manual only for now: run it from the Actions tab ("Run workflow").
 on:
-  push:
-    branches: [main, "feature/**"]
-  pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
