@@ -78,7 +78,8 @@ workloads() {
   # (dev only). Applied twice: the custom resources need their CRDs established.
   apply_manifest kind-orrery-dev "$HERE/manifests/extras.yaml" >/dev/null 2>&1 || true
   kubectl --context kind-orrery-dev wait --for=condition=Established --timeout=60s \
-    crd/certificates.cert-manager.io crd/issuers.cert-manager.io >/dev/null
+    crd/certificates.cert-manager.io crd/issuers.cert-manager.io \
+    crd/gitrepositories.source.toolkit.fluxcd.io >/dev/null
   apply_manifest kind-orrery-dev "$HERE/manifests/extras.yaml"
   # Flux-like objects: mark one HelmRelease as failed through the status subresource.
   sleep 2
@@ -94,6 +95,14 @@ workloads() {
   kubectl --context kind-orrery-dev -n payments patch certificate api-orrery-local --subresource=status --type=merge -p \
     '{"status":{"conditions":[{"type":"Ready","status":"False","reason":"Pending","message":"Issuing certificate as Secret does not exist","lastTransitionTime":"2026-01-01T00:00:00Z"}]}}' \
     >/dev/null 2>&1 || true
+  kubectl --context kind-orrery-dev -n flux-system patch gitrepository fleet --subresource=status --type=merge -p \
+    '{"status":{"artifact":{"revision":"main@sha1:4f9c2e1d7b"},"conditions":[{"type":"Ready","status":"True","reason":"Succeeded","message":"stored artifact for revision main@sha1:4f9c2e1d7b","lastTransitionTime":"2026-01-01T00:00:00Z"}]}}' \
+    >/dev/null 2>&1 || true
+  kubectl --context kind-orrery-dev -n flux-system patch kustomization apps --subresource=status --type=merge -p \
+    '{"status":{"lastAppliedRevision":"main@sha1:4f9c2e1d7b","lastAttemptedRevision":"main@sha1:9a03b5c6e2","inventory":{"entries":[{"id":"payments_web_apps_Deployment","v":"v1"},{"id":"payments_web__Service","v":"v1"},{"id":"payments_web_networking.k8s.io_Ingress","v":"v1"}]},"conditions":[{"type":"Ready","status":"False","reason":"BuildFailed","message":"kustomize build failed: accumulating resources: apps/dev/payment-api: no such file","lastTransitionTime":"2026-01-01T00:00:00Z"},{"type":"Healthy","status":"True","reason":"Succeeded","message":"Health check passed","lastTransitionTime":"2026-01-01T00:00:00Z"}]}}' \
+    >/dev/null 2>&1 || true
+  kubectl --context kind-orrery-dev -n payments label deployment web --overwrite \
+    kustomize.toolkit.fluxcd.io/name=apps kustomize.toolkit.fluxcd.io/namespace=flux-system >/dev/null 2>&1 || true
   kubectl --context kind-orrery-dev -n payments patch issuer letsencrypt --subresource=status --type=merge -p \
     '{"status":{"conditions":[{"type":"Ready","status":"True","reason":"ACMEAccountRegistered","message":"The ACME account was registered","lastTransitionTime":"2026-01-01T00:00:00Z"}]}}' \
     >/dev/null 2>&1 || true

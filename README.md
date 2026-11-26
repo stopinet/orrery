@@ -13,6 +13,7 @@ view across clusters.
 | ![Pods across clusters](docs/screenshots/pods.png) | ![Health](docs/screenshots/health.png) |
 | ![Logs merged across replicas](docs/screenshots/logs-all-replicas.png) | ![Command palette](docs/screenshots/palette.png) |
 | ![Pod summary](docs/screenshots/pod-summary.png) | ![Read-only YAML](docs/screenshots/yaml.png) |
+| ![Custom resources with CRD printer columns](docs/screenshots/custom-resources.png) | ![Flux Kustomization detail](docs/screenshots/flux-detail.png) |
 
 ## What's in v0.1
 
@@ -41,6 +42,9 @@ view across clusters.
 - **Custom resources**: every non-built-in API group a cluster serves appears under
   *Custom Resources*; a group opens a table per kind with the CRD's printer columns
   (`additionalPrinterColumns`, JSONPath subset) and a status from the `Ready` condition.
+- **Flux detail views**: source (linked), path or chart, interval, applied and last
+  attempted revision, applied object count, dependencies and every condition; objects
+  applied by Flux link back to their Kustomization or HelmRelease (*Managed by*).
 - **CPU and memory bars** from metrics.k8s.io (polled every 15 s while pods or nodes
   are visible): usage with a request tick and a limit tick; blue, yellow above the
   request or at 80 % of the limit, red at 90 % of the limit; exact numbers on hover;

@@ -214,12 +214,49 @@ pub struct IngressInfo {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Condition {
+    pub type_: String,
+    /// `True`, `False` or `Unknown`.
+    pub status: String,
+    pub reason: Option<String>,
+    pub message: Option<String>,
+    pub since: Option<i64>,
+}
+
+/// A reference to another Flux object (`sourceRef`, `dependsOn`).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct FluxRef {
+    pub kind: String,
+    pub namespace: Option<String>,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct FluxInfo {
     pub ready: Option<bool>,
     pub reason: Option<String>,
     pub message: Option<String>,
     pub suspended: bool,
+    /// Last applied (Kustomization, HelmRelease) or fetched (sources) revision.
     pub revision: Option<String>,
+    pub attempted_revision: Option<String>,
+    pub conditions: Vec<Condition>,
+    /// Kustomization / HelmRelease source.
+    pub source: Option<FluxRef>,
+    pub depends_on: Vec<FluxRef>,
+    pub interval: Option<String>,
+    /// Kustomization path.
+    pub path: Option<String>,
+    /// HelmRelease chart and version constraint.
+    pub chart: Option<String>,
+    /// Source URL (Git, Helm and OCI repositories).
+    pub url: Option<String>,
+    /// Git branch / tag / semver, OCI tag.
+    pub reference: Option<String>,
+    /// Number of objects a Kustomization applied.
+    pub inventory: Option<usize>,
+    /// HelmRelease: installed chart version and its Helm release revision.
+    pub chart_version: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

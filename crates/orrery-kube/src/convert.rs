@@ -13,8 +13,8 @@ use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
 use kube::core::DynamicObject;
 use orrery_core::object::{
-    ContainerInfo, ContainerState, EventInfo, FluxInfo, IngressInfo, NodeInfo, OwnerRef, PodInfo,
-    PodPhase, Resources, ServiceInfo, WorkloadInfo,
+    Condition, ContainerInfo, ContainerState, EventInfo, FluxInfo, FluxRef, IngressInfo, NodeInfo,
+    OwnerRef, PodInfo, PodPhase, Resources, ServiceInfo, WorkloadInfo,
 };
 use orrery_core::quantity::{parse_cpu_milli, parse_mem_bytes};
 use orrery_core::{ClusterId, Kind, Object, ObjectData, ObjectKey};
@@ -613,40 +613,105 @@ pub fn meta_only(cluster: &ClusterId, kind: Kind, meta: &ObjectMeta) -> Object {
     base(cluster, kind, meta, ObjectData::Meta)
 }
 
-/// Flux objects: read `status.conditions[type=Ready]` and `spec.suspend`.
+/// Flux objects: Ready condition, suspend flag, source, revisions and the
+/// fields the detail page shows.
 pub fn flux(cluster: &ClusterId, kind: Kind, o: &DynamicObject) -> Object {
-    let ready_cond = o
-        .data
-        .get("status")
-        .and_then(|s| s.get("conditions"))
+    let d = &o.data;
+    let at = |path: &[&str]| path.iter().try_fold(d, |v, p| v.get(p));
+    let str_at = |path: &[&str]| at(path).and_then(|v| v.as_str()).map(str::to_string);
+    let conditions: Vec<Condition> = at(&["status", "conditions"])
         .and_then(|c| c.as_array())
-        .and_then(|c| {
-            c.iter()
-                .find(|c| c.get("type").and_then(|t| t.as_str()) == Some("Ready"))
-        });
-    let str_of = |v: Option<&serde_json::Value>| v.and_then(|v| v.as_str()).map(str::to_string);
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            let s = |k: &str| c.get(k).and_then(|v| v.as_str()).map(str::to_string);
+            Condition {
+                type_: s("type").unwrap_or_default(),
+                status: s("status").unwrap_or_else(|| "Unknown".into()),
+                reason: s("reason"),
+                message: s("message"),
+                since: s("lastTransitionTime").and_then(|t| crate::generic::parse_time(&t)),
+            }
+        })
+        .collect();
+    let ready = conditions.iter().find(|c| c.type_ == "Ready");
+    let flux_ref = |v: &serde_json::Value| FluxRef {
+        kind: v
+            .get("kind")
+            .and_then(|k| k.as_str())
+            .unwrap_or(match kind {
+                Kind::Kustomization => "Kustomization",
+                _ => "HelmRelease",
+            })
+            .to_string(),
+        namespace: v
+            .get("namespace")
+            .and_then(|n| n.as_str())
+            .map(str::to_string),
+        name: v
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("")
+            .to_string(),
+    };
+    let source = match kind {
+        Kind::Kustomization => at(&["spec", "sourceRef"]).map(flux_ref),
+        Kind::HelmRelease => at(&["spec", "chart", "spec", "sourceRef"])
+            .or(at(&["spec", "chartRef"]))
+            .map(flux_ref),
+        _ => None,
+    };
+    let reference = at(&["spec", "ref"]).and_then(|r| {
+        ["branch", "tag", "semver", "commit", "name", "digest"]
+            .iter()
+            .find_map(|k| {
+                r.get(k)
+                    .and_then(|v| v.as_str())
+                    .map(|v| format!("{k}: {v}"))
+            })
+    });
+    let chart = str_at(&["spec", "chart", "spec", "chart"]).map(|c| {
+        match str_at(&["spec", "chart", "spec", "version"]) {
+            Some(v) => format!("{c} {v}"),
+            None => c,
+        }
+    });
     let info = FluxInfo {
-        ready: ready_cond
-            .and_then(|c| c.get("status"))
-            .and_then(|s| s.as_str())
-            .and_then(|s| match s {
-                "True" => Some(true),
-                "False" => Some(false),
-                _ => None,
-            }),
-        reason: str_of(ready_cond.and_then(|c| c.get("reason"))),
-        message: str_of(ready_cond.and_then(|c| c.get("message"))),
-        suspended: o
-            .data
-            .get("spec")
-            .and_then(|s| s.get("suspend"))
+        ready: ready.and_then(|c| match c.status.as_str() {
+            "True" => Some(true),
+            "False" => Some(false),
+            _ => None,
+        }),
+        reason: ready.and_then(|c| c.reason.clone()),
+        message: ready.and_then(|c| c.message.clone()),
+        suspended: at(&["spec", "suspend"])
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
-        revision: str_of(
-            o.data
-                .get("status")
-                .and_then(|s| s.get("lastAppliedRevision")),
-        ),
+        revision: str_at(&["status", "lastAppliedRevision"])
+            .or(str_at(&["status", "artifact", "revision"])),
+        attempted_revision: str_at(&["status", "lastAttemptedRevision"]),
+        source,
+        depends_on: at(&["spec", "dependsOn"])
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .map(flux_ref)
+            .collect(),
+        interval: str_at(&["spec", "interval"]),
+        path: str_at(&["spec", "path"]),
+        chart,
+        url: str_at(&["spec", "url"]),
+        reference,
+        inventory: at(&["status", "inventory", "entries"])
+            .and_then(|e| e.as_array())
+            .map(Vec::len),
+        chart_version: at(&["status", "history"])
+            .and_then(|h| h.as_array())
+            .and_then(|h| h.first())
+            .and_then(|h| h.get("chartVersion"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        conditions,
     };
     base(cluster, kind, &o.metadata, ObjectData::Flux(info))
 }
@@ -761,5 +826,52 @@ mod tests {
         let x = flux(&cid(), Kind::HelmRelease, &o);
         assert_eq!(x.status_text(), "InstallFailed");
         assert_eq!(x.status_class(), orrery_core::object::StatusClass::Problem);
+    }
+
+    #[test]
+    fn flux_details() {
+        let o: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "kustomize.toolkit.fluxcd.io/v1", "kind": "Kustomization",
+            "metadata": {"name": "apps", "namespace": "flux-system"},
+            "spec": {"interval": "10m", "path": "./apps/prod", "prune": true,
+                     "sourceRef": {"kind": "GitRepository", "name": "fleet"},
+                     "dependsOn": [{"name": "infra"}]},
+            "status": {"lastAppliedRevision": "main@sha1:abc", "lastAttemptedRevision": "main@sha1:def",
+                       "inventory": {"entries": [{"id": "a"}, {"id": "b"}]},
+                       "conditions": [{"type": "Ready", "status": "True", "reason": "ReconciliationSucceeded",
+                                       "lastTransitionTime": "2026-01-01T00:00:00Z"}]}
+        }))
+        .unwrap();
+        let x = flux(&cid(), Kind::Kustomization, &o);
+        let ObjectData::Flux(f) = &x.data else {
+            panic!()
+        };
+        assert_eq!(
+            f.source,
+            Some(FluxRef {
+                kind: "GitRepository".into(),
+                namespace: None,
+                name: "fleet".into()
+            })
+        );
+        assert_eq!(f.depends_on[0].kind, "Kustomization");
+        assert_eq!(f.path.as_deref(), Some("./apps/prod"));
+        assert_eq!(f.inventory, Some(2));
+        assert_eq!(f.attempted_revision.as_deref(), Some("main@sha1:def"));
+        assert_eq!(f.conditions[0].since, Some(1_767_225_600));
+
+        let g: DynamicObject = serde_json::from_value(json!({
+            "apiVersion": "source.toolkit.fluxcd.io/v1", "kind": "GitRepository",
+            "metadata": {"name": "fleet", "namespace": "flux-system"},
+            "spec": {"url": "https://example.com/fleet.git", "ref": {"branch": "main"}},
+            "status": {"artifact": {"revision": "main@sha1:abc"}}
+        }))
+        .unwrap();
+        let x = flux(&cid(), Kind::GitRepository, &g);
+        let ObjectData::Flux(f) = &x.data else {
+            panic!()
+        };
+        assert_eq!(f.reference.as_deref(), Some("branch: main"));
+        assert_eq!(f.revision.as_deref(), Some("main@sha1:abc"));
     }
 }

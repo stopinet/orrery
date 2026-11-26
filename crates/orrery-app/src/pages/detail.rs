@@ -338,6 +338,198 @@ impl DetailPage {
             .into_any_element()
     }
 
+    /// A link to another object's detail page.
+    fn link(
+        &self,
+        id: impl Into<SharedString>,
+        label: String,
+        key: ObjectKey,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(ElementId::Name(id.into()))
+            .text_color(c(LINK))
+            .cursor_pointer()
+            .hover(|s| s.text_color(c(0xB2C8E3)))
+            .child(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                let key = key.clone();
+                this.state
+                    .update(cx, |s, cx| s.navigate(Page::Detail(key), cx));
+            }))
+            .into_any_element()
+    }
+
+    /// A Flux reference as a link when Orrery knows its kind.
+    fn flux_ref_link(
+        &self,
+        id: String,
+        o: &Object,
+        r: &orrery_core::object::FluxRef,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ns = r
+            .namespace
+            .clone()
+            .unwrap_or_else(|| o.namespace().to_string());
+        let label = format!("{} {ns}/{}", r.kind, r.name);
+        match Kind::FLUX.iter().find(|k| k.kind_name() == r.kind) {
+            Some(kind) => {
+                let key = ObjectKey::new(o.key.cluster.clone(), *kind, Some(&ns), &r.name);
+                self.link(id, label, key, cx)
+            }
+            None => mono_v(label).into_any_element(),
+        }
+    }
+
+    /// Objects applied by Flux carry the Kustomization / HelmRelease in labels.
+    fn flux_manager_link(&self, o: &Object, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (kind, name, ns) = [
+            (Kind::Kustomization, "kustomize.toolkit.fluxcd.io"),
+            (Kind::HelmRelease, "helm.toolkit.fluxcd.io"),
+        ]
+        .into_iter()
+        .find_map(|(kind, prefix)| {
+            let name = o.label(&format!("{prefix}/name"))?;
+            let ns = o
+                .label(&format!("{prefix}/namespace"))
+                .unwrap_or(o.namespace());
+            Some((kind, name.to_string(), ns.to_string()))
+        })?;
+        let key = ObjectKey::new(o.key.cluster.clone(), kind, Some(&ns), &name);
+        Some(self.link(
+            "flux-manager",
+            format!("{} {ns}/{name}", kind.kind_name()),
+            key,
+            cx,
+        ))
+    }
+
+    /// Source, revisions, inventory and conditions of a Flux object.
+    fn render_flux(
+        &self,
+        mut info: Div,
+        o: &Object,
+        f: &orrery_core::object::FluxInfo,
+        now: i64,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let mut fields: Vec<AnyElement> = Vec::new();
+        let mut field = |label: &'static str, value: AnyElement| {
+            fields.push(kv(label, value).w(px(300.)).into_any_element());
+        };
+        if let Some(src) = &f.source {
+            field(
+                "Source",
+                self.flux_ref_link("flux-source".into(), o, src, cx),
+            );
+        }
+        if let Some(url) = &f.url {
+            field("URL", mono_v(url.clone()).into_any_element());
+        }
+        if let Some(r) = &f.reference {
+            field("Reference", mono_v(r.clone()).into_any_element());
+        }
+        if let Some(p) = &f.path {
+            field("Path", mono_v(p.clone()).into_any_element());
+        }
+        if let Some(chart) = &f.chart {
+            field("Chart", mono_v(chart.clone()).into_any_element());
+        }
+        if let Some(v) = &f.chart_version {
+            field("Installed version", mono_v(v.clone()).into_any_element());
+        }
+        if let Some(i) = &f.interval {
+            field(
+                "Interval",
+                div()
+                    .child(if f.suspended {
+                        format!("{i} (suspended)")
+                    } else {
+                        i.clone()
+                    })
+                    .into_any_element(),
+            );
+        }
+        if let Some(r) = &f.revision {
+            field("Revision", mono_v(r.clone()).into_any_element());
+        }
+        if let Some(r) = f
+            .attempted_revision
+            .as_ref()
+            .filter(|r| Some(*r) != f.revision.as_ref())
+        {
+            field(
+                "Last attempted",
+                mono_v(r.clone()).text_color(c(WARNING)).into_any_element(),
+            );
+        }
+        if let Some(n) = f.inventory {
+            field(
+                "Applied objects",
+                div().child(n.to_string()).into_any_element(),
+            );
+        }
+        info = info.child(h_flex().flex_wrap().gap(px(12.)).children(fields));
+        if !f.depends_on.is_empty() {
+            let mut deps = h_flex().flex_wrap().gap(px(12.));
+            for (i, d) in f.depends_on.iter().enumerate() {
+                deps = deps.child(self.flux_ref_link(format!("flux-dep-{i}"), o, d, cx));
+            }
+            info = info.child(kv("Depends on", deps));
+        }
+        if !f.conditions.is_empty() {
+            let mut rows = v_flex().gap(px(6.));
+            for cond in &f.conditions {
+                let ready_like = matches!(cond.type_.as_str(), "Ready" | "Healthy" | "Released");
+                let tone = match (cond.status.as_str(), ready_like) {
+                    ("True", true) => Tone::Ok,
+                    ("False", true) => Tone::Danger,
+                    ("True", false) => Tone::Info,
+                    _ => Tone::Neutral,
+                };
+                rows = rows.child(
+                    h_flex()
+                        .gap(px(12.))
+                        .items_start()
+                        .child(
+                            div()
+                                .w(px(130.))
+                                .flex_none()
+                                .text_size(px(12.5))
+                                .child(cond.type_.clone()),
+                        )
+                        .child(div().w(px(170.)).flex_none().child(tone_pill(
+                            cond.reason.clone().unwrap_or_else(|| cond.status.clone()),
+                            tone,
+                        )))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .text_color(c(TEXT_SOFT))
+                                .child(cond.message.clone().unwrap_or_default()),
+                        )
+                        .child(
+                            div()
+                                .w(px(60.))
+                                .flex_none()
+                                .text_size(px(12.))
+                                .text_color(c(MUTED))
+                                .child(
+                                    cond.since
+                                        .map(|t| orrery_core::time::format_age(now - t))
+                                        .unwrap_or_default(),
+                                ),
+                        ),
+                );
+            }
+            info = info.child(kv("Conditions", rows));
+        }
+        info
+    }
+
     /// Fields, detail lines and (for Helm releases) the revision history.
     fn render_generic(
         &self,
@@ -659,9 +851,7 @@ impl DetailPage {
                         info = info.child(kv("Hosts", mono_v(i.hosts.join(", "))));
                     }
                     ObjectData::Flux(f) => {
-                        if let Some(m) = &f.message {
-                            info = info.child(kv("Message", div().child(m.clone())));
-                        }
+                        info = self.render_flux(info, o, f, now, cx);
                     }
                     ObjectData::Generic(g) => {
                         info = self.render_generic(info, o, g, now, cx);
@@ -688,6 +878,9 @@ impl DetailPage {
                 }
                 if o.controller().is_some() {
                     info = info.child(kv("Owner", self.owner_link(o, cx)));
+                }
+                if let Some(managed) = self.flux_manager_link(o, cx) {
+                    info = info.child(kv("Managed by", managed));
                 }
                 col = col.child(info);
             }
