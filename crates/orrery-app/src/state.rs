@@ -244,7 +244,6 @@ impl AppState {
         cx.notify();
     }
 
-    /// Whether Flux CRDs exist in a selected cluster.
     /// Whether any selected cluster serves (or may serve, before discovery) `kind`.
     pub fn kind_served(&self, kind: Kind) -> bool {
         self.clusters
@@ -262,6 +261,38 @@ impl AppState {
             .collect()
     }
 
+    /// Custom resource kinds served by selected clusters, grouped by API group
+    /// (groups sorted by name, kinds by title).
+    pub fn custom_groups(&self) -> Vec<(u32, Vec<Kind>)> {
+        let mut groups: std::collections::BTreeMap<&'static str, (u32, Vec<Kind>)> =
+            Default::default();
+        for c in self
+            .clusters
+            .iter()
+            .filter(|c| self.selected.contains(&c.id))
+        {
+            for k in c.optional_kinds.iter().filter(|k| k.is_custom()) {
+                let Some(g) = orrery_core::custom::group_of(*k) else {
+                    continue;
+                };
+                let entry = groups
+                    .entry(orrery_core::custom::group_name(g))
+                    .or_insert((g, Vec::new()));
+                if !entry.1.contains(k) {
+                    entry.1.push(*k);
+                }
+            }
+        }
+        groups
+            .into_values()
+            .map(|(g, mut kinds)| {
+                kinds.sort_by_key(|k| k.title());
+                (g, kinds)
+            })
+            .collect()
+    }
+
+    /// Whether Flux CRDs exist in a selected cluster.
     pub fn flux_available(&self) -> bool {
         self.clusters
             .iter()

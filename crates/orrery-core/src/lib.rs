@@ -5,8 +5,11 @@
 //! `orrery-app` reads the store through the view models here.
 
 pub mod cluster;
+pub mod custom;
 pub mod gauge;
+pub mod generic;
 pub mod health;
+pub mod jsonpath;
 pub mod kind;
 pub mod logs;
 pub mod object;
@@ -18,6 +21,6 @@ pub mod view;
 pub mod yaml;
 
 pub use cluster::{ClusterId, ClusterInfo, SessionState};
-pub use kind::{Gvk, Kind};
+pub use kind::{Gvk, Kind, Section};
 pub use object::{Object, ObjectData, ObjectKey};
 pub use store::Store;

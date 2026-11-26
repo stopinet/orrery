@@ -1,0 +1,251 @@
+# Objects for the Storage, Access Control, Helm, Custom Resources and
+# Administration groups. Applied to both clusters by `dev-cluster.sh workloads`
+# (after dev.yaml / prod.yaml, which create the namespaces).
+#
+# Storage: kind ships the local-path provisioner as StorageClass "standard"
+# (WaitForFirstConsumer), so `cache-data` binds once its pod is scheduled.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: cache-data, namespace: payments}
+spec:
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+---
+# Never binds: the storage class does not exist.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: ledger-archive, namespace: payments}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: fast-ssd
+  resources: {requests: {storage: 20Gi}}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: cache, namespace: payments, labels: {app: cache}}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: cache}}
+  template:
+    metadata: {labels: {app: cache}}
+    spec:
+      containers:
+      - name: cache
+        image: busybox:1.37
+        imagePullPolicy: IfNotPresent
+        command: [sh, -c, 'while true; do date > /data/last; sleep 30; done']
+        resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 32Mi}}
+        volumeMounts: [{name: data, mountPath: /data}]
+      volumes:
+      - name: data
+        persistentVolumeClaim: {claimName: cache-data}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: {name: web, namespace: payments}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: web}
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+  - type: Resource
+    resource: {name: cpu, target: {type: Utilization, averageUtilization: 80}}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: web, namespace: payments}
+spec:
+  minAvailable: 1
+  selector: {matchLabels: {app: web}}
+---
+# Blocks every voluntary disruption (allowed = 0).
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: {name: payment-api, namespace: payments}
+spec:
+  maxUnavailable: 0
+  selector: {matchLabels: {app: payment-api}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny-ingress, namespace: payments}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: allow-web, namespace: payments}
+spec:
+  podSelector: {matchLabels: {app: web}}
+  policyTypes: [Ingress, Egress]
+  ingress:
+  - ports: [{port: 8080, protocol: TCP}]
+  egress:
+  - to: [{podSelector: {matchLabels: {app: payment-api}}}]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: payment-api, namespace: payments}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: pod-reader, namespace: payments}
+rules:
+- apiGroups: [""]
+  resources: [pods, pods/log]
+  verbs: [get, list, watch]
+- apiGroups: [apps]
+  resources: [deployments]
+  verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: payment-api-pod-reader, namespace: payments}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: pod-reader}
+subjects:
+- {kind: ServiceAccount, name: payment-api, namespace: payments}
+- {kind: User, name: alice@example.com, apiGroup: rbac.authorization.k8s.io}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: orrery-viewer}
+rules:
+- apiGroups: ["", apps, batch]
+  resources: ["*"]
+  verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: orrery-viewer-oncall}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: orrery-viewer}
+subjects:
+- {kind: Group, name: oncall, apiGroup: rbac.authorization.k8s.io}
+---
+apiVersion: scheduling.k8s.io/v1
+kind: PriorityClass
+metadata: {name: payments-critical}
+value: 100000
+globalDefault: false
+description: Payment path pods preempt batch work.
+---
+# Matches only the sample custom resource group, and never blocks (Ignore).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata: {name: certificate-policy}
+webhooks:
+- name: certificates.policy.orrery.dev
+  admissionReviewVersions: [v1]
+  sideEffects: None
+  failurePolicy: Ignore
+  timeoutSeconds: 2
+  clientConfig:
+    service: {namespace: payments, name: cert-policy, path: /validate}
+  rules:
+  - apiGroups: [cert-manager.io]
+    apiVersions: ["*"]
+    operations: [CREATE, UPDATE]
+    resources: [certificates]
+---
+# Helm stores releases as Secrets labelled owner=helm. These are stand-ins (no
+# chart payload) so the Helm page has rows without installing Helm.
+apiVersion: v1
+kind: Secret
+type: helm.sh/release.v1
+metadata:
+  name: sh.helm.release.v1.web.v1
+  namespace: payments
+  labels: {name: web, owner: helm, status: superseded, version: "1", modifiedAt: "1767225600"}
+data: {release: e30=}
+---
+apiVersion: v1
+kind: Secret
+type: helm.sh/release.v1
+metadata:
+  name: sh.helm.release.v1.web.v2
+  namespace: payments
+  labels: {name: web, owner: helm, status: deployed, version: "2", modifiedAt: "1767830400"}
+data: {release: e30=}
+---
+apiVersion: v1
+kind: Secret
+type: helm.sh/release.v1
+metadata:
+  name: sh.helm.release.v1.ledger-db.v1
+  namespace: data
+  labels: {name: ledger-db, owner: helm, status: failed, version: "1", modifiedAt: "1767916800"}
+data: {release: e30=}
+---
+# A cert-manager-like CRD with printer columns, for the Custom Resources group.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: certificates.cert-manager.io}
+spec:
+  group: cert-manager.io
+  names: {kind: Certificate, plural: certificates, singular: certificate, shortNames: [cert]}
+  scope: Namespaced
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    subresources: {status: {}}
+    additionalPrinterColumns:
+    - {name: Ready, type: string, jsonPath: '.status.conditions[?(@.type=="Ready")].status'}
+    - {name: Secret, type: string, jsonPath: .spec.secretName}
+    - {name: Issuer, type: string, jsonPath: .spec.issuerRef.name, priority: 1}
+    - {name: Expires, type: date, jsonPath: .status.notAfter}
+    - {name: Age, type: date, jsonPath: .metadata.creationTimestamp}
+    schema:
+      openAPIV3Schema: {type: object, x-kubernetes-preserve-unknown-fields: true}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: issuers.cert-manager.io}
+spec:
+  group: cert-manager.io
+  names: {kind: Issuer, plural: issuers, singular: issuer}
+  scope: Namespaced
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    subresources: {status: {}}
+    additionalPrinterColumns:
+    - {name: Ready, type: string, jsonPath: '.status.conditions[?(@.type=="Ready")].status'}
+    schema:
+      openAPIV3Schema: {type: object, x-kubernetes-preserve-unknown-fields: true}
+---
+# No printer columns: shows Name / Namespace / Age only.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: servicemonitors.monitoring.coreos.com}
+spec:
+  group: monitoring.coreos.com
+  names: {kind: ServiceMonitor, plural: servicemonitors, singular: servicemonitor}
+  scope: Namespaced
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema: {type: object, x-kubernetes-preserve-unknown-fields: true}
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata: {name: letsencrypt, namespace: payments}
+spec: {acme: {server: https://acme-v02.api.letsencrypt.org/directory}}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: {name: pay-orrery-local, namespace: payments}
+spec: {secretName: pay-tls, dnsNames: [pay.orrery.local], issuerRef: {name: letsencrypt}}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: {name: api-orrery-local, namespace: payments}
+spec: {secretName: api-tls, dnsNames: [api.orrery.local], issuerRef: {name: letsencrypt}}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata: {name: web, namespace: payments}
+spec: {selector: {matchLabels: {app: web}}, endpoints: [{port: http}]}

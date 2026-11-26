@@ -236,6 +236,8 @@ pub enum ObjectData {
     /// ConfigMaps and Secrets are watched metadata-only.
     Meta,
     Flux(FluxInfo),
+    /// Kinds without a dedicated summary (see [`crate::generic`]).
+    Generic(crate::generic::GenericInfo),
 }
 
 /// Coarse status buckets used by the status tabs and the health page.
@@ -286,6 +288,22 @@ impl Object {
         match &self.data {
             ObjectData::Node(n) => Some(n),
             _ => None,
+        }
+    }
+
+    pub fn generic(&self) -> Option<&crate::generic::GenericInfo> {
+        match &self.data {
+            ObjectData::Generic(g) => Some(g),
+            _ => None,
+        }
+    }
+
+    /// The name shown in tables: Helm releases show the release, not its Secret.
+    pub fn display_name(&self) -> &str {
+        if self.key.kind == Kind::HelmChartRelease {
+            self.label("name").unwrap_or(self.name())
+        } else {
+            self.name()
         }
     }
 
@@ -371,6 +389,7 @@ impl Object {
             ObjectData::Ingress(_) => "Ready".into(),
             ObjectData::Namespace { phase } => phase.clone(),
             ObjectData::Meta => String::new(),
+            ObjectData::Generic(g) => g.status.as_ref().map(|s| s.0.clone()).unwrap_or_default(),
             ObjectData::Flux(f) => {
                 if f.suspended {
                     "Suspended".into()
@@ -434,6 +453,7 @@ impl Object {
                 (_, None) => StatusClass::Pending,
             },
             ObjectData::Namespace { phase } if phase == "Terminating" => StatusClass::Pending,
+            ObjectData::Generic(g) => g.status.as_ref().map(|s| s.1).unwrap_or(StatusClass::Ok),
             _ => StatusClass::Ok,
         }
     }

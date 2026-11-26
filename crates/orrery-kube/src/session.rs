@@ -61,6 +61,8 @@ struct WatchHandle {
 #[derive(Default, Clone)]
 pub(crate) struct Discovered {
     pub flux: HashMap<Kind, ApiResource>,
+    /// Custom kinds (CRDs and aggregated APIs) with the version this cluster serves.
+    pub custom: HashMap<Kind, ApiResource>,
     pub metrics: bool,
 }
 
@@ -141,29 +143,49 @@ fn watcher_err(err: &watcher::Error) -> (SessionState, String) {
     }
 }
 
-/// Built-in kinds: (group, version, plural).
+/// Built-in kinds have a fixed API version; Flux and custom kinds are resolved
+/// per cluster by discovery.
 pub fn builtin_resource(kind: Kind) -> Option<ApiResource> {
-    let (g, v, plural) = match kind {
-        Kind::Pod => ("", "v1", "pods"),
-        Kind::Deployment => ("apps", "v1", "deployments"),
-        Kind::ReplicaSet => ("apps", "v1", "replicasets"),
-        Kind::DaemonSet => ("apps", "v1", "daemonsets"),
-        Kind::StatefulSet => ("apps", "v1", "statefulsets"),
-        Kind::Job => ("batch", "v1", "jobs"),
-        Kind::CronJob => ("batch", "v1", "cronjobs"),
-        Kind::Node => ("", "v1", "nodes"),
-        Kind::Namespace => ("", "v1", "namespaces"),
-        Kind::Event => ("", "v1", "events"),
-        Kind::Service => ("", "v1", "services"),
-        Kind::Ingress => ("networking.k8s.io", "v1", "ingresses"),
-        Kind::ConfigMap => ("", "v1", "configmaps"),
-        Kind::Secret => ("", "v1", "secrets"),
-        _ => return None,
-    };
+    let m = kind.meta();
+    if m.version.is_empty() || kind.is_optional() {
+        return None;
+    }
     Some(ApiResource::from_gvk_with_plural(
-        &GroupVersionKind::gvk(g, v, kind.kind_name()),
-        plural,
+        &GroupVersionKind::gvk(m.group, m.version, m.kind),
+        m.plural,
     ))
+}
+
+/// API groups served by Kubernetes itself (their kinds are never "custom").
+fn is_builtin_group(group: &str) -> bool {
+    matches!(
+        group,
+        "" | "apps"
+            | "batch"
+            | "autoscaling"
+            | "policy"
+            | "extensions"
+            | "networking.k8s.io"
+            | "rbac.authorization.k8s.io"
+            | "storage.k8s.io"
+            | "apiextensions.k8s.io"
+            | "admissionregistration.k8s.io"
+            | "scheduling.k8s.io"
+            | "coordination.k8s.io"
+            | "discovery.k8s.io"
+            | "certificates.k8s.io"
+            | "authentication.k8s.io"
+            | "authorization.k8s.io"
+            | "events.k8s.io"
+            | "node.k8s.io"
+            | "flowcontrol.apiserver.k8s.io"
+            | "apiregistration.k8s.io"
+            | "resource.k8s.io"
+            | "storagemigration.k8s.io"
+            | "internal.apiserver.k8s.io"
+            | "admission.k8s.io"
+            | "metrics.k8s.io"
+    )
 }
 
 impl ClusterSession {
@@ -383,7 +405,7 @@ impl ClusterSession {
         };
 
         let discovered = discover(&client).await;
-        tracing::info!(cluster = %self.id, version = %version.git_version, flux = discovered.flux.len(), metrics = discovered.metrics, "connected");
+        tracing::info!(cluster = %self.id, version = %version.git_version, flux = discovered.flux.len(), custom = discovered.custom.len(), metrics = discovered.metrics, "connected");
         *self.client.write().unwrap() = Some(client);
         *self.discovered.write().unwrap() = discovered.clone();
         self.watch_errors.lock().unwrap().clear();
@@ -392,9 +414,14 @@ impl ClusterSession {
             i.version = Some(version.git_version.clone());
             i.distribution = dist.or(i.distribution.take());
             i.flux = !discovered.flux.is_empty();
-            let mut kinds: Vec<Kind> = discovered.flux.keys().copied().collect();
+            let mut kinds: Vec<Kind> = discovered
+                .flux
+                .keys()
+                .chain(discovered.custom.keys())
+                .copied()
+                .collect();
             kinds.sort();
-            i.flux_kinds = kinds;
+            i.optional_kinds = kinds;
             i.discovered = true;
             i.metrics = discovered.metrics;
             i.state = SessionState::Live;
@@ -601,7 +628,16 @@ impl ClusterSession {
                 watcher(Api::<PartialObjectMeta<Secret>>::all(client), cfg),
                 move |o| convert::meta_only(&cid, Kind::Secret, &o.metadata),
             ))),
-            flux => {
+            // Helm releases: metadata of Helm's release Secrets only.
+            Kind::HelmChartRelease => Some(self.handle.spawn(this.drive(
+                kind,
+                watcher(
+                    Api::<PartialObjectMeta<Secret>>::all(client),
+                    cfg.labels("owner=helm"),
+                ),
+                move |o| crate::generic::helm_release(&cid, &o.metadata),
+            ))),
+            flux if flux.is_flux() => {
                 let ar = self.discovered().flux.get(&flux).cloned();
                 ar.map(|ar| {
                     let api: Api<DynamicObject> = Api::all_with(client, &ar);
@@ -612,6 +648,32 @@ impl ClusterSession {
                     ))
                 })
             }
+            custom @ Kind::Custom(_) => {
+                let ar = self.discovered().custom.get(&custom).cloned();
+                ar.map(|ar| {
+                    let handle = self.handle.clone();
+                    handle.spawn(async move {
+                        // Printer columns come from the CRD (aggregated APIs have none).
+                        load_printer_columns(&client, custom).await;
+                        let api: Api<DynamicObject> = Api::all_with(client, &ar);
+                        this.drive(
+                            custom,
+                            watcher::watcher(api, cfg).default_backoff(),
+                            move |o| crate::generic::convert(&cid, custom, o),
+                        )
+                        .await
+                    })
+                })
+            }
+            // Every other built-in kind is a generic row.
+            other => builtin_resource(other).map(|ar| {
+                let api: Api<DynamicObject> = Api::all_with(client, &ar);
+                self.handle.spawn(this.drive(
+                    other,
+                    watcher::watcher(api, cfg).default_backoff(),
+                    move |o| crate::generic::convert(&cid, other, o),
+                ))
+            }),
         };
         if let Some(task) = task {
             let mut watches = self.watches.lock().unwrap();
@@ -775,44 +837,109 @@ where
     watcher::watcher(api, cfg).default_backoff()
 }
 
-/// Per-cluster discovery of the optional APIs Orrery uses (Flux, metrics).
+/// Per-cluster discovery of the optional APIs Orrery uses: Flux, metrics and
+/// every other non-built-in API group (custom resources).
 async fn discover(client: &Client) -> Discovered {
     let mut d = Discovered::default();
     let Ok(groups) = client.list_api_groups().await else {
         return d;
     };
+    let mut wanted = Vec::new();
     for g in &groups.groups {
-        let Some(pref) = g.preferred_version.as_ref().or(g.versions.first()) else {
+        if g.name == "metrics.k8s.io" {
+            d.metrics = true;
+        }
+        if is_builtin_group(&g.name) {
             continue;
-        };
-        let version = pref.version.clone();
-        match g.name.as_str() {
-            "metrics.k8s.io" => d.metrics = true,
-            "helm.toolkit.fluxcd.io"
-            | "kustomize.toolkit.fluxcd.io"
-            | "source.toolkit.fluxcd.io" => {
-                let Ok(resources) = client.list_api_group_resources(&pref.group_version).await
-                else {
-                    continue;
-                };
-                for kind in Kind::FLUX {
-                    let (group, kname) = kind.group_kind();
-                    if group != g.name {
-                        continue;
-                    }
-                    if let Some(r) = resources
-                        .resources
-                        .iter()
-                        .find(|r| r.kind == kname && !r.name.contains('/'))
-                    {
-                        let gvk = GroupVersionKind::gvk(group, &version, kname);
-                        d.flux
-                            .insert(kind, ApiResource::from_gvk_with_plural(&gvk, &r.name));
-                    }
+        }
+        if let Some(pref) = g.preferred_version.as_ref().or(g.versions.first()) {
+            wanted.push((
+                g.name.clone(),
+                pref.group_version.clone(),
+                pref.version.clone(),
+            ));
+        }
+    }
+    // One request per group, a few at a time.
+    let results: Vec<_> = futures::stream::iter(wanted)
+        .map(|(group, gv, version)| async move {
+            let res = client.list_api_group_resources(&gv).await;
+            (group, version, res)
+        })
+        .buffer_unordered(8)
+        .collect()
+        .await;
+    for (group, version, res) in results {
+        let Ok(resources) = res else { continue };
+        for r in &resources.resources {
+            // Subresources (`x/status`) and kinds that cannot be listed are skipped.
+            if r.name.contains('/') || !r.verbs.iter().any(|v| v == "watch") {
+                continue;
+            }
+            let gvk = GroupVersionKind::gvk(&group, &version, &r.kind);
+            let ar = ApiResource::from_gvk_with_plural(&gvk, &r.name);
+            match Kind::FLUX
+                .iter()
+                .find(|k| k.group_kind() == (group.as_str(), r.kind.as_str()))
+            {
+                Some(flux) => {
+                    d.flux.insert(*flux, ar);
+                }
+                None => {
+                    let kind =
+                        orrery_core::custom::register(&group, &r.kind, &r.name, r.namespaced);
+                    d.custom.insert(kind, ar);
                 }
             }
-            _ => {}
         }
     }
     d
+}
+
+/// Reads a CRD's printer columns (priority 0, served storage version first)
+/// into the custom kind registry. Missing CRDs (aggregated APIs) and RBAC
+/// denials leave the kind with Name / Namespace / Age only.
+async fn load_printer_columns(client: &Client, kind: Kind) {
+    let m = kind.meta();
+    let crds: Api<DynamicObject> = Api::all_with(
+        client.clone(),
+        &builtin_resource(Kind::CustomResourceDefinition).expect("crd resource"),
+    );
+    let Ok(crd) = crds.get(&format!("{}.{}", m.plural, m.group)).await else {
+        return;
+    };
+    let versions = crd
+        .data
+        .get("spec")
+        .and_then(|s| s.get("versions"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let served = |v: &&serde_json::Value| v.get("served").and_then(|s| s.as_bool()) == Some(true);
+    let version = versions
+        .iter()
+        .filter(served)
+        .find(|v| v.get("storage").and_then(|s| s.as_bool()) == Some(true))
+        .or_else(|| versions.iter().find(served));
+    let columns = version
+        .and_then(|v| v.get("additionalPrinterColumns"))
+        .and_then(|c| c.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|c| c.get("priority").and_then(|p| p.as_i64()).unwrap_or(0) == 0)
+        .filter_map(|c| {
+            let name = c.get("name")?.as_str()?.to_string();
+            let json_path = c.get("jsonPath")?.as_str()?.to_string();
+            let type_ = c.get("type").and_then(|t| t.as_str()).unwrap_or("string");
+            // kubectl adds Age itself; so do we.
+            (json_path != ".metadata.creationTimestamp").then(|| {
+                orrery_core::custom::PrinterColumn {
+                    name,
+                    json_path,
+                    type_: type_.to_string(),
+                }
+            })
+        })
+        .collect();
+    orrery_core::custom::set_columns(kind, columns);
 }

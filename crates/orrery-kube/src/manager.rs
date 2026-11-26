@@ -175,7 +175,10 @@ impl ClusterManager {
             let result = async {
                 let client = session.client().ok_or("cluster is not connected")?;
                 let ar = builtin_resource(key.kind)
-                    .or_else(|| session.discovered().flux.get(&key.kind).cloned())
+                    .or_else(|| {
+                        let d = session.discovered();
+                        d.flux.get(&key.kind).or(d.custom.get(&key.kind)).cloned()
+                    })
                     .ok_or("resource kind not served by this cluster")?;
                 let api: Api<DynamicObject> = match &key.namespace {
                     Some(ns) => Api::namespaced_with(client, ns, &ar),
@@ -183,7 +186,7 @@ impl ClusterManager {
                 };
                 let obj = api.get(&key.name).await.map_err(|e| e.to_string())?;
                 let mut v = serde_json::to_value(&obj).map_err(|e| e.to_string())?;
-                if key.kind == Kind::Secret {
+                if key.kind.meta().kind == "Secret" {
                     orrery_core::yaml::redact_secret(&mut v);
                 }
                 Ok::<_, String>(v)

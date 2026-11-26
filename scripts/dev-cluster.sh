@@ -74,6 +74,12 @@ workloads() {
     crd/helmreleases.helm.toolkit.fluxcd.io crd/kustomizations.kustomize.toolkit.fluxcd.io >/dev/null
   apply_manifest kind-orrery-dev "$HERE/manifests/dev.yaml"
   apply_manifest kind-orrery-prod "$HERE/manifests/prod.yaml"
+  # Storage, RBAC, policies, Helm release Secrets and sample custom resources
+  # (dev only). Applied twice: the custom resources need their CRDs established.
+  apply_manifest kind-orrery-dev "$HERE/manifests/extras.yaml" >/dev/null 2>&1 || true
+  kubectl --context kind-orrery-dev wait --for=condition=Established --timeout=60s \
+    crd/certificates.cert-manager.io crd/issuers.cert-manager.io >/dev/null
+  apply_manifest kind-orrery-dev "$HERE/manifests/extras.yaml"
   # Flux-like objects: mark one HelmRelease as failed through the status subresource.
   sleep 2
   kubectl --context kind-orrery-dev -n data patch helmrelease ledger-db --subresource=status --type=merge -p \
@@ -81,6 +87,15 @@ workloads() {
     >/dev/null 2>&1 || true
   kubectl --context kind-orrery-dev -n data patch helmrelease redis --subresource=status --type=merge -p \
     '{"status":{"conditions":[{"type":"Ready","status":"True","reason":"InstallSucceeded","message":"Release reconciliation succeeded","lastTransitionTime":"2026-01-01T00:00:00Z"}]}}' \
+    >/dev/null 2>&1 || true
+  kubectl --context kind-orrery-dev -n payments patch certificate pay-orrery-local --subresource=status --type=merge -p \
+    '{"status":{"notAfter":"2027-03-01T00:00:00Z","conditions":[{"type":"Ready","status":"True","reason":"Ready","message":"Certificate is up to date and has not expired","lastTransitionTime":"2026-01-01T00:00:00Z"}]}}' \
+    >/dev/null 2>&1 || true
+  kubectl --context kind-orrery-dev -n payments patch certificate api-orrery-local --subresource=status --type=merge -p \
+    '{"status":{"conditions":[{"type":"Ready","status":"False","reason":"Pending","message":"Issuing certificate as Secret does not exist","lastTransitionTime":"2026-01-01T00:00:00Z"}]}}' \
+    >/dev/null 2>&1 || true
+  kubectl --context kind-orrery-dev -n payments patch issuer letsencrypt --subresource=status --type=merge -p \
+    '{"status":{"conditions":[{"type":"Ready","status":"True","reason":"ACMEAccountRegistered","message":"The ACME account was registered","lastTransitionTime":"2026-01-01T00:00:00Z"}]}}' \
     >/dev/null 2>&1 || true
 }
 

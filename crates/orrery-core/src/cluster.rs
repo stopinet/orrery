@@ -163,8 +163,8 @@ pub struct ClusterInfo {
     pub production: bool,
     /// Flux CRDs were discovered.
     pub flux: bool,
-    /// The Flux kinds this cluster serves (from discovery).
-    pub flux_kinds: Vec<crate::Kind>,
+    /// The Flux and custom kinds this cluster serves (from discovery).
+    pub optional_kinds: Vec<crate::Kind>,
     /// Discovery has run at least once.
     pub discovered: bool,
     /// metrics.k8s.io is served.
@@ -191,7 +191,7 @@ impl ClusterInfo {
             provider: "Direct".into(),
             production,
             flux: false,
-            flux_kinds: Vec::new(),
+            optional_kinds: Vec::new(),
             discovered: false,
             metrics: false,
             source: String::new(),
@@ -203,10 +203,10 @@ impl ClusterInfo {
     /// Whether this cluster serves `kind`: always for built-in kinds; for Flux
     /// kinds `None` until discovery has run.
     pub fn serves(&self, kind: crate::Kind) -> Option<bool> {
-        if !kind.is_flux() {
+        if !kind.is_optional() {
             Some(true)
         } else if self.discovered {
-            Some(self.flux_kinds.contains(&kind))
+            Some(self.optional_kinds.contains(&kind))
         } else {
             None
         }
@@ -250,13 +250,13 @@ mod tests {
     }
 
     #[test]
-    fn serves_flux_kinds_after_discovery() {
+    fn serves_optional_kinds_after_discovery() {
         use crate::Kind;
         let mut info = ClusterInfo::new(ClusterId::new("a"));
         assert_eq!(info.serves(Kind::Pod), Some(true));
         assert_eq!(info.serves(Kind::GitRepository), None);
         info.discovered = true;
-        info.flux_kinds = vec![Kind::HelmRelease];
+        info.optional_kinds = vec![Kind::HelmRelease];
         assert_eq!(info.serves(Kind::HelmRelease), Some(true));
         assert_eq!(info.serves(Kind::GitRepository), Some(false));
     }

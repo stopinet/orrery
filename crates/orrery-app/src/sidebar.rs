@@ -23,8 +23,13 @@ enum GroupId {
     Cluster,
     GitOps,
     Workloads,
+    Helm,
     Networking,
     Configuration,
+    Storage,
+    AccessControl,
+    CustomResources,
+    Administration,
 }
 
 struct Group {
@@ -35,68 +40,126 @@ struct Group {
     default_open: bool,
 }
 
-fn groups(flux: &[Kind]) -> Vec<Group> {
+fn kinds(list: &[Kind]) -> Vec<SidebarItem> {
+    list.iter().map(|k| SidebarItem::Kind(*k)).collect()
+}
+
+/// Sidebar groups in the design's order. GitOps and Custom Resources only appear
+/// when a selected cluster serves such kinds.
+fn groups(flux: &[Kind], custom: &[(u32, Vec<Kind>)]) -> Vec<Group> {
+    let group = |id, title, icon, items, default_open| Group {
+        id,
+        title,
+        icon,
+        items,
+        default_open,
+    };
     let mut g = vec![
-        Group {
-            id: GroupId::Overview,
-            title: "Overview",
-            icon: IconName::LayoutGrid,
-            items: vec![SidebarItem::Health, SidebarItem::Clusters],
-            default_open: true,
-        },
-        Group {
-            id: GroupId::Cluster,
-            title: "Cluster",
-            icon: IconName::Hexagon,
-            items: vec![
-                SidebarItem::Kind(Kind::Node),
-                SidebarItem::Kind(Kind::Namespace),
-                SidebarItem::Kind(Kind::Event),
-            ],
-            default_open: true,
-        },
+        group(
+            GroupId::Overview,
+            "Overview",
+            IconName::LayoutGrid,
+            vec![SidebarItem::Health, SidebarItem::Clusters],
+            true,
+        ),
+        group(
+            GroupId::Cluster,
+            "Cluster",
+            IconName::Hexagon,
+            kinds(&[Kind::Node, Kind::Namespace, Kind::Event, Kind::Lease]),
+            true,
+        ),
     ];
     if !flux.is_empty() {
-        g.push(Group {
-            id: GroupId::GitOps,
-            title: "GitOps",
-            icon: IconName::Diamond,
-            items: flux.iter().map(|k| SidebarItem::Kind(*k)).collect(),
-            default_open: false,
-        });
+        g.push(group(
+            GroupId::GitOps,
+            "GitOps",
+            IconName::Diamond,
+            kinds(flux),
+            false,
+        ));
     }
     g.extend([
-        Group {
-            id: GroupId::Workloads,
-            title: "Workloads",
-            icon: IconName::Box,
-            items: Kind::WORKLOADS
-                .iter()
-                .map(|k| SidebarItem::Kind(*k))
-                .collect(),
-            default_open: true,
-        },
-        Group {
-            id: GroupId::Networking,
-            title: "Networking",
-            icon: IconName::MapPin,
-            items: vec![
-                SidebarItem::Kind(Kind::Service),
-                SidebarItem::Kind(Kind::Ingress),
-            ],
-            default_open: false,
-        },
-        Group {
-            id: GroupId::Configuration,
-            title: "Configuration",
-            icon: IconName::SlidersHorizontal,
-            items: vec![
-                SidebarItem::Kind(Kind::ConfigMap),
-                SidebarItem::Kind(Kind::Secret),
-            ],
-            default_open: false,
-        },
+        group(
+            GroupId::Workloads,
+            "Workloads",
+            IconName::Box,
+            kinds(&Kind::WORKLOADS),
+            true,
+        ),
+        group(
+            GroupId::Helm,
+            "Helm",
+            IconName::Ship,
+            kinds(&[Kind::HelmChartRelease]),
+            false,
+        ),
+        group(
+            GroupId::Networking,
+            "Networking",
+            IconName::MapPin,
+            kinds(&[
+                Kind::Service,
+                Kind::Ingress,
+                Kind::EndpointSlice,
+                Kind::NetworkPolicy,
+            ]),
+            false,
+        ),
+        group(
+            GroupId::Configuration,
+            "Configuration",
+            IconName::SlidersHorizontal,
+            kinds(&[
+                Kind::ConfigMap,
+                Kind::Secret,
+                Kind::HorizontalPodAutoscaler,
+                Kind::PodDisruptionBudget,
+            ]),
+            false,
+        ),
+        group(
+            GroupId::Storage,
+            "Storage",
+            IconName::HardDrive,
+            kinds(&[
+                Kind::PersistentVolumeClaim,
+                Kind::PersistentVolume,
+                Kind::StorageClass,
+            ]),
+            false,
+        ),
+        group(
+            GroupId::AccessControl,
+            "Access Control",
+            IconName::ShieldCheck,
+            kinds(&[Kind::ServiceAccount, Kind::Role, Kind::RoleBinding]),
+            false,
+        ),
     ]);
+    if !custom.is_empty() {
+        g.push(group(
+            GroupId::CustomResources,
+            "Custom Resources",
+            IconName::Puzzle,
+            custom
+                .iter()
+                .map(|(gid, _)| SidebarItem::CustomGroup(*gid))
+                .collect(),
+            false,
+        ));
+    }
+    g.push(group(
+        GroupId::Administration,
+        "Administration",
+        IconName::Settings,
+        kinds(&[
+            Kind::CustomResourceDefinition,
+            Kind::ValidatingWebhook,
+            Kind::PriorityClass,
+        ]),
+        false,
+    ));
     g
 }
 
@@ -106,16 +169,21 @@ fn item_label(item: SidebarItem) -> &'static str {
         SidebarItem::Clusters => "Clusters",
         SidebarItem::Connections => "Connections",
         SidebarItem::Kind(k) => k.title(),
+        SidebarItem::CustomGroup(g) => orrery_core::custom::group_name(g),
     }
 }
 
-fn item_page(item: SidebarItem) -> Page {
-    match item {
+fn item_page(item: SidebarItem, custom: &[(u32, Vec<Kind>)]) -> Option<Page> {
+    Some(match item {
         SidebarItem::Health => Page::Health,
         SidebarItem::Clusters => Page::Clusters,
         SidebarItem::Connections => Page::Connections,
         SidebarItem::Kind(k) => Page::Resources(k),
-    }
+        SidebarItem::CustomGroup(g) => {
+            let (_, kinds) = custom.iter().find(|(id, _)| *id == g)?;
+            Page::Resources(*kinds.first()?)
+        }
+    })
 }
 
 pub fn state_color(state: SessionState) -> (u32, u32) {
@@ -352,6 +420,7 @@ impl Sidebar {
             Vec::new()
         };
         let flux_failing = state_flux_failing(state);
+        let custom = state.custom_groups();
         let mut nav = v_flex()
             .id("sidebar-nav")
             .flex_1()
@@ -362,7 +431,7 @@ impl Sidebar {
             .pb(px(12.))
             .gap(px(6.));
 
-        for group in groups(&flux) {
+        for group in groups(&flux, &custom) {
             let has_active = group.items.contains(&active);
             let is_open = self
                 .open
@@ -404,6 +473,9 @@ impl Sidebar {
                     .gap(px(1.));
                 for item in group.items {
                     let on = item == active;
+                    let Some(page) = item_page(item, &custom) else {
+                        continue;
+                    };
                     let failing = match item {
                         SidebarItem::Kind(k) => flux_failing.get(&k).copied().unwrap_or(0),
                         _ => 0,
@@ -429,10 +501,21 @@ impl Sidebar {
                             .text_color(if on { gpui_kit::white() } else { c(TEXT_SOFT) })
                             .when(!on, |d| d.hover(|s| s.bg(c(0x12171E))))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state
-                                    .update(cx, |s, cx| s.navigate(item_page(item), cx));
+                                let page = page.clone();
+                                this.state.update(cx, |s, cx| s.navigate(page, cx));
                             }))
-                            .child(div().flex_1().child(item_label(item)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .when(matches!(item, SidebarItem::CustomGroup(_)), |d| {
+                                        d.font_family(MONO_FONT).text_size(px(12.))
+                                    })
+                                    .child(item_label(item)),
+                            )
                             .when(failing > 0, |d| {
                                 d.child(
                                     div()

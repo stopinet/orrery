@@ -306,3 +306,95 @@ users:
         m.unavailable(&[ClusterId::new("offline-ctx"), ClusterId::new("expired-ctx")]);
     assert_eq!(unavailable.len(), 2);
 }
+
+#[test]
+#[ignore]
+fn generic_kinds_helm_and_custom_resources() {
+    use orrery_core::generic::FieldValue;
+    use orrery_core::object::StatusClass;
+    let m = manager();
+    let store = m.store();
+
+    // Discovery registers the sample CRDs as custom kinds of the dev cluster only.
+    let cert = orrery_core::custom::lookup("cert-manager.io", "Certificate")
+        .expect("Certificate discovered");
+    let clusters = m.clusters();
+    let d = clusters.iter().find(|c| c.id == dev()).unwrap();
+    let p = clusters.iter().find(|c| c.id == prod()).unwrap();
+    assert_eq!(d.serves(cert), Some(true));
+    assert_eq!(p.serves(cert), Some(false));
+    assert_eq!(
+        d.serves(Kind::HelmRelease),
+        Some(true),
+        "Flux kinds stay Flux kinds"
+    );
+
+    let kinds = [
+        Kind::PersistentVolumeClaim,
+        Kind::Role,
+        Kind::ClusterRole,
+        Kind::HelmChartRelease,
+        Kind::EndpointSlice,
+        cert,
+    ];
+    m.watch(&[dev()], &kinds);
+    wait_for("generic buckets", Duration::from_secs(20), || {
+        kinds
+            .iter()
+            .all(|k| store.status(&dev(), *k).is_some_and(|s| s.synced))
+    });
+
+    let pvc = store
+        .get(&ObjectKey::new(
+            dev(),
+            Kind::PersistentVolumeClaim,
+            Some("payments"),
+            "ledger-archive",
+        ))
+        .expect("pending claim");
+    assert_eq!(pvc.status_text(), "Pending");
+
+    let role = store
+        .get(&ObjectKey::new(
+            dev(),
+            Kind::Role,
+            Some("payments"),
+            "pod-reader",
+        ))
+        .expect("role");
+    assert_eq!(role.generic().unwrap().fields[1], FieldValue::Num(2));
+    assert!(store.count(&dev(), Kind::ClusterRole) > 10);
+
+    // Helm releases come from Secret metadata; the table keeps the newest revision.
+    let q = orrery_core::view::TableQuery::new(Kind::HelmChartRelease, vec![dev()]);
+    let view = orrery_core::view::query_store(&store, &q, orrery_core::time::now_unix());
+    let web = view
+        .rows
+        .iter()
+        .find(|r| r.display_name() == "web")
+        .expect("web release");
+    assert_eq!(web.label("version"), Some("2"));
+    assert_eq!(web.status_text(), "deployed");
+
+    // Printer columns were read from the CRD before the watch started.
+    let titles: Vec<_> = orrery_core::generic::spec(cert)
+        .unwrap()
+        .fields
+        .iter()
+        .map(|f| f.title)
+        .collect();
+    assert_eq!(titles, ["Ready", "Secret", "Expires"]);
+    let api = store
+        .get(&ObjectKey::new(
+            dev(),
+            cert,
+            Some("payments"),
+            "api-orrery-local",
+        ))
+        .expect("certificate");
+    assert_eq!(api.status_class(), StatusClass::Problem);
+    assert_eq!(
+        api.generic().unwrap().fields[1],
+        FieldValue::Text("api-tls".into())
+    );
+}

@@ -123,28 +123,25 @@ impl Palette {
                 command: Command::Go(Page::Clusters),
             },
         ];
-        let mut kinds: Vec<Kind> = vec![
-            Kind::Pod,
-            Kind::Deployment,
-            Kind::ReplicaSet,
-            Kind::DaemonSet,
-            Kind::StatefulSet,
-            Kind::Job,
-            Kind::CronJob,
-            Kind::Node,
-            Kind::Namespace,
-            Kind::Event,
-            Kind::Service,
-            Kind::Ingress,
-            Kind::ConfigMap,
-            Kind::Secret,
-        ];
+        // Every page in the sidebar: built-in kinds (one entry per merged page),
+        // Flux and custom kinds only where a selected cluster serves them.
+        let mut kinds: Vec<Kind> = Kind::ALL
+            .into_iter()
+            .filter(|k| k.page_kind() == *k && !k.is_flux())
+            .collect();
         if s.flux_available() {
             kinds.extend(Kind::FLUX.into_iter().filter(|k| s.kind_served(*k)));
         }
+        kinds.extend(s.custom_groups().into_iter().flat_map(|(_, k)| k));
         for k in kinds {
             out.push(CommandItem {
-                label: format!("Go to {}", k.title()),
+                label: match k.section() {
+                    orrery_core::Section::Helm => "Go to Releases (Helm)".to_string(),
+                    orrery_core::Section::CustomResources => {
+                        format!("Go to {} ({})", k.title(), k.group_kind().0)
+                    }
+                    _ => format!("Go to {}", k.title()),
+                },
                 hint: "page",
                 command: Command::Go(Page::Resources(k)),
             });

@@ -28,6 +28,19 @@ view across clusters.
   Flux objects, across all selected clusters with a Cluster column. Namespace picker,
   text filter (`payment`, `status!=Running`, `ns=payments`, `app=web`), status tabs
   (All / Problems / Pending / Completed) and sorting on every column.
+- **More resource tables** in the design's sidebar groups: Leases; Endpoints
+  (EndpointSlices) and Network policies; Autoscalers and Disruption budgets; Volume
+  claims, Volumes and Storage classes; Service accounts, Roles (with ClusterRoles) and
+  Role bindings (with ClusterRoleBindings); CRDs, Webhooks (validating and mutating)
+  and Priority classes. Detail pages list RBAC rules, binding subjects, endpoints,
+  webhook targets and storage class parameters.
+- **Helm releases** from Helm's release Secrets, read metadata-only (labels: status,
+  revision, updated), newest revision per release with the revision history on the
+  detail page. Chart name and version are not shown: they live in the compressed
+  release payload, which Orrery does not read.
+- **Custom resources**: every non-built-in API group a cluster serves appears under
+  *Custom Resources*; a group opens a table per kind with the CRD's printer columns
+  (`additionalPrinterColumns`, JSONPath subset) and a status from the `Ready` condition.
 - **CPU and memory bars** from metrics.k8s.io (polled every 15 s while pods or nodes
   are visible): usage with a request tick and a limit tick; blue, yellow above the
   request or at 80 % of the limit, red at 90 % of the limit; exact numbers on hover;
@@ -45,8 +58,8 @@ view across clusters.
   cluster plus commands; clusters that could not be searched are listed with the reason.
 
 Out of scope for v0.1 (designed for, not built): editing/applying YAML, exec, port
-forwarding, split panes, Helm, Flux detail views, the Tailscale / NetBird / Cloudflare
-providers, plugins.
+forwarding, split panes, Helm repositories (they live in the local Helm config, not
+the cluster), the Tailscale / NetBird / Cloudflare providers, plugins.
 
 ## Build and run
 
@@ -85,7 +98,10 @@ crates/
   single-cluster and combined views are the same code.
 - Watches are lazy: a view declares the kinds it shows; a watch stops after 5 minutes
   without a visible view. ConfigMaps and Secrets use metadata-only watches.
-- Discovery runs per cluster (Flux CRD versions, metrics.k8s.io).
+- Discovery runs per cluster (Flux CRD versions, metrics.k8s.io, custom API groups).
+  Kinds without a dedicated summary (most of the newer tables and all custom
+  resources) are watched as dynamic objects and reduced to a generic row: a status
+  and a few typed fields per kind (`orrery_core::generic`).
 - All I/O runs on a tokio runtime owned by `ClusterManager`. The UI awaits
   runtime-agnostic watch channels on the GPUI executor and coalesces store changes
   to one update per frame; it never awaits a network call.
@@ -101,7 +117,10 @@ See [PLAN.md](PLAN.md) for the plan, key types and measured results.
 `kind-orrery-prod`) with sample workloads: healthy deployments, a crash-looping
 deployment in each cluster, a pod near its memory limit, an OOM-killed pod, a pending
 pod, a job, a cron job, services, an ingress, config maps, a secret and Flux
-HelmReleases (one failed). It also installs metrics-server.
+HelmReleases (one failed). `scripts/manifests/extras.yaml` adds volume claims (one
+pending), an autoscaler, disruption budgets, network policies, RBAC objects, a priority
+class, a webhook, Helm release Secrets and cert-manager-like CRDs with custom resources.
+It also installs metrics-server.
 
 ```bash
 scripts/dev-cluster.sh up
@@ -136,11 +155,14 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 Unit tests cover the store, filtering and sorting, status tabs, gauge colour rules,
 quantities, health ranking, the log buffer, fuzzy search, YAML output, kubeconfig and
-context parsing (multiple files, merge order), object conversion and navigation.
+context parsing (multiple files, merge order), object conversion (including the
+generic kinds, Helm releases and CRD printer columns), the JSONPath subset, the custom
+kind registry and navigation.
 
 Integration tests run against the kind clusters (sessions and discovery, combined
 pod watch with problem pods, watch latency, log streaming across replicas, Secret
-redaction, offline and auth-expired contexts):
+redaction, offline and auth-expired contexts, generic kinds, Helm releases and custom
+resource discovery with printer columns):
 
 ```bash
 cargo test -p orrery-kube --test kind -- --ignored --test-threads=1

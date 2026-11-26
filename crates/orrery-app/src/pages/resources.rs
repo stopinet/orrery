@@ -17,8 +17,8 @@ use gpui_kit::*;
 use orrery_core::object::StatusClass;
 use orrery_core::store::Usage;
 use orrery_core::view::{
-    Cell, CellContext, ColumnId, StatusTab, TableQuery, TableView, cell, column_width, columns,
-    run_query,
+    Cell, CellContext, ColumnId, StatusTab, TableQuery, TableView, cell, column_title,
+    column_width, columns, list_page, run_query,
 };
 use orrery_core::{ClusterId, Kind, Object, Store};
 
@@ -26,17 +26,6 @@ use crate::nav::Page;
 use crate::state::{AppState, StoreTick};
 use crate::theme::*;
 use crate::widgets::*;
-
-/// Kinds whose rows open the detail page.
-fn kind_group(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Node | Kind::Namespace | Kind::Event => "Cluster",
-        Kind::Service | Kind::Ingress => "Networking",
-        Kind::ConfigMap | Kind::Secret => "Configuration",
-        k if k.is_flux() => "GitOps",
-        _ => "Workloads",
-    }
-}
 
 pub struct ResourceTable {
     kind: Kind,
@@ -115,9 +104,12 @@ impl TableDelegate for ResourceTable {
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
         let col = self.columns[col_ix];
-        let mut c = Column::new(SharedString::from(format!("{col:?}")), col.title())
-            .width(px(column_width(self.kind, col)))
-            .sortable();
+        let mut c = Column::new(
+            SharedString::from(format!("{col:?}")),
+            column_title(self.kind, col),
+        )
+        .width(px(column_width(self.kind, col)))
+        .sortable();
         if let Some((sorted, desc)) = self.sort
             && sorted == col
         {
@@ -157,7 +149,7 @@ impl TableDelegate for ResourceTable {
             .text_size(px(11.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(c(LABEL))
-            .child(self.columns[col_ix].title())
+            .child(column_title(self.kind, self.columns[col_ix]))
     }
 
     fn render_tr(
@@ -215,7 +207,10 @@ impl TableDelegate for ResourceTable {
                 format!(
                     "None of the selected clusters serves {} ({}).",
                     self.kind.kind_name(),
-                    self.kind.group_kind().0
+                    match self.kind.group_kind().0 {
+                        "" => "core",
+                        g => g,
+                    }
                 ),
             )
         } else {
@@ -252,6 +247,8 @@ pub struct ResourcesPage {
     /// Large tables rebuild at most every 100 ms; a deferred rebuild is pending.
     last_rebuild: std::time::Instant,
     deferred: Option<Task<()>>,
+    /// Custom kind registry revision the columns were built for.
+    custom_revision: u64,
     _subs: Vec<Subscription>,
 }
 
@@ -323,6 +320,7 @@ impl ResourcesPage {
             last_change_ms: 0,
             last_rebuild: std::time::Instant::now(),
             deferred: None,
+            custom_revision: orrery_core::custom::revision(),
             _subs: subs,
         };
         this.touch(cx);
@@ -331,19 +329,40 @@ impl ResourcesPage {
     }
 
     fn touch(&self, cx: &App) {
-        let mut kinds = vec![self.kind];
-        if self.kind == Kind::Pod || self.kind == Kind::Node {
-            // Metrics are polled while pods or nodes are visible.
-            kinds.push(self.kind);
+        // Metrics are polled while pods or nodes are visible (the watch on
+        // them is what keeps the poller awake).
+        self.state.read(cx).watch(self.kind.page_kinds());
+    }
+
+    /// Fingerprint over every kind the page shows.
+    fn fingerprint(&self, scope: &[ClusterId]) -> u64 {
+        let with_metrics = matches!(self.kind, Kind::Pod | Kind::Node);
+        self.kind.page_kinds().iter().fold(0u64, |acc, k| {
+            acc.rotate_left(7) ^ self.store.fingerprint(scope, *k, with_metrics)
+        })
+    }
+
+    /// Custom kinds get their printer columns after the CRD has been read.
+    fn sync_columns(&mut self, cx: &mut Context<Self>) {
+        let rev = orrery_core::custom::revision();
+        if rev == self.custom_revision {
+            return;
         }
-        self.state.read(cx).watch(&kinds);
+        self.custom_revision = rev;
+        let cols = columns(self.kind);
+        self.table.update(cx, |t, cx| {
+            if t.delegate().columns != cols {
+                t.delegate_mut().columns = cols;
+                t.refresh(cx);
+            }
+        });
     }
 
     /// Re-runs the query when the store, scope or filters changed.
     fn refresh(&mut self, force: bool, cx: &mut Context<Self>) {
+        self.sync_columns(cx);
         let scope = self.state.read(cx).scope();
-        let with_metrics = matches!(self.kind, Kind::Pod | Kind::Node);
-        let fp = self.store.fingerprint(&scope, self.kind, with_metrics);
+        let fp = self.fingerprint(&scope);
         let text = self.filter.read(cx).value().to_string();
         let sort = self.table.read(cx).delegate().sort;
         let key = (
@@ -407,7 +426,7 @@ impl ResourcesPage {
             HashMap::new()
         };
         let now = orrery_core::time::now_unix();
-        let objects = self.store.list(&scope, self.kind);
+        let objects = list_page(&self.store, &scope, self.kind);
         let unserved = !self.state.read(cx).kind_served(self.kind);
         let view = run_query(
             objects,
@@ -688,6 +707,53 @@ impl ResourcesPage {
         row
     }
 
+    /// For custom resources: one segment per kind of the same API group.
+    fn render_kind_tabs(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let group = orrery_core::custom::group_of(self.kind)?;
+        let kinds = self
+            .state
+            .read(cx)
+            .custom_groups()
+            .into_iter()
+            .find(|(g, _)| *g == group)
+            .map(|(_, k)| k)
+            .unwrap_or_else(|| vec![self.kind]);
+        let mut row = h_flex()
+            .flex_wrap()
+            .gap(px(4.))
+            .p(px(3.))
+            .rounded(px(8.))
+            .bg(c(CONTROL_BG))
+            .border_1()
+            .border_color(c(CONTROL_BORDER))
+            .self_start();
+        for k in kinds {
+            let on = k == self.kind;
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("kind-tab-{}", k.slug())))
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(6.))
+                    .text_size(px(12.5))
+                    .cursor_pointer()
+                    .bg(if on {
+                        c(ACTIVE_ITEM_BG)
+                    } else {
+                        transparent_black()
+                    })
+                    .text_color(c(if on { TEXT } else { MUTED }))
+                    .when(!on, |d| d.hover(|s| s.text_color(c(TEXT))))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.state
+                            .update(cx, |s, cx| s.navigate(Page::Resources(k), cx));
+                    }))
+                    .child(k.title()),
+            );
+        }
+        Some(row)
+    }
+
     fn render_footer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let (scope, unavailable, not_serving, usable) = {
             let s = self.state.read(cx);
@@ -703,17 +769,23 @@ impl ResourcesPage {
         let view = &self.table.read(cx).delegate().view;
         let shown = view.rows.len();
         let total = view.total;
+        let kinds = self.kind.page_kinds();
         // Only connected clusters that serve this kind can still be loading.
         let syncing = usable
             .iter()
             .filter(|c| !not_serving.contains(c))
-            .filter(|c| !self.store.status(c, self.kind).is_some_and(|b| b.synced))
+            .filter(|c| {
+                kinds
+                    .iter()
+                    .any(|k| !self.store.status(c, *k).is_some_and(|b| b.synced))
+            })
             .count();
         let errors: Vec<String> = scope
             .iter()
-            .filter_map(|c| {
+            .flat_map(|c| kinds.iter().map(move |k| (c, k)))
+            .filter_map(|(c, k)| {
                 self.store
-                    .status(c, self.kind)
+                    .status(c, *k)
                     .and_then(|b| b.error)
                     .map(|e| format!("{c}: {e}"))
             })
@@ -811,12 +883,18 @@ impl Render for ResourcesPage {
             .child(
                 v_flex()
                     .gap(px(4.))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(c(LABEL))
-                            .child(format!("{} / {}", kind_group(self.kind), self.kind.title())),
-                    )
+                    .child(div().text_size(px(12.5)).text_color(c(LABEL)).child(
+                        match orrery_core::custom::group_of(self.kind) {
+                            Some(g) => format!(
+                                "{} / {}",
+                                self.kind.section().title(),
+                                orrery_core::custom::group_name(g)
+                            ),
+                            None => {
+                                format!("{} / {}", self.kind.section().title(), self.kind.title())
+                            }
+                        },
+                    ))
                     .child(
                         div()
                             .text_size(px(22.))
@@ -824,6 +902,7 @@ impl Render for ResourcesPage {
                             .child(title),
                     ),
             )
+            .when_some(self.render_kind_tabs(cx), |d, tabs| d.child(tabs))
             .child(self.render_scope(cx))
             .child(self.render_tabs(cx))
             .child(

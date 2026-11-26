@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use crate::cluster::ClusterId;
 use crate::gauge::{Gauge, gauge};
+use crate::generic::{self, FieldValue};
 use crate::kind::Kind;
 use crate::object::{Object, ObjectData, StatusClass};
 use crate::quantity::{format_cpu, format_mem};
@@ -86,6 +87,8 @@ pub enum ColumnId {
     Count,
     LastSeen,
     Node,
+    /// The n-th kind-specific field of a generic kind (see [`crate::generic`]).
+    Field(u8),
 }
 
 impl ColumnId {
@@ -125,6 +128,7 @@ impl ColumnId {
             ColumnId::Count => "Count",
             ColumnId::LastSeen => "Last seen",
             ColumnId::Node => "Node",
+            ColumnId::Field(_) => "",
         }
     }
 
@@ -175,10 +179,39 @@ impl ColumnId {
 /// borders taken off). Default column widths must fit it.
 pub const TABLE_WIDTH_BUDGET: f32 = 1150.;
 
+/// Column header for a kind (generic fields are named by the kind).
+pub fn column_title(kind: Kind, col: ColumnId) -> &'static str {
+    match col {
+        ColumnId::Field(i) => generic::spec(kind)
+            .and_then(|s| s.fields.get(i as usize))
+            .map(|f| f.title)
+            .unwrap_or(""),
+        c => c.title(),
+    }
+}
+
+/// Whether a column is right-aligned and sorted numerically.
+pub fn column_numeric(kind: Kind, col: ColumnId) -> bool {
+    match col {
+        ColumnId::Field(i) => generic::spec(kind)
+            .and_then(|s| s.fields.get(i as usize))
+            .is_some_and(|f| f.numeric),
+        c => c.numeric(),
+    }
+}
+
 /// Column width for a kind: the column default, narrowed where a kind has many
 /// columns so the table fits [`TABLE_WIDTH_BUDGET`].
 pub fn column_width(kind: Kind, col: ColumnId) -> f32 {
     use ColumnId::*;
+    if let Some(spec) = generic::spec(kind) {
+        match col {
+            Field(i) => return spec.fields.get(i as usize).map(|f| f.width).unwrap_or(120.),
+            Name => return 220.,
+            Status => return 110.,
+            _ => {}
+        }
+    }
     match (kind, col) {
         (Kind::Node, Name) => 220.,
         (Kind::Node, Status) => 120.,
@@ -200,6 +233,19 @@ pub fn column_width(kind: Kind, col: ColumnId) -> f32 {
 /// The columns shown for a kind.
 pub fn columns(kind: Kind) -> Vec<ColumnId> {
     use ColumnId::*;
+    if let Some(spec) = generic::spec(kind) {
+        let mut cols = vec![Cluster];
+        if kind.namespaced() {
+            cols.push(Namespace);
+        }
+        cols.push(Name);
+        if spec.status {
+            cols.push(Status);
+        }
+        cols.extend((0..spec.fields.len().min(u8::MAX as usize)).map(|i| Field(i as u8)));
+        cols.push(Age);
+        return cols;
+    }
     match kind {
         Kind::Pod => vec![
             Cluster, Namespace, Name, Status, Ready, Restarts, Cpu, Memory, Age,
@@ -248,6 +294,7 @@ pub fn columns(kind: Kind) -> Vec<ColumnId> {
         | Kind::GitRepository
         | Kind::HelmRepository
         | Kind::OciRepository => vec![Cluster, Namespace, Name, Status, Message, Age],
+        _ => vec![Cluster, Namespace, Name, Age],
     }
 }
 
@@ -336,7 +383,7 @@ pub fn cell(o: &Object, col: ColumnId, ctx: &CellContext<'_>) -> Cell {
     match col {
         C::Cluster => Cell::Cluster(o.key.cluster.clone()),
         C::Namespace => muted(o.namespace().to_string()),
-        C::Name => Cell::Name(o.name().to_string()),
+        C::Name => Cell::Name(o.display_name().to_string()),
         C::Age => muted(age_since(o.created, ctx.now)),
         C::Status => {
             let tone = match &o.data {
@@ -348,6 +395,9 @@ pub fn cell(o: &Object, col: ColumnId, ctx: &CellContext<'_>) -> Cell {
                     }
                 }
                 ObjectData::Service(_) | ObjectData::Meta => Tone::Neutral,
+                ObjectData::Generic(g) if g.status.is_none() => {
+                    return muted("–".into());
+                }
                 _ => class_tone(o.status_class()),
             };
             Cell::Pill(o.status_text(), tone)
@@ -506,6 +556,18 @@ pub fn cell(o: &Object, col: ColumnId, ctx: &CellContext<'_>) -> Cell {
             Some(n) => Cell::Name(n),
             None => muted("–".into()),
         },
+        C::Field(i) => match o.generic().and_then(|g| g.fields.get(i as usize)) {
+            Some(FieldValue::Text(s)) => plain(s.clone()),
+            Some(FieldValue::Mono(s)) => Cell::Name(s.clone()),
+            Some(FieldValue::Warn(s)) => Cell::Text(s.clone(), Tone::Warning),
+            Some(FieldValue::Num(v)) => plain(v.to_string()),
+            Some(FieldValue::Bytes(Some(b))) => plain(format_mem(*b)),
+            Some(FieldValue::Time(Some(t))) if *t > ctx.now => {
+                muted(format!("in {}", format_age(*t - ctx.now)))
+            }
+            Some(FieldValue::Time(t)) => muted(age_since(*t, ctx.now)),
+            Some(FieldValue::Bytes(None) | FieldValue::Empty) | None => muted("–".into()),
+        },
     }
 }
 
@@ -528,7 +590,7 @@ fn sort_key(o: &Object, col: ColumnId, ctx: &CellContext<'_>) -> SortKey {
     match col {
         C::Cluster => SortKey::Str(o.key.cluster.to_string()),
         C::Namespace => SortKey::Str(o.namespace().to_string()),
-        C::Name => SortKey::Str(o.name().to_string()),
+        C::Name => SortKey::Str(o.display_name().to_string()),
         // Newest last when ascending by age means oldest first: sort by -created.
         C::Age => num(-o.created.unwrap_or(i64::MAX)),
         C::Status => SortKey::Str(o.status_text()),
@@ -557,6 +619,19 @@ fn sort_key(o: &Object, col: ColumnId, ctx: &CellContext<'_>) -> SortKey {
             .workload()
             .and_then(|w| w.last_schedule)
             .unwrap_or(i64::MAX)),
+        C::Field(i) => match o.generic().and_then(|g| g.fields.get(i as usize)) {
+            Some(FieldValue::Num(v)) => num(*v),
+            Some(FieldValue::Bytes(b)) => num(b.map(|b| b as i64).unwrap_or(-1)),
+            Some(FieldValue::Time(t)) => num(-t.unwrap_or(i64::MAX)),
+            Some(FieldValue::Text(s) | FieldValue::Mono(s) | FieldValue::Warn(s)) => {
+                // Numbers in text columns ("3", "50%") still sort numerically.
+                match s.trim_end_matches('%').parse::<i64>() {
+                    Ok(v) => num(v),
+                    Err(_) => SortKey::Str(s.clone()),
+                }
+            }
+            Some(FieldValue::Empty) | None => SortKey::Str(String::new()),
+        },
         C::Duration => num(o
             .workload()
             .and_then(|w| w.started.map(|s| w.finished.unwrap_or(ctx.now) - s))
@@ -619,13 +694,21 @@ impl TextFilter {
     pub fn matches(&self, o: &Object) -> bool {
         self.terms.iter().all(|t| match t {
             FilterTerm::Contains(s) => {
-                contains_ci(o.name(), s)
+                contains_ci(o.display_name(), s)
                     || contains_ci(o.namespace(), s)
                     || o.labels
                         .iter()
                         .any(|(k, v)| contains_ci(k, s) || contains_ci(v, s))
                     || o.event().is_some_and(|e| {
                         contains_ci(&e.involved_name, s) || contains_ci(&e.reason, s)
+                    })
+                    || o.generic().is_some_and(|g| {
+                        g.fields.iter().any(|f| match f {
+                            FieldValue::Text(t) | FieldValue::Mono(t) | FieldValue::Warn(t) => {
+                                contains_ci(t, s)
+                            }
+                            _ => false,
+                        })
                     })
             }
             FilterTerm::Field { key, value, negate } => {
@@ -634,7 +717,7 @@ impl TextFilter {
                     "ns" | "namespace" => Some(o.namespace().to_string()),
                     "cluster" => Some(o.key.cluster.to_string()),
                     "node" => o.pod().and_then(|p| p.node.clone()),
-                    "name" => Some(o.name().to_string()),
+                    "name" => Some(o.display_name().to_string()),
                     label => o.label(label).map(str::to_string),
                 };
                 let eq = actual.is_some_and(|a| a.to_lowercase() == *value);
@@ -700,6 +783,11 @@ pub fn run_query(
     ctx: &CellContext<'_>,
 ) -> TableView {
     let filter = TextFilter::parse(&query.text);
+    let objects = if query.kind == Kind::HelmChartRelease {
+        latest_helm_revisions(objects)
+    } else {
+        objects
+    };
     let total = objects.len();
     let mut namespaces = BTreeSet::new();
     let mut tab_counts = [0usize; 4];
@@ -769,9 +857,42 @@ pub fn run_query(
     }
 }
 
+/// Helm keeps one Secret per release revision; tables show the newest one.
+fn latest_helm_revisions(objects: Vec<Arc<Object>>) -> Vec<Arc<Object>> {
+    let revision =
+        |o: &Object| -> i64 { o.label("version").and_then(|v| v.parse().ok()).unwrap_or(0) };
+    let mut latest: HashMap<(ClusterId, String, String), Arc<Object>> = HashMap::new();
+    for o in objects {
+        let key = (
+            o.key.cluster.clone(),
+            o.namespace().to_string(),
+            o.display_name().to_string(),
+        );
+        match latest.get(&key) {
+            Some(cur) if revision(cur) >= revision(&o) => {}
+            _ => {
+                latest.insert(key, o);
+            }
+        }
+    }
+    latest.into_values().collect()
+}
+
+/// Objects of every kind a page shows (see [`Kind::page_kinds`]).
+pub fn list_page(store: &Store, clusters: &[ClusterId], kind: Kind) -> Vec<Arc<Object>> {
+    let kinds = kind.page_kinds();
+    if kinds.len() == 1 {
+        return store.list(clusters, kind);
+    }
+    kinds
+        .iter()
+        .flat_map(|k| store.list(clusters, *k))
+        .collect()
+}
+
 /// Convenience: run a query directly against the store.
 pub fn query_store(store: &Store, query: &TableQuery, now: i64) -> TableView {
-    let objects = store.list(&query.clusters, query.kind);
+    let objects = list_page(store, &query.clusters, query.kind);
     let usage = if matches!(query.kind, Kind::Pod) {
         store.pod_usage_map(&query.clusters)
     } else {
@@ -947,10 +1068,14 @@ mod tests {
 
     #[test]
     fn every_table_fits_a_1440px_window() {
+        let mut over = Vec::new();
         for k in Kind::ALL {
             let total: f32 = columns(k).iter().map(|c| column_width(k, *c)).sum();
-            assert!(total <= TABLE_WIDTH_BUDGET, "{k:?} needs {total} px");
+            if total > TABLE_WIDTH_BUDGET {
+                over.push(format!("{k:?} needs {total} px"));
+            }
         }
+        assert!(over.is_empty(), "{over:?}");
     }
 
     #[test]
@@ -958,5 +1083,114 @@ mod tests {
         for k in Kind::ALL {
             assert_eq!(columns(k)[0], ColumnId::Cluster, "{k:?}");
         }
+    }
+
+    #[test]
+    fn generic_columns_cells_and_sorting() {
+        use crate::generic::{FieldValue, GenericInfo};
+        let pvc = |name: &str, phase: &str, bytes: u64, class: StatusClass| {
+            let mut o = pod("c", "ns", name, "Running");
+            o.key.kind = Kind::PersistentVolumeClaim;
+            o.data = ObjectData::Generic(GenericInfo {
+                status: Some((phase.into(), class)),
+                fields: vec![
+                    FieldValue::Mono(format!("pv-{name}")),
+                    FieldValue::Bytes(Some(bytes)),
+                    FieldValue::Text("RWO".into()),
+                    FieldValue::Empty,
+                ],
+                details: vec![],
+            });
+            Arc::new(o)
+        };
+        let cols = columns(Kind::PersistentVolumeClaim);
+        assert_eq!(cols[3], ColumnId::Status);
+        assert_eq!(
+            column_title(Kind::PersistentVolumeClaim, cols[5]),
+            "Capacity"
+        );
+        assert!(column_numeric(Kind::PersistentVolumeClaim, cols[5]));
+
+        let (u, n) = (HashMap::new(), HashMap::new());
+        let ctx = ctx_empty(&u, &n);
+        let rows = vec![
+            pvc("small", "Bound", 1 << 20, StatusClass::Ok),
+            pvc("big", "Pending", 1 << 30, StatusClass::Pending),
+        ];
+        assert_eq!(
+            cell(&rows[0], ColumnId::Field(0), &ctx),
+            Cell::Name("pv-small".into())
+        );
+        assert_eq!(
+            cell(&rows[0], ColumnId::Field(3), &ctx),
+            Cell::Text("–".into(), Tone::Muted)
+        );
+        let mut q = TableQuery::new(Kind::PersistentVolumeClaim, vec![]);
+        q.sort = Some((ColumnId::Field(1), true));
+        let v = run_query(rows.clone(), &q, &ctx);
+        assert_eq!(v.rows[0].name(), "big");
+        assert_eq!(v.tab_counts, [2, 0, 1, 0]);
+        q.text = "pv-small".into();
+        assert_eq!(run_query(rows, &q, &ctx).rows.len(), 1);
+    }
+
+    #[test]
+    fn future_times_read_as_in() {
+        use crate::generic::{FieldValue, GenericInfo};
+        let mut o = pod("c", "ns", "cert", "Running");
+        o.key.kind = Kind::Lease;
+        o.data = ObjectData::Generic(GenericInfo {
+            status: None,
+            fields: vec![
+                FieldValue::Empty,
+                FieldValue::Time(Some(1_700_000_100 + 3 * 86400)),
+            ],
+            details: vec![],
+        });
+        let (u, n) = (HashMap::new(), HashMap::new());
+        let ctx = ctx_empty(&u, &n);
+        assert_eq!(
+            cell(&o, ColumnId::Field(1), &ctx),
+            Cell::Text("in 3d".into(), Tone::Muted)
+        );
+        // Kinds without a status column show a dash if asked anyway.
+        assert_eq!(
+            cell(&o, ColumnId::Status, &ctx),
+            Cell::Text("–".into(), Tone::Muted)
+        );
+    }
+
+    #[test]
+    fn helm_tables_show_the_latest_revision() {
+        let rel = |name: &str, rev: &str| {
+            let mut o = pod(
+                "c",
+                "apps",
+                &format!("sh.helm.release.v1.{name}.v{rev}"),
+                "Running",
+            );
+            o.key.kind = Kind::HelmChartRelease;
+            o.labels = vec![("name".into(), name.into()), ("version".into(), rev.into())];
+            Arc::new(o)
+        };
+        let (u, n) = (HashMap::new(), HashMap::new());
+        let ctx = ctx_empty(&u, &n);
+        let q = TableQuery::new(Kind::HelmChartRelease, vec![]);
+        let v = run_query(
+            vec![
+                rel("web", "1"),
+                rel("web", "10"),
+                rel("web", "2"),
+                rel("db", "1"),
+            ],
+            &q,
+            &ctx,
+        );
+        let names: Vec<_> = v.rows.iter().map(|r| r.name().to_string()).collect();
+        assert_eq!(
+            names,
+            vec!["sh.helm.release.v1.db.v1", "sh.helm.release.v1.web.v10"]
+        );
+        assert_eq!(v.rows[1].display_name(), "web");
     }
 }

@@ -28,8 +28,8 @@ impl Page {
         match self {
             Page::Clusters => SidebarItem::Clusters,
             Page::Health => SidebarItem::Health,
-            Page::Resources(k) => SidebarItem::Kind(*k),
-            Page::Detail(k) => SidebarItem::Kind(k.kind),
+            Page::Resources(k) => SidebarItem::for_kind(*k),
+            Page::Detail(k) => SidebarItem::for_kind(k.kind),
             Page::Connections => SidebarItem::Connections,
         }
     }
@@ -40,7 +40,19 @@ pub enum SidebarItem {
     Health,
     Clusters,
     Kind(Kind),
+    /// A custom resource API group (id from `orrery_core::custom`).
+    CustomGroup(u32),
     Connections,
+}
+
+impl SidebarItem {
+    /// The item highlighted for pages of `kind`.
+    pub fn for_kind(kind: Kind) -> Self {
+        match orrery_core::custom::group_of(kind) {
+            Some(g) => SidebarItem::CustomGroup(g),
+            None => SidebarItem::Kind(kind.page_kind()),
+        }
+    }
 }
 
 /// Browser-style history.

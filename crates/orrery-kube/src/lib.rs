@@ -6,6 +6,7 @@
 //! non-blocking API and core types; it never touches kube-rs.
 
 pub mod convert;
+pub mod generic;
 pub mod kubeconfig;
 pub mod logs;
 pub mod manager;

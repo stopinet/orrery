@@ -178,6 +178,7 @@ impl DetailPage {
                 format!("{} · {} restarts", o.status_text(), p.restarts)
             }
             ObjectData::Meta => return None,
+            ObjectData::Generic(g) if g.status.is_none() => return None,
             _ => o.status_text(),
         };
         Some((text, tone))
@@ -337,6 +338,113 @@ impl DetailPage {
             .into_any_element()
     }
 
+    /// Fields, detail lines and (for Helm releases) the revision history.
+    fn render_generic(
+        &self,
+        mut info: Div,
+        o: &Object,
+        g: &orrery_core::generic::GenericInfo,
+        now: i64,
+        cx: &App,
+    ) -> Div {
+        if let Some(spec) = orrery_core::generic::spec(o.key.kind) {
+            let mut grid = h_flex().flex_wrap().gap(px(12.));
+            for (f, v) in spec.fields.iter().zip(&g.fields) {
+                let text = v.text(now);
+                let value = match v {
+                    orrery_core::generic::FieldValue::Mono(_) => mono_v(text),
+                    orrery_core::generic::FieldValue::Warn(_) => {
+                        div().text_color(c(WARNING)).child(text)
+                    }
+                    _ => div().child(text),
+                };
+                grid = grid.child(kv(f.title, value).w(px(220.)));
+            }
+            info = info.child(grid);
+        }
+        if !g.details.is_empty() {
+            let mut lines = v_flex().gap(px(4.));
+            for (label, value) in g.details.iter().take(60) {
+                lines = lines.child(
+                    h_flex()
+                        .gap(px(12.))
+                        .items_start()
+                        .child(
+                            div()
+                                .w(px(180.))
+                                .flex_none()
+                                .text_size(px(12.))
+                                .text_color(c(LABEL))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(label.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(MONO_FONT)
+                                .text_size(px(12.))
+                                .child(value.clone()),
+                        ),
+                );
+            }
+            if g.details.len() > 60 {
+                lines = lines.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(c(MUTED))
+                        .child(format!("… {} more (see YAML)", g.details.len() - 60)),
+                );
+            }
+            info = info.child(kv("Details", lines));
+        }
+        if o.key.kind == Kind::HelmChartRelease {
+            info = info.child(kv("History", self.render_helm_history(o, now, cx)));
+        }
+        info
+    }
+
+    /// Every revision Secret of a Helm release, newest first.
+    fn render_helm_history(&self, o: &Object, now: i64, cx: &App) -> Div {
+        let store = self.state.read(cx).store.clone();
+        let release = o.display_name().to_string();
+        let mut revs: Vec<Arc<Object>> = store
+            .list(std::slice::from_ref(&o.key.cluster), Kind::HelmChartRelease)
+            .into_iter()
+            .filter(|r| r.namespace() == o.namespace() && r.display_name() == release)
+            .collect();
+        let rev =
+            |r: &Object| -> i64 { r.label("version").and_then(|v| v.parse().ok()).unwrap_or(0) };
+        revs.sort_by_key(|r| std::cmp::Reverse(rev(r)));
+        let mut list = v_flex().gap(px(4.));
+        for r in revs.iter().take(20) {
+            let updated = r
+                .generic()
+                .and_then(|g| g.fields.get(1))
+                .map(|f| f.text(now))
+                .unwrap_or_default();
+            list = list.child(
+                h_flex()
+                    .gap(px(12.))
+                    .child(
+                        mono()
+                            .w(px(60.))
+                            .text_size(px(12.))
+                            .child(format!("v{}", rev(r))),
+                    )
+                    .child(
+                        div()
+                            .w(px(120.))
+                            .child(tone_pill(r.status_text(), class_tone(r.status_class()))),
+                    )
+                    .child(div().text_size(px(12.)).text_color(c(MUTED)).child(updated)),
+            );
+        }
+        list
+    }
+
     /// Left column used by Summary and Logs (compact) tabs.
     fn render_summary_cards(
         &self,
@@ -470,7 +578,9 @@ impl DetailPage {
                 let mut info = card().child(
                     h_flex()
                         .gap(px(12.))
-                        .child(kv("Status", div().child(o.status_text())).flex_1())
+                        .when(!o.status_text().is_empty(), |d| {
+                            d.child(kv("Status", div().child(o.status_text())).flex_1())
+                        })
                         .child(
                             kv(
                                 "Age",
@@ -552,6 +662,9 @@ impl DetailPage {
                         if let Some(m) = &f.message {
                             info = info.child(kv("Message", div().child(m.clone())));
                         }
+                    }
+                    ObjectData::Generic(g) => {
+                        info = self.render_generic(info, o, g, now, cx);
                     }
                     ObjectData::Meta if o.key.kind == Kind::Secret => {
                         info = info.child(
@@ -733,7 +846,7 @@ impl Render for DetailPage {
             .filter(|e| e.event().is_some_and(|ev| ev.warning))
             .count();
         let status = self.header_status(object.as_ref());
-        let kind = self.key.kind;
+        let kind = self.key.kind.page_kind();
 
         let mut tabs = h_flex()
             .gap(px(22.))
@@ -846,7 +959,12 @@ impl Render for DetailPage {
                                 mono()
                                     .text_size(px(20.))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child(self.key.name.to_string()),
+                                    .child(
+                                        object
+                                            .as_ref()
+                                            .map(|o| o.display_name().to_string())
+                                            .unwrap_or_else(|| self.key.name.to_string()),
+                                    ),
                             )
                             .when_some(status, |d, (text, tone)| d.child(tone_pill(text, tone))),
                     )
