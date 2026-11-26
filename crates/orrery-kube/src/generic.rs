@@ -648,9 +648,13 @@ fn custom(o: &DynamicObject, g: &mut GenericInfo) {
     }
 }
 
-/// Helm release Secrets (metadata only): `name`, `status`, `version` and
-/// `modifiedAt` labels.
-pub fn helm_release(cluster: &ClusterId, meta: &ObjectMeta) -> Object {
+/// Helm release Secrets: `name`, `status`, `version` and `modifiedAt` labels, plus
+/// the chart once its payload has been decoded (see [`crate::helm`]).
+pub fn helm_release(
+    cluster: &ClusterId,
+    meta: &ObjectMeta,
+    chart: Option<&crate::helm::ChartMeta>,
+) -> Object {
     let label = |k: &str| meta.labels.as_ref().and_then(|l| l.get(k)).cloned();
     let status = label("status").unwrap_or_else(|| "unknown".into());
     let class = match status.as_str() {
@@ -665,7 +669,12 @@ pub fn helm_release(cluster: &ClusterId, meta: &ObjectMeta) -> Object {
         .or_else(|| crate::convert::ts(&meta.creation_timestamp));
     let g = GenericInfo {
         status: Some((status, class)),
-        fields: vec![FieldValue::Num(revision), FieldValue::Time(updated)],
+        fields: vec![
+            FieldValue::Num(revision),
+            FieldValue::opt_mono(chart.map(|c| c.label())),
+            FieldValue::opt_text(chart.and_then(|c| c.app_version.clone())),
+            FieldValue::Time(updated),
+        ],
         details: vec![],
     };
     generic(cluster, Kind::HelmChartRelease, meta, g)
@@ -839,12 +848,25 @@ mod tests {
             ),
             ..Default::default()
         };
-        let x = helm_release(&cid(), &meta);
+        let x = helm_release(&cid(), &meta, None);
         assert_eq!(x.display_name(), "web");
         assert_eq!(x.status_class(), StatusClass::Ok);
         assert_eq!(
             fields(&x),
-            vec![FieldValue::Num(3), FieldValue::Time(Some(1_700_000_000))]
+            vec![
+                FieldValue::Num(3),
+                FieldValue::Empty,
+                FieldValue::Empty,
+                FieldValue::Time(Some(1_700_000_000))
+            ]
         );
+        let chart = crate::helm::ChartMeta {
+            name: "nginx".into(),
+            version: "18.2.4".into(),
+            app_version: Some("1.27.3".into()),
+        };
+        let x = helm_release(&cid(), &meta, Some(&chart));
+        assert_eq!(fields(&x)[1], FieldValue::Mono("nginx-18.2.4".into()));
+        assert_eq!(fields(&x)[2], FieldValue::Text("1.27.3".into()));
     }
 }

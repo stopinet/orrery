@@ -83,6 +83,20 @@ pub struct ClusterSession {
     metrics_wake: Notify,
     shared: Arc<Shared>,
     handle: Handle,
+    /// Decoded chart metadata per Helm release Secret `(namespace, name)`;
+    /// `None` while fetching or when the payload could not be read.
+    helm_charts: HelmCharts,
+}
+
+type HelmCharts = Arc<Mutex<HashMap<(String, String), Option<crate::helm::ChartMeta>>>>;
+
+/// Aborts a task when dropped (ties a helper task to the watch that started it).
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// `error: cause: root cause`, without repeating identical messages.
@@ -218,6 +232,7 @@ impl ClusterSession {
             wake: Notify::new(),
             metrics_wake: Notify::new(),
             shared,
+            helm_charts: Default::default(),
             handle,
         })
     }
@@ -628,15 +643,53 @@ impl ClusterSession {
                 watcher(Api::<PartialObjectMeta<Secret>>::all(client), cfg),
                 move |o| convert::meta_only(&cid, Kind::Secret, &o.metadata),
             ))),
-            // Helm releases: metadata of Helm's release Secrets only.
-            Kind::HelmChartRelease => Some(self.handle.spawn(this.drive(
-                kind,
-                watcher(
+            // Helm releases: the watch reads only the metadata of Helm's release
+            // Secrets; the chart of each current revision is fetched once.
+            Kind::HelmChartRelease => {
+                let charts = self.helm_charts.clone();
+                let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<(String, String)>();
+                let fetcher = self.handle.spawn(fetch_helm_charts(
+                    client.clone(),
+                    self.id.clone(),
+                    charts.clone(),
+                    self.shared.store.clone(),
+                    rx,
+                ));
+                let watch = watcher(
                     Api::<PartialObjectMeta<Secret>>::all(client),
                     cfg.labels("owner=helm"),
-                ),
-                move |o| crate::generic::helm_release(&cid, &o.metadata),
-            ))),
+                );
+                let convert = move |o: &PartialObjectMeta<Secret>| {
+                    let m = &o.metadata;
+                    let key = (
+                        m.namespace.clone().unwrap_or_default(),
+                        m.name.clone().unwrap_or_default(),
+                    );
+                    let mut cache = charts.lock().unwrap();
+                    let chart = match cache.get(&key) {
+                        Some(c) => c.clone(),
+                        None => {
+                            // Superseded revisions are history; only current ones
+                            // are worth a request.
+                            let superseded = m
+                                .labels
+                                .as_ref()
+                                .and_then(|l| l.get("status"))
+                                .is_some_and(|s| s == "superseded");
+                            if !superseded {
+                                cache.insert(key.clone(), None);
+                                let _ = tx.send(key);
+                            }
+                            None
+                        }
+                    };
+                    crate::generic::helm_release(&cid, m, chart.as_ref())
+                };
+                Some(self.handle.spawn(async move {
+                    let _fetcher = AbortOnDrop(fetcher);
+                    this.drive(kind, watch, convert).await
+                }))
+            }
             flux if flux.is_flux() => {
                 let ar = self.discovered().flux.get(&flux).cloned();
                 ar.map(|ar| {
@@ -835,6 +888,56 @@ where
     K: kube::Resource + Clone + DeserializeOwned + Debug + Send + 'static,
 {
     watcher::watcher(api, cfg).default_backoff()
+}
+
+/// Reads the release payload of Helm Secrets as they are requested, keeps only the
+/// chart metadata and re-publishes the row with it.
+async fn fetch_helm_charts(
+    client: Client,
+    cluster: ClusterId,
+    charts: HelmCharts,
+    store: Arc<Store>,
+    rx: tokio::sync::mpsc::UnboundedReceiver<(String, String)>,
+) {
+    let requests =
+        futures::stream::unfold(rx, |mut rx| async { rx.recv().await.map(|key| (key, rx)) });
+    requests
+        .for_each_concurrent(4, |(ns, name)| {
+            let client = client.clone();
+            let cluster = cluster.clone();
+            let charts = charts.clone();
+            let store = store.clone();
+            async move {
+                let api: Api<Secret> = Api::namespaced(client, &ns);
+                let secret = match api.get(&name).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        // Usually RBAC (list allowed, get denied): the row stays
+                        // without a chart.
+                        tracing::debug!(%cluster, %ns, %name, "helm release not readable: {e}");
+                        return;
+                    }
+                };
+                let chart = secret
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("release"))
+                    .and_then(|b| crate::helm::decode_release(&b.0));
+                let Some(chart) = chart else { return };
+                charts
+                    .lock()
+                    .unwrap()
+                    .insert((ns.clone(), name.clone()), Some(chart.clone()));
+                let key = ObjectKey::new(cluster.clone(), Kind::HelmChartRelease, Some(&ns), &name);
+                // Only update rows that still exist (the release may be gone).
+                if store.get(&key).is_some() {
+                    let row =
+                        crate::generic::helm_release(&cluster, &secret.metadata, Some(&chart));
+                    store.apply_batch(vec![row], vec![]);
+                }
+            }
+        })
+        .await;
 }
 
 /// Per-cluster discovery of the optional APIs Orrery uses: Flux, metrics and

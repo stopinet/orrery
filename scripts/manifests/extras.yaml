@@ -147,8 +147,9 @@ webhooks:
     operations: [CREATE, UPDATE]
     resources: [certificates]
 ---
-# Helm stores releases as Secrets labelled owner=helm. These are stand-ins (no
-# chart payload) so the Helm page has rows without installing Helm.
+# Helm stores releases as Secrets labelled owner=helm, with the release record
+# gzipped and base64-encoded under `release`. These stand-ins carry only chart
+# metadata (no manifests or values) so the Helm page has rows without installing Helm.
 apiVersion: v1
 kind: Secret
 type: helm.sh/release.v1
@@ -156,7 +157,8 @@ metadata:
   name: sh.helm.release.v1.web.v1
   namespace: payments
   labels: {name: web, owner: helm, status: superseded, version: "1", modifiedAt: "1767225600"}
-data: {release: e30=}
+stringData:
+  release: H4sIAAAAAAAC/12OsQ7CMAxEfyUyK0S0bP0QdtM4EIk4URNAVZV/x85AJTbfu9OdN2CMBJOBD93gaLosGefOMq6RuBY13rSUkFjwICqwT3JuUCrWV9Gwo/xMKzlo4s8PXGoPRKrosGIXf2N7Jwz2Ys/KMOfrjkc7Cm69MrEPd61RFZGDp6IbcDDyBbtT4MlwMj+rfQGzjX5E3gAAAA==
 ---
 apiVersion: v1
 kind: Secret
@@ -165,7 +167,8 @@ metadata:
   name: sh.helm.release.v1.web.v2
   namespace: payments
   labels: {name: web, owner: helm, status: deployed, version: "2", modifiedAt: "1767830400"}
-data: {release: e30=}
+stringData:
+  release: H4sIAAAAAAAC/12OsQ7CMAxEfyUyK0S0MPVD2E3jQiTiRLUpqqr8O0kGKrH53p3uvAFjIBgMfOgOR9OkJBwbS7gGYpVqLDSLj1xwX5TnKZZzA1HUt9Swo/SKKznIxR+fOGsLBFJ0qNjE39jeCZ292nNlmNJtx7292A5yq4w8+UetqSog+4mkbsDBlC/YnTwPhqP5WfkLDRXzXt4AAAA=
 ---
 apiVersion: v1
 kind: Secret
@@ -174,7 +177,8 @@ metadata:
   name: sh.helm.release.v1.ledger-db.v1
   namespace: data
   labels: {name: ledger-db, owner: helm, status: failed, version: "1", modifiedAt: "1767916800"}
-data: {release: e30=}
+stringData:
+  release: H4sIAAAAAAAC/1WOwQrCMBBEfyWsVxusiEI/xPvabGMg3cRsKkjpv5sEFL3tvBlmdgXGmWBQ4MlYSp25wV41KBHH5hjMWOGTkrjABfVFOZ5COVeQjHmRFqTow4sMbMUf75hyC8yUsXVU8ZmLQbJNJA//Xw39WZ90XyHGeP3hF33UB9had+DJ2dpX1YzsJpI6BjtV3mHTOR4UB/W1tjc624YM6QAAAA==
 ---
 # A cert-manager-like CRD with printer columns, for the Custom Resources group.
 apiVersion: apiextensions.k8s.io/v1

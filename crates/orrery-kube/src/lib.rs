@@ -7,6 +7,7 @@
 
 pub mod convert;
 pub mod generic;
+pub mod helm;
 pub mod kubeconfig;
 pub mod logs;
 pub mod manager;

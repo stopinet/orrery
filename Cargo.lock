@@ -5230,6 +5230,7 @@ dependencies = [
 name = "orrery-kube"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "futures",
  "k8s-openapi",
  "kube",

@@ -35,10 +35,12 @@ view across clusters.
   Role bindings (with ClusterRoleBindings); CRDs, Webhooks (validating and mutating)
   and Priority classes. Detail pages list RBAC rules, binding subjects, endpoints,
   webhook targets and storage class parameters.
-- **Helm releases** from Helm's release Secrets, read metadata-only (labels: status,
-  revision, updated), newest revision per release with the revision history on the
-  detail page. Chart name and version are not shown: they live in the compressed
-  release payload, which Orrery does not read.
+- **Helm releases** from Helm's release Secrets: status, revision and update time
+  from their labels (watched metadata-only), newest revision per release with the
+  revision history on the detail page. Chart and app version come from the release
+  payload of each current revision, fetched once and decompressed; Orrery keeps only
+  the chart metadata and discards the rest (manifests, values). Without `get` on
+  Secrets the Chart column stays empty.
 - **Custom resources**: every non-built-in API group a cluster serves appears under
   *Custom Resources*; a group opens a table per kind with the CRD's printer columns
   (`additionalPrinterColumns`, JSONPath subset) and a status from the `Ready` condition.

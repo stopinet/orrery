@@ -614,7 +614,7 @@ impl DetailPage {
         for r in revs.iter().take(20) {
             let updated = r
                 .generic()
-                .and_then(|g| g.fields.get(1))
+                .and_then(|g| g.fields.get(3))
                 .map(|f| f.text(now))
                 .unwrap_or_default();
             list = list.child(

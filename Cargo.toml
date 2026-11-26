@@ -21,6 +21,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 nucleo-matcher = "0.3"
 # Approved: already in kube's dependency tree; stream combinators for watches and logs.
 futures = "0.3"
+# Approved: already in kube's dependency tree; decompresses Helm release payloads.
+flate2 = "1"
 
 orrery-core = { path = "crates/orrery-core" }
 orrery-kube = { path = "crates/orrery-kube" }

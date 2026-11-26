@@ -375,6 +375,30 @@ fn generic_kinds_helm_and_custom_resources() {
         .expect("web release");
     assert_eq!(web.label("version"), Some("2"));
     assert_eq!(web.status_text(), "deployed");
+    // The current revision's chart is decoded from its payload shortly after.
+    let web_key = web.key.clone();
+    wait_for("web chart", Duration::from_secs(10), || {
+        store
+            .get(&web_key)
+            .and_then(|o| o.generic().map(|g| g.fields.clone()))
+            .is_some_and(|f| f[1] == FieldValue::Mono("web-1.4.0".into()))
+    });
+    let web = store.get(&web_key).unwrap();
+    assert_eq!(
+        web.generic().unwrap().fields[2],
+        FieldValue::Text("2.3.1".into())
+    );
+    // Superseded revisions are not fetched.
+    let v1 = ObjectKey::new(
+        dev(),
+        Kind::HelmChartRelease,
+        Some("payments"),
+        "sh.helm.release.v1.web.v1",
+    );
+    assert_eq!(
+        store.get(&v1).unwrap().generic().unwrap().fields[1],
+        FieldValue::Empty
+    );
 
     // Printer columns were read from the CRD before the watch started.
     let titles: Vec<_> = orrery_core::generic::spec(cert)

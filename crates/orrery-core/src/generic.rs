@@ -156,7 +156,12 @@ const PRIORITY: &[FieldSpec] = &[
     f("Global default", 120.),
     f("Preemption", 170.),
 ];
-const HELM: &[FieldSpec] = &[n("Revision", 90.), n("Updated", 100.)];
+const HELM: &[FieldSpec] = &[
+    n("Revision", 90.),
+    f("Chart", 190.),
+    f("App version", 110.),
+    n("Updated", 100.),
+];
 
 /// The generic columns of `kind`, or `None` for kinds with a dedicated summary.
 pub fn spec(kind: Kind) -> Option<GenericSpec> {
