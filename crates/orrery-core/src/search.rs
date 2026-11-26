@@ -90,15 +90,24 @@ pub fn search_store(
     let mut scratch = String::new();
     for kind in kinds {
         store.for_each(clusters, *kind, |o| {
-            let s1 = fuzzy.score(o.name());
+            // Helm keeps old revisions as history; they are not search results.
+            if o.key.kind == Kind::HelmChartRelease && o.label("status") == Some("superseded") {
+                return;
+            }
+            // Helm's release Secrets show up as releases instead.
+            if o.key.kind == Kind::Secret && o.label("owner") == Some("helm") {
+                return;
+            }
+            let name = o.display_name();
+            let s1 = fuzzy.score(name);
             scratch.clear();
             scratch.push_str(o.namespace());
             scratch.push('/');
-            scratch.push_str(o.name());
+            scratch.push_str(name);
             let s2 = fuzzy.score(&scratch).map(|s| s.saturating_sub(4));
             let Some(score) = s1.max(s2) else { return };
             // Exact name matches first; deployments before pods with the same score.
-            let bonus = if o.name().eq_ignore_ascii_case(query.trim()) {
+            let bonus = if name.eq_ignore_ascii_case(query.trim()) {
                 1000
             } else {
                 0
@@ -118,14 +127,58 @@ pub fn search_store(
             });
         });
     }
+    latest_helm_hits(&mut hits);
     hits.sort_by(|a, b| {
         b.score
             .cmp(&a.score)
-            .then_with(|| a.object.name().len().cmp(&b.object.name().len()))
+            .then_with(|| {
+                a.object
+                    .display_name()
+                    .len()
+                    .cmp(&b.object.display_name().len())
+            })
             .then_with(|| a.object.key.cmp(&b.object.key))
     });
     hits.truncate(limit);
     hits
+}
+
+/// Keeps one hit per Helm release: its newest revision (a failed revision stays
+/// `failed` after a later one succeeds).
+fn latest_helm_hits(hits: &mut Vec<SearchHit>) {
+    use std::collections::HashMap;
+    let rev = |o: &Object| -> i64 { o.label("version").and_then(|v| v.parse().ok()).unwrap_or(0) };
+    let mut newest: HashMap<(ClusterId, String, String), i64> = HashMap::new();
+    for h in hits
+        .iter()
+        .filter(|h| h.object.key.kind == Kind::HelmChartRelease)
+    {
+        let o = &h.object;
+        let key = (
+            o.key.cluster.clone(),
+            o.namespace().to_string(),
+            o.display_name().to_string(),
+        );
+        let r = rev(o);
+        newest
+            .entry(key)
+            .and_modify(|m| *m = (*m).max(r))
+            .or_insert(r);
+    }
+    if newest.is_empty() {
+        return;
+    }
+    hits.retain(|h| {
+        let o = &h.object;
+        o.key.kind != Kind::HelmChartRelease
+            || newest
+                .get(&(
+                    o.key.cluster.clone(),
+                    o.namespace().to_string(),
+                    o.display_name().to_string(),
+                ))
+                .is_some_and(|m| *m == rev(o))
+    });
 }
 
 /// Ranks arbitrary items by fuzzy score of their label. Non-matching items are dropped;
@@ -169,6 +222,58 @@ mod tests {
         // Only selected clusters are searched.
         let hits = search_store(&store, &clusters[..1], &[Kind::Pod], "payment", 10);
         assert_eq!(hits.len(), 1);
+    }
+
+    #[test]
+    fn helm_releases_by_release_name_newest_revision_only() {
+        let store = Store::new();
+        let rel = |name: &str, rev: &str, status: &str| {
+            let mut o = pod(
+                "c",
+                "apps",
+                &format!("sh.helm.release.v1.{name}.v{rev}"),
+                "Running",
+            );
+            o.key.kind = Kind::HelmChartRelease;
+            o.labels = vec![
+                ("name".into(), name.into()),
+                ("version".into(), rev.into()),
+                ("status".into(), status.into()),
+            ];
+            o
+        };
+        store.upsert(rel("web", "1", "superseded"));
+        store.upsert(rel("web", "2", "failed"));
+        store.upsert(rel("web", "3", "deployed"));
+        let clusters = [ClusterId::new("c")];
+        let hits = search_store(&store, &clusters, &[Kind::HelmChartRelease], "web", 10);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].object.label("version"), Some("3"));
+        // Helm's Secrets are found as releases, not as Secrets.
+        let mut secret = rel("web", "3", "deployed");
+        secret.key.kind = Kind::Secret;
+        secret.labels.push(("owner".into(), "helm".into()));
+        store.upsert(secret);
+        let hits = search_store(
+            &store,
+            &clusters,
+            &[Kind::HelmChartRelease, Kind::Secret],
+            "web",
+            10,
+        );
+        assert_eq!(hits.len(), 1);
+        // Secret names do not match; release names do.
+        assert!(
+            search_store(&store, &clusters, &[Kind::HelmChartRelease], "shhelm", 10).is_empty()
+        );
+    }
+
+    #[test]
+    fn store_lists_loaded_kinds() {
+        let store = Store::new();
+        store.upsert(pod("a", "ns", "p", "Running"));
+        assert_eq!(store.kinds(&[ClusterId::new("a")]), vec![Kind::Pod]);
+        assert!(store.kinds(&[ClusterId::new("b")]).is_empty());
     }
 
     #[test]

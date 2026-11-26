@@ -208,7 +208,15 @@ impl Palette {
 
         let mut entries = Vec::new();
         if !self.query.trim().is_empty() {
-            for hit in search_store(&store, &searchable, &Kind::SEARCHABLE, &self.query, 40) {
+            // The watched kinds, plus whatever tables have already loaded
+            // (roles, custom resources, ...); no extra watches are started.
+            let mut kinds: Vec<Kind> = Kind::SEARCHABLE.to_vec();
+            for k in store.kinds(&searchable) {
+                if k.palette_searchable() && !kinds.contains(&k) {
+                    kinds.push(k);
+                }
+            }
+            for hit in search_store(&store, &searchable, &kinds, &self.query, 40) {
                 entries.push(Entry::Resource(hit));
             }
         }
@@ -295,7 +303,7 @@ impl Palette {
                     .text_ellipsis()
                     .whitespace_nowrap()
                     .text_size(px(13.))
-                    .child(o.name().to_string()),
+                    .child(o.display_name().to_string()),
             )
             .child(
                 h_flex()

@@ -216,8 +216,10 @@ impl Kind {
         Kind::OciRepository,
     ];
 
-    /// Kinds the command palette searches.
-    pub const SEARCHABLE: [Kind; 12] = [
+    /// Kinds the command palette watches (and searches) while it is open. Other
+    /// kinds are searched too when a table already loaded them (see
+    /// [`Kind::palette_searchable`]).
+    pub const SEARCHABLE: [Kind; 13] = [
         Kind::Deployment,
         Kind::Pod,
         Kind::StatefulSet,
@@ -230,7 +232,18 @@ impl Kind {
         Kind::Secret,
         Kind::Node,
         Kind::Namespace,
+        Kind::HelmChartRelease,
     ];
+
+    /// Whether palette search includes this kind once its objects are loaded.
+    /// Events, endpoint slices, leases and replica sets have generated names
+    /// that would crowd out the objects people look for.
+    pub fn palette_searchable(self) -> bool {
+        !matches!(
+            self,
+            Kind::Event | Kind::EndpointSlice | Kind::Lease | Kind::ReplicaSet
+        )
+    }
 
     pub fn meta(self) -> &'static KindMeta {
         static POD: KindMeta = m("", "v1", "Pod", "pods", "Pods", "Pod", true, S::Workloads);

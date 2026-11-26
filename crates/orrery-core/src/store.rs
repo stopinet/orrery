@@ -258,6 +258,19 @@ impl Store {
         out
     }
 
+    /// Kinds that currently hold objects in any of `clusters`.
+    pub fn kinds(&self, clusters: &[ClusterId]) -> Vec<Kind> {
+        let buckets = self.buckets.read().unwrap();
+        let mut kinds: Vec<Kind> = buckets
+            .iter()
+            .filter(|((c, _), b)| clusters.contains(c) && !b.objects.is_empty())
+            .map(|((_, k), _)| *k)
+            .collect();
+        kinds.sort();
+        kinds.dedup();
+        kinds
+    }
+
     /// Visits objects without cloning the list.
     pub fn for_each(&self, clusters: &[ClusterId], kind: Kind, mut f: impl FnMut(&Arc<Object>)) {
         let buckets = self.buckets.read().unwrap();

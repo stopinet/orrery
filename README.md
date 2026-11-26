@@ -62,6 +62,9 @@ view across clusters.
   combined); a "Needs attention" list ranked by severity.
 - **Command palette** (Ctrl+K / ⌘K): fuzzy search over resources in every connected
   cluster plus commands; clusters that could not be searched are listed with the reason.
+  Workloads, networking, config, nodes, namespaces and Helm releases (by release name,
+  newest revision) are always searched; other kinds (RBAC, storage, custom resources,
+  ...) are searched once a table has loaded them, without starting extra watches.
 
 Out of scope for v0.1 (designed for, not built): editing/applying YAML, exec, port
 forwarding, split panes, Helm repositories (they live in the local Helm config, not
