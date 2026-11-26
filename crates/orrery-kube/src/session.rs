@@ -77,6 +77,8 @@ pub struct ClusterSession {
     /// Bumped on every (re)connect; tasks of an older generation stop.
     generation: AtomicU64,
     wake: Notify,
+    /// Wakes the metrics poller when pods or nodes become visible.
+    metrics_wake: Notify,
     shared: Arc<Shared>,
     handle: Handle,
 }
@@ -178,6 +180,7 @@ impl ClusterSession {
             watch_errors: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
             wake: Notify::new(),
+            metrics_wake: Notify::new(),
             shared,
             handle,
         })
@@ -465,6 +468,9 @@ impl ClusterSession {
         };
         if start {
             self.spawn_watch(kind);
+            if matches!(kind, Kind::Pod | Kind::Node) {
+                self.metrics_wake.notify_one();
+            }
         }
     }
 
@@ -715,7 +721,10 @@ impl ClusterSession {
                     self.shared.store.set_node_metrics(&self.id, map);
                 }
             }
-            tokio::time::sleep(METRICS_INTERVAL).await;
+            tokio::select! {
+                _ = tokio::time::sleep(METRICS_INTERVAL) => {}
+                _ = self.metrics_wake.notified() => {}
+            }
         }
     }
 }

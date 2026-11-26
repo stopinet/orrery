@@ -8,7 +8,7 @@
 #
 # Both get metrics-server so CPU/memory bars work.
 #
-# Usage: scripts/dev-cluster.sh [up|down|workloads]
+# Usage: scripts/dev-cluster.sh [up|down|workloads|fake-metrics]
 set -euo pipefail
 
 CLUSTERS=(orrery-dev orrery-prod)
@@ -84,6 +84,68 @@ workloads() {
     >/dev/null 2>&1 || true
 }
 
+# Dev-only: serve metrics.k8s.io from the host when metrics-server's image cannot
+# be pulled (e.g. registry.k8s.io blocked). See scripts/fake-metrics.py.
+fake_metrics() {
+  local dir="$HERE/.fake-metrics" port=4443 gw
+  mkdir -p "$dir"
+  if [ ! -f "$dir/cert.pem" ]; then
+    openssl req -x509 -newkey rsa:2048 -nodes -days 365 -subj "/CN=fake-metrics" \
+      -keyout "$dir/key.pem" -out "$dir/cert.pem" >/dev/null 2>&1
+  fi
+  gw=$(docker network inspect kind -f '{{range .IPAM.Config}}{{.Gateway}} {{end}}' | awk '{print $1}')
+  for c in "${CLUSTERS[@]}"; do
+    local ctx="kind-$c"
+    pkill -f "fake-metrics.py $ctx " 2>/dev/null || true
+    nohup python3 "$HERE/fake-metrics.py" "$ctx" "$port" "$dir/cert.pem" "$dir/key.pem" \
+      >"$dir/$c.log" 2>&1 &
+    # The aggregator must reach the host directly; kind copies the host's proxy
+    # settings into the API server, which would route this call through the proxy.
+    if docker exec "$c-control-plane" grep -qE -- '- name: (HTTPS?_PROXY|https?_proxy)$' \
+        /etc/kubernetes/manifests/kube-apiserver.yaml; then
+      docker exec "$c-control-plane" sed -i -E \
+        '/- name: (https?_proxy|HTTPS?_PROXY|no_proxy|NO_PROXY)$/{N;d}' \
+        /etc/kubernetes/manifests/kube-apiserver.yaml
+      docker exec "$c-control-plane" systemctl restart kubelet
+      sleep 5
+      until kubectl --context "$ctx" get --raw /readyz >/dev/null 2>&1; do sleep 2; done
+    fi
+    kubectl --context "$ctx" -n kube-system delete deployment metrics-server --ignore-not-found >/dev/null
+    kubectl --context "$ctx" apply -f - >/dev/null <<YAML
+apiVersion: v1
+kind: Service
+metadata: {name: metrics-server, namespace: kube-system}
+spec:
+  ports: [{name: https, port: 443, targetPort: $port}]
+---
+apiVersion: discovery.k8s.io/v1
+kind: EndpointSlice
+metadata:
+  name: metrics-server-fake
+  namespace: kube-system
+  labels: {kubernetes.io/service-name: metrics-server}
+addressType: IPv4
+ports: [{name: https, port: $port, protocol: TCP}]
+endpoints: [{addresses: ["$gw"]}]
+---
+apiVersion: apiregistration.k8s.io/v1
+kind: APIService
+metadata: {name: v1beta1.metrics.k8s.io}
+spec:
+  group: metrics.k8s.io
+  version: v1beta1
+  groupPriorityMinimum: 100
+  versionPriority: 100
+  insecureSkipTLSVerify: true
+  service: {name: metrics-server, namespace: kube-system, port: 443}
+YAML
+    kubectl --context "$ctx" -n kube-system patch service metrics-server --type=json \
+      -p '[{"op":"remove","path":"/spec/selector"}]' >/dev/null 2>&1 || true
+    port=$((port + 1))
+  done
+  echo "fake metrics API running (logs in $dir)"
+}
+
 up() {
   for c in "${CLUSTERS[@]}"; do create "$c"; done
   for c in "${CLUSTERS[@]}"; do metrics_server "kind-$c"; done
@@ -100,5 +162,6 @@ case "${1:-up}" in
   up) up ;;
   down) down ;;
   workloads) workloads ;;
-  *) echo "usage: $0 [up|down|workloads]" >&2; exit 2 ;;
+  fake-metrics) fake_metrics ;;
+  *) echo "usage: $0 [up|down|workloads|fake-metrics]" >&2; exit 2 ;;
 esac

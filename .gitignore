@@ -1,3 +1,4 @@
 target/
 *.png.log
 /screenshots/*.log
+scripts/.fake-metrics/

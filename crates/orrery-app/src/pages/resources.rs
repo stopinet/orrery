@@ -242,6 +242,7 @@ impl ResourcesPage {
         cx: &mut Context<Self>,
     ) -> Self {
         let store = state.read(cx).store.clone();
+        let namespace = state.update(cx, |s, _| s.pending_namespace.take());
         let table = cx.new(|cx| {
             TableState::new(ResourceTable::new(kind), window, cx)
                 .col_movable(false)
@@ -292,7 +293,7 @@ impl ResourcesPage {
             store,
             table,
             filter,
-            namespace: None,
+            namespace,
             tab: StatusTab::All,
             ns_open: false,
             add_open: false,

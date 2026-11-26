@@ -199,7 +199,9 @@ pub fn build_report(input: &HealthInput<'_>) -> HealthReport {
         for p in input.pods.iter().filter(|o| &o.key.cluster == c) {
             h.pods.add(p.status_class());
             if let Some(pi) = p.pod() {
-                if matches!(pi.phase, PodPhase::Running | PodPhase::Pending) {
+                // Like `kubectl describe node`: only scheduled, non-terminated pods
+                // hold requests against allocatable.
+                if pi.node.is_some() && matches!(pi.phase, PodPhase::Running | PodPhase::Pending) {
                     h.cpu.requested += pi.requests.cpu_milli.unwrap_or(0);
                     h.memory.requested += pi.requests.mem_bytes.unwrap_or(0);
                 }

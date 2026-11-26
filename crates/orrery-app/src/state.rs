@@ -36,6 +36,8 @@ pub struct AppState {
     /// Failing Flux objects per kind in the selected clusters.
     pub flux_failing: HashMap<Kind, usize>,
     pub palette_open: bool,
+    /// Namespace filter for the next resource page that opens (Health drill-down).
+    pub pending_namespace: Option<String>,
     /// Startup timestamp for measuring time-to-first-list.
     pub started: std::time::Instant,
     _tasks: Vec<Task<()>>,
@@ -57,6 +59,7 @@ impl AppState {
             history: History::new(Page::Clusters),
             flux_failing: HashMap::new(),
             palette_open: false,
+            pending_namespace: None,
             started: std::time::Instant::now(),
             _tasks: Vec::new(),
         };
