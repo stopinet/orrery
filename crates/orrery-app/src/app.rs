@@ -1,17 +1,18 @@
 //! Root view: sidebar + current page (+ command palette overlay).
 
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::h_flex;
 use gpui_kit::*;
 
 use crate::nav::Page;
+use crate::pages::connections::ConnectionsPage;
 use crate::pages::detail::DetailPage;
 use crate::pages::health::HealthPage;
 use crate::pages::hub::HubPage;
 use crate::pages::resources::ResourcesPage;
+use crate::palette::{Palette, PaletteEvent};
 use crate::sidebar::Sidebar;
 use crate::state::AppState;
 use crate::theme::*;
-use crate::widgets::empty_state;
 use crate::{GoBack, GoForward, OpenPalette};
 
 pub struct OrreryApp {
@@ -19,6 +20,7 @@ pub struct OrreryApp {
     sidebar: Entity<Sidebar>,
     page: Option<(Page, AnyView)>,
     focus: FocusHandle,
+    palette: Option<(Entity<Palette>, Subscription)>,
     _observe: Subscription,
 }
 
@@ -33,6 +35,7 @@ impl OrreryApp {
             sidebar,
             page: None,
             focus,
+            palette: None,
             _observe,
         }
     }
@@ -44,10 +47,12 @@ impl OrreryApp {
                 return view.clone();
             }
         }
+        window.set_window_title(&format!("{} · Orrery", page.title()));
         let state = self.state.clone();
         let view: AnyView = match &page {
             Page::Clusters => cx.new(|cx| HubPage::new(state, cx)).into(),
             Page::Health => cx.new(|cx| HealthPage::new(state, cx)).into(),
+            Page::Connections => cx.new(|cx| ConnectionsPage::new(state, cx)).into(),
             Page::Resources(kind) => {
                 let kind = *kind;
                 cx.new(|cx| ResourcesPage::new(kind, state, window, cx))
@@ -57,44 +62,40 @@ impl OrreryApp {
                 let key = key.clone();
                 cx.new(|cx| DetailPage::new(key, state, window, cx)).into()
             }
-            _ => cx
-                .new(|_| Placeholder {
-                    title: page.title(),
-                })
-                .into(),
         };
         self.page = Some((page, view.clone()));
         view
     }
 }
 
-struct Placeholder {
-    title: String,
-}
-
-impl Render for Placeholder {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .size_full()
-            .px(px(36.))
-            .py(px(28.))
-            .gap(px(16.))
-            .child(
-                div()
-                    .text_size(px(24.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.title.clone()),
-            )
-            .child(empty_state(
-                "Nothing here yet",
-                "This page is not implemented yet.",
-            ))
+impl OrreryApp {
+    fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.take().is_some() {
+            window.focus(&self.focus, cx);
+        } else {
+            let state = self.state.clone();
+            let palette = cx.new(|cx| Palette::new(state, window, cx));
+            let sub = cx.subscribe_in(
+                &palette,
+                window,
+                |this, _, ev: &PaletteEvent, window, cx| match ev {
+                    PaletteEvent::Close => {
+                        this.palette = None;
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    }
+                },
+            );
+            self.palette = Some((palette, sub));
+        }
+        cx.notify();
     }
 }
 
 impl Render for OrreryApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = self.ensure_page(window, cx);
+        self.state.update(cx, |s, _| s.note_first_frame());
         h_flex()
             .id("orrery-root")
             .key_context("Orrery")
@@ -105,7 +106,9 @@ impl Render for OrreryApp {
             .on_action(cx.listener(|this, _: &GoForward, _, cx| {
                 this.state.update(cx, |s, cx| s.forward(cx))
             }))
-            .on_action(cx.listener(|_, _: &OpenPalette, _, _| {}))
+            .on_action(
+                cx.listener(|this, _: &OpenPalette, window, cx| this.toggle_palette(window, cx)),
+            )
             .size_full()
             .items_stretch()
             .bg(c(WINDOW))
@@ -113,6 +116,8 @@ impl Render for OrreryApp {
             .font_family(UI_FONT)
             .text_size(px(13.))
             .child(self.sidebar.clone())
+            .relative()
             .child(div().flex_1().min_w_0().h_full().child(page))
+            .children(self.palette.as_ref().map(|(p, _)| p.clone()))
     }
 }

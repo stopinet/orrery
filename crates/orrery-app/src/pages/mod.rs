@@ -1,5 +1,6 @@
 //! Pages shown to the right of the sidebar.
 
+pub mod connections;
 pub mod detail;
 pub mod health;
 pub mod hub;

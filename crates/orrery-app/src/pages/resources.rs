@@ -38,7 +38,6 @@ fn kind_group(kind: Kind) -> &'static str {
 }
 
 pub struct ResourceTable {
-    kind: Kind,
     columns: Vec<ColumnId>,
     view: TableView,
     usage: HashMap<(ClusterId, Arc<str>, Arc<str>), Usage>,
@@ -52,7 +51,6 @@ pub struct ResourceTable {
 impl ResourceTable {
     fn new(kind: Kind) -> Self {
         Self {
-            kind,
             columns: columns(kind),
             view: TableView::default(),
             usage: HashMap::new(),

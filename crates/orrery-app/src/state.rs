@@ -35,11 +35,12 @@ pub struct AppState {
     pub sources: Vec<String>,
     /// Failing Flux objects per kind in the selected clusters.
     pub flux_failing: HashMap<Kind, usize>,
-    pub palette_open: bool,
     /// Namespace filter for the next resource page that opens (Health drill-down).
     pub pending_namespace: Option<String>,
     /// Startup timestamp for measuring time-to-first-list.
     pub started: std::time::Instant,
+    first_frame: bool,
+    all_settled: bool,
     _tasks: Vec<Task<()>>,
 }
 
@@ -58,9 +59,13 @@ impl AppState {
             selected,
             history: History::new(Page::Clusters),
             flux_failing: HashMap::new(),
-            palette_open: false,
             pending_namespace: None,
-            started: std::time::Instant::now(),
+            started: crate::START
+                .get()
+                .copied()
+                .unwrap_or_else(std::time::Instant::now),
+            first_frame: false,
+            all_settled: false,
             _tasks: Vec::new(),
         };
         this.start_bridge(cx);
@@ -74,6 +79,10 @@ impl AppState {
             while info_rx.changed().await.is_ok() {
                 let ok = this.update(cx, |s, cx| {
                     s.clusters = s.manager.clusters();
+                    if !s.all_settled && s.clusters.iter().all(|c| c.state != orrery_core::SessionState::Connecting) {
+                        s.all_settled = true;
+                        tracing::info!(target: "orrery::perf", ms = s.started.elapsed().as_millis() as u64, "all clusters connected or failed");
+                    }
                     // Newly flux-enabled clusters: keep the GitOps alert fresh.
                     s.refresh_flux(cx);
                     cx.notify();
@@ -153,6 +162,18 @@ impl AppState {
         if !flux_clusters.is_empty() {
             self.manager
                 .watch(&flux_clusters, &[Kind::HelmRelease, Kind::Kustomization]);
+        }
+    }
+
+    pub fn note_first_frame(&mut self) {
+        if !self.first_frame {
+            self.first_frame = true;
+            tracing::info!(
+                target: "orrery::perf",
+                ms = self.started.elapsed().as_millis() as u64,
+                clusters = self.clusters.len(),
+                "first frame with cluster list"
+            );
         }
     }
 

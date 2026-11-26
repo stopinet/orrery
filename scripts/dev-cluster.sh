@@ -8,7 +8,7 @@
 #
 # Both get metrics-server so CPU/memory bars work.
 #
-# Usage: scripts/dev-cluster.sh [up|down|workloads|fake-metrics]
+# Usage: scripts/dev-cluster.sh [up|down|workloads|fake-metrics|demo-kubeconfig]
 set -euo pipefail
 
 CLUSTERS=(orrery-dev orrery-prod)
@@ -146,6 +146,34 @@ YAML
   echo "fake metrics API running (logs in $dir)"
 }
 
+# Writes a second kubeconfig with two broken contexts (one offline, one with
+# rejected credentials) to show Orrery's Offline and Auth expired states:
+#   KUBECONFIG=~/.kube/config:scripts/.demo-kubeconfig.yaml orrery
+demo_kubeconfig() {
+  local server
+  server=$(kubectl config view -o jsonpath='{.clusters[?(@.name=="kind-orrery-dev")].cluster.server}')
+  cat >"$HERE/.demo-kubeconfig.yaml" <<YAML
+apiVersion: v1
+kind: Config
+clusters:
+- name: onprem-vienna
+  cluster: {server: "https://10.255.255.1:6443", insecure-skip-tls-verify: true}
+- name: staging-expired
+  cluster: {server: "$server", insecure-skip-tls-verify: true}
+contexts:
+- name: onprem-vienna
+  context: {cluster: onprem-vienna, user: vienna}
+- name: staging-eu-expired
+  context: {cluster: staging-expired, user: expired}
+users:
+- name: vienna
+  user: {token: offline}
+- name: expired
+  user: {token: this-token-has-expired}
+YAML
+  echo "wrote $HERE/.demo-kubeconfig.yaml"
+}
+
 up() {
   for c in "${CLUSTERS[@]}"; do create "$c"; done
   for c in "${CLUSTERS[@]}"; do metrics_server "kind-$c"; done
@@ -163,5 +191,6 @@ case "${1:-up}" in
   down) down ;;
   workloads) workloads ;;
   fake-metrics) fake_metrics ;;
-  *) echo "usage: $0 [up|down|workloads|fake-metrics]" >&2; exit 2 ;;
+  demo-kubeconfig) demo_kubeconfig ;;
+  *) echo "usage: $0 [up|down|workloads|fake-metrics|demo-kubeconfig]" >&2; exit 2 ;;
 esac

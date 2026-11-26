@@ -83,6 +83,20 @@ pub struct ClusterSession {
     handle: Handle,
 }
 
+/// `error: cause: root cause`, without repeating identical messages.
+pub fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts: Vec<String> = vec![err.to_string()];
+    let mut source = err.source();
+    while let Some(e) = source {
+        let msg = e.to_string();
+        if !parts.iter().any(|p| p.contains(&msg)) {
+            parts.push(msg);
+        }
+        source = e.source();
+    }
+    parts.join(": ")
+}
+
 /// How a failure should be shown.
 pub fn classify(err: &kube::Error) -> (SessionState, String) {
     match err {

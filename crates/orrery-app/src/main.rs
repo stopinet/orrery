@@ -4,6 +4,7 @@ mod app;
 mod assets;
 mod nav;
 mod pages;
+mod palette;
 mod sidebar;
 mod state;
 mod theme;
@@ -13,7 +14,11 @@ use gpui_kit::*;
 
 actions!(orrery, [GoBack, GoForward, OpenPalette, ClosePalette, Quit]);
 
+/// Process start, for startup timing.
+pub static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
 fn main() {
+    START.get_or_init(std::time::Instant::now);
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
