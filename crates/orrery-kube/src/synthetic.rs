@@ -123,6 +123,7 @@ pub fn populate(store: &Store, n: usize) -> ClusterInfo {
     info.pods = Some(n);
     info.warnings = Some(0);
     info.metrics = true;
+    info.discovered = true;
     info.provider = "None".into();
     info
 }

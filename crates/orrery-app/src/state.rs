@@ -245,6 +245,23 @@ impl AppState {
     }
 
     /// Whether Flux CRDs exist in a selected cluster.
+    /// Whether any selected cluster serves (or may serve, before discovery) `kind`.
+    pub fn kind_served(&self, kind: Kind) -> bool {
+        self.clusters
+            .iter()
+            .filter(|c| self.selected.contains(&c.id))
+            .any(|c| c.serves(kind) != Some(false))
+    }
+
+    /// Selected clusters known not to serve `kind`.
+    pub fn not_serving(&self, kind: Kind) -> Vec<ClusterId> {
+        self.clusters
+            .iter()
+            .filter(|c| self.selected.contains(&c.id) && c.serves(kind) == Some(false))
+            .map(|c| c.id.clone())
+            .collect()
+    }
+
     pub fn flux_available(&self) -> bool {
         self.clusters
             .iter()

@@ -140,7 +140,7 @@ impl Palette {
             Kind::Secret,
         ];
         if s.flux_available() {
-            kinds.extend(Kind::FLUX);
+            kinds.extend(Kind::FLUX.into_iter().filter(|k| s.kind_served(*k)));
         }
         for k in kinds {
             out.push(CommandItem {

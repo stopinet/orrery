@@ -163,6 +163,10 @@ pub struct ClusterInfo {
     pub production: bool,
     /// Flux CRDs were discovered.
     pub flux: bool,
+    /// The Flux kinds this cluster serves (from discovery).
+    pub flux_kinds: Vec<crate::Kind>,
+    /// Discovery has run at least once.
+    pub discovered: bool,
     /// metrics.k8s.io is served.
     pub metrics: bool,
     /// Kubeconfig file the context came from.
@@ -187,8 +191,24 @@ impl ClusterInfo {
             provider: "Direct".into(),
             production,
             flux: false,
+            flux_kinds: Vec::new(),
+            discovered: false,
             metrics: false,
             source: String::new(),
+        }
+    }
+}
+
+impl ClusterInfo {
+    /// Whether this cluster serves `kind`: always for built-in kinds; for Flux
+    /// kinds `None` until discovery has run.
+    pub fn serves(&self, kind: crate::Kind) -> Option<bool> {
+        if !kind.is_flux() {
+            Some(true)
+        } else if self.discovered {
+            Some(self.flux_kinds.contains(&kind))
+        } else {
+            None
         }
     }
 }
@@ -227,6 +247,18 @@ mod tests {
         assert_eq!(plan, plan_colors(&rev));
         // A single context keeps its hash colour.
         assert_eq!(plan_colors(&["x"])["x"], cluster_color("x"));
+    }
+
+    #[test]
+    fn serves_flux_kinds_after_discovery() {
+        use crate::Kind;
+        let mut info = ClusterInfo::new(ClusterId::new("a"));
+        assert_eq!(info.serves(Kind::Pod), Some(true));
+        assert_eq!(info.serves(Kind::GitRepository), None);
+        info.discovered = true;
+        info.flux_kinds = vec![Kind::HelmRelease];
+        assert_eq!(info.serves(Kind::HelmRelease), Some(true));
+        assert_eq!(info.serves(Kind::GitRepository), Some(false));
     }
 
     #[test]

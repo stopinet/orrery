@@ -131,10 +131,10 @@ impl ColumnId {
     /// Default width in logical pixels.
     pub fn width(self) -> f32 {
         match self {
-            ColumnId::Cluster => 150.,
+            ColumnId::Cluster => 140.,
             ColumnId::Namespace => 120.,
-            ColumnId::Name => 250.,
-            ColumnId::Status => 150.,
+            ColumnId::Name => 240.,
+            ColumnId::Status => 140.,
             ColumnId::Ready => 64.,
             ColumnId::Restarts => 76.,
             ColumnId::Age => 64.,
@@ -168,6 +168,32 @@ impl ColumnId {
                 | ColumnId::LastSchedule
                 | ColumnId::Duration
         )
+    }
+}
+
+/// Width available to a table in a 1440 px window (sidebar, page padding and
+/// borders taken off). Default column widths must fit it.
+pub const TABLE_WIDTH_BUDGET: f32 = 1150.;
+
+/// Column width for a kind: the column default, narrowed where a kind has many
+/// columns so the table fits [`TABLE_WIDTH_BUDGET`].
+pub fn column_width(kind: Kind, col: ColumnId) -> f32 {
+    use ColumnId::*;
+    match (kind, col) {
+        (Kind::Node, Name) => 220.,
+        (Kind::Node, Status) => 120.,
+        (Kind::Node, Roles) => 110.,
+        (Kind::Node, Version) => 96.,
+        (Kind::Node, InternalIp) => 110.,
+        (Kind::Node, Cpu | Memory) => 140.,
+        (Kind::Event, Namespace) => 110.,
+        (Kind::Event, Status) => 96.,
+        (Kind::Event, Reason) => 130.,
+        (Kind::Event, Object) => 220.,
+        (Kind::Event, Message) => 300.,
+        (Kind::Event, Count) => 64.,
+        (Kind::Event, LastSeen) => 90.,
+        _ => col.width(),
     }
 }
 
@@ -917,6 +943,14 @@ mod tests {
             cell(&o, ColumnId::Cpu, &ctx),
             Cell::Gauge(None, GaugeKind::Cpu)
         );
+    }
+
+    #[test]
+    fn every_table_fits_a_1440px_window() {
+        for k in Kind::ALL {
+            let total: f32 = columns(k).iter().map(|c| column_width(k, *c)).sum();
+            assert!(total <= TABLE_WIDTH_BUDGET, "{k:?} needs {total} px");
+        }
     }
 
     #[test]

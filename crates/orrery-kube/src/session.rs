@@ -392,6 +392,10 @@ impl ClusterSession {
             i.version = Some(version.git_version.clone());
             i.distribution = dist.or(i.distribution.take());
             i.flux = !discovered.flux.is_empty();
+            let mut kinds: Vec<Kind> = discovered.flux.keys().copied().collect();
+            kinds.sort();
+            i.flux_kinds = kinds;
+            i.discovered = true;
             i.metrics = discovered.metrics;
             i.state = SessionState::Live;
             i.message = None;

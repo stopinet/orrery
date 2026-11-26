@@ -17,7 +17,8 @@ use gpui_kit::*;
 use orrery_core::object::StatusClass;
 use orrery_core::store::Usage;
 use orrery_core::view::{
-    Cell, CellContext, ColumnId, StatusTab, TableQuery, TableView, cell, columns, run_query,
+    Cell, CellContext, ColumnId, StatusTab, TableQuery, TableView, cell, column_width, columns,
+    run_query,
 };
 use orrery_core::{ClusterId, Kind, Object, Store};
 
@@ -38,6 +39,9 @@ fn kind_group(kind: Kind) -> &'static str {
 }
 
 pub struct ResourceTable {
+    kind: Kind,
+    /// Set when no selected cluster serves this kind.
+    unserved: bool,
     columns: Vec<ColumnId>,
     view: TableView,
     usage: HashMap<(ClusterId, Arc<str>, Arc<str>), Usage>,
@@ -51,6 +55,8 @@ pub struct ResourceTable {
 impl ResourceTable {
     fn new(kind: Kind) -> Self {
         Self {
+            kind,
+            unserved: false,
             columns: columns(kind),
             view: TableView::default(),
             usage: HashMap::new(),
@@ -110,7 +116,7 @@ impl TableDelegate for ResourceTable {
     fn column(&self, col_ix: usize, _: &App) -> Column {
         let col = self.columns[col_ix];
         let mut c = Column::new(SharedString::from(format!("{col:?}")), col.title())
-            .width(px(col.width()))
+            .width(px(column_width(self.kind, col)))
             .sortable();
         if let Some((sorted, desc)) = self.sort
             && sorted == col
@@ -203,10 +209,21 @@ impl TableDelegate for ResourceTable {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
-        empty_state(
-            "Nothing to show",
-            "No objects match the current scope and filters.",
-        )
+        if self.unserved {
+            empty_state(
+                format!("{} are not available", self.kind.title()),
+                format!(
+                    "None of the selected clusters serves {} ({}).",
+                    self.kind.kind_name(),
+                    self.kind.group_kind().0
+                ),
+            )
+        } else {
+            empty_state(
+                "Nothing to show",
+                "No objects match the current scope and filters.",
+            )
+        }
     }
 }
 
@@ -391,6 +408,7 @@ impl ResourcesPage {
         };
         let now = orrery_core::time::now_unix();
         let objects = self.store.list(&scope, self.kind);
+        let unserved = !self.state.read(cx).kind_served(self.kind);
         let view = run_query(
             objects,
             &query,
@@ -403,6 +421,7 @@ impl ResourcesPage {
         self.table.update(cx, |t, cx| {
             let d = t.delegate_mut();
             d.view = view;
+            d.unserved = unserved;
             d.usage = usage;
             d.node_usage = node_usage;
             d.now = now;
@@ -670,17 +689,24 @@ impl ResourcesPage {
     }
 
     fn render_footer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (scope, unavailable) = {
+        let (scope, unavailable, not_serving, usable) = {
             let s = self.state.read(cx);
             let scope = s.scope();
             let unavailable = s.manager.unavailable(&scope);
-            (scope, unavailable)
+            (
+                scope,
+                unavailable,
+                s.not_serving(self.kind),
+                s.usable_scope(),
+            )
         };
         let view = &self.table.read(cx).delegate().view;
         let shown = view.rows.len();
         let total = view.total;
-        let syncing = scope
+        // Only connected clusters that serve this kind can still be loading.
+        let syncing = usable
             .iter()
+            .filter(|c| !not_serving.contains(c))
             .filter(|c| !self.store.status(c, self.kind).is_some_and(|b| b.synced))
             .count();
         let errors: Vec<String> = scope
@@ -732,6 +758,18 @@ impl ResourcesPage {
                     div()
                         .text_color(c(INFO))
                         .child(format!("Loading {syncing}…")),
+                )
+            })
+            .when(!not_serving.is_empty(), |d| {
+                let names = not_serving
+                    .iter()
+                    .map(|c| c.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                d.child(
+                    div()
+                        .text_color(c(MUTED))
+                        .child(format!("Not served by {names}")),
                 )
             })
             .children(unavailable.iter().map(|(id, why)| {

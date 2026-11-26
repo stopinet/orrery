@@ -35,7 +35,7 @@ struct Group {
     default_open: bool,
 }
 
-fn groups(flux: bool) -> Vec<Group> {
+fn groups(flux: &[Kind]) -> Vec<Group> {
     let mut g = vec![
         Group {
             id: GroupId::Overview,
@@ -56,12 +56,12 @@ fn groups(flux: bool) -> Vec<Group> {
             default_open: true,
         },
     ];
-    if flux {
+    if !flux.is_empty() {
         g.push(Group {
             id: GroupId::GitOps,
             title: "GitOps",
             icon: IconName::Diamond,
-            items: Kind::FLUX.iter().map(|k| SidebarItem::Kind(*k)).collect(),
+            items: flux.iter().map(|k| SidebarItem::Kind(*k)).collect(),
             default_open: false,
         });
     }
@@ -342,7 +342,15 @@ impl Sidebar {
     fn render_groups(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
         let active = state.page().sidebar_item();
-        let flux = state.flux_available();
+        // Only Flux kinds a selected cluster actually serves.
+        let flux: Vec<Kind> = if state.flux_available() {
+            Kind::FLUX
+                .into_iter()
+                .filter(|k| state.kind_served(*k))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let flux_failing = state_flux_failing(state);
         let mut nav = v_flex()
             .id("sidebar-nav")
@@ -354,7 +362,7 @@ impl Sidebar {
             .pb(px(12.))
             .gap(px(6.));
 
-        for group in groups(flux) {
+        for group in groups(&flux) {
             let has_active = group.items.contains(&active);
             let is_open = self
                 .open

@@ -207,7 +207,7 @@ pub fn gauge_cell(id: impl Into<ElementId>, gauge: Option<Gauge>, kind: GaugeKin
                 .id(id)
                 .gap(px(10.))
                 .child(usage_bar(
-                    88.,
+                    64.,
                     g.fill,
                     gauge_color(g.level),
                     g.request_pos,
