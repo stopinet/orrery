@@ -61,7 +61,7 @@ impl DetailPage {
         let tick = state.read(cx).tick.clone();
         let subs = vec![
             cx.observe(&tick, |this: &mut Self, tick: Entity<StoreTick>, cx| {
-                if tick.read(cx).ticks % 6 == 0 {
+                if tick.read(cx).ticks.is_multiple_of(6) {
                     this.touch(cx);
                 }
                 cx.notify();

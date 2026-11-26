@@ -18,6 +18,11 @@ use crate::object::{Object, ObjectKey};
 
 type NameKey = (Option<Arc<str>>, Arc<str>);
 
+/// `(namespace, pod)`.
+pub type PodRef = (Arc<str>, Arc<str>);
+/// Per-container usage for each pod.
+pub type ContainerUsage = HashMap<PodRef, Vec<(String, Usage)>>;
+
 #[derive(Default)]
 struct Bucket {
     rev: u64,
@@ -38,7 +43,7 @@ struct ClusterMetrics {
     /// (namespace, pod) -> per container usage summed.
     pods: HashMap<(Arc<str>, Arc<str>), Usage>,
     /// (namespace, pod) -> container name -> usage.
-    containers: HashMap<(Arc<str>, Arc<str>), Vec<(String, Usage)>>,
+    containers: ContainerUsage,
     nodes: HashMap<Arc<str>, Usage>,
     rev: u64,
 }
@@ -313,11 +318,7 @@ impl Store {
 
     // ---- metrics ----
 
-    pub fn set_pod_metrics(
-        &self,
-        cluster: &ClusterId,
-        containers: HashMap<(Arc<str>, Arc<str>), Vec<(String, Usage)>>,
-    ) {
+    pub fn set_pod_metrics(&self, cluster: &ClusterId, containers: ContainerUsage) {
         let rev = self.next_rev();
         {
             let mut metrics = self.metrics.write().unwrap();
@@ -441,9 +442,12 @@ mod tests {
         store.upsert(pod("a", "ns1", "p1", "Running"));
         store.upsert(pod("a", "ns1", "p2", "Running"));
         store.upsert(pod("b", "ns1", "p1", "Pending"));
-        assert_eq!(store.list(&[a.clone()], Kind::Pod).len(), 2);
+        assert_eq!(store.list(std::slice::from_ref(&a), Kind::Pod).len(), 2);
         assert_eq!(store.list(&[a.clone(), b.clone()], Kind::Pod).len(), 3);
-        assert_eq!(store.list(&[b.clone()], Kind::Deployment).len(), 0);
+        assert_eq!(
+            store.list(std::slice::from_ref(&b), Kind::Deployment).len(),
+            0
+        );
 
         // Same name in another cluster is a different key.
         let key = ObjectKey::new(b.clone(), Kind::Pod, Some("ns1"), "p1");
@@ -470,7 +474,7 @@ mod tests {
         store.upsert(pod("a", "ns", "old", "Running"));
         store.replace_all(&a, Kind::Pod, vec![pod("a", "ns", "new", "Running")]);
         let names: Vec<_> = store
-            .list(&[a.clone()], Kind::Pod)
+            .list(std::slice::from_ref(&a), Kind::Pod)
             .iter()
             .map(|o| o.name().to_string())
             .collect();

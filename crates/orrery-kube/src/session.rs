@@ -699,8 +699,7 @@ impl ClusterSession {
                 let pods: Api<DynamicObject> = Api::all_with(client.clone(), &pod_ar);
                 match pods.list(&ListParams::default()).await {
                     Ok(list) => {
-                        let mut map: HashMap<(Arc<str>, Arc<str>), Vec<(String, Usage)>> =
-                            HashMap::new();
+                        let mut map: orrery_core::store::ContainerUsage = HashMap::new();
                         for pm in &list.items {
                             let ns = pm.metadata.namespace.clone().unwrap_or_default();
                             let name = pm.metadata.name.clone().unwrap_or_default();

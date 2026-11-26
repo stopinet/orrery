@@ -379,7 +379,7 @@ impl Sidebar {
                     this.open.insert(gid, !is_open);
                     cx.notify();
                 }))
-                .child(Icon::new(group.icon.clone()).with_size(px(14.)))
+                .child(Icon::new(group.icon).with_size(px(14.)))
                 .child(div().flex_1().child(group.title))
                 .when(alert, |d| {
                     d.child(div().size(px(6.)).rounded_full().bg(c(DANGER)))

@@ -679,15 +679,15 @@ pub fn run_query(
     let mut tab_counts = [0usize; 4];
     let mut rows: Vec<Arc<Object>> = Vec::with_capacity(objects.len());
     for o in objects {
-        if let Some(ns) = &o.key.namespace {
-            if !namespaces.contains(&**ns) {
-                namespaces.insert(ns.to_string());
-            }
+        if let Some(ns) = &o.key.namespace
+            && !namespaces.contains(&**ns)
+        {
+            namespaces.insert(ns.to_string());
         }
-        if let Some(ns) = &query.namespace {
-            if o.namespace() != ns {
-                continue;
-            }
+        if let Some(ns) = &query.namespace
+            && o.namespace() != ns
+        {
+            continue;
         }
         if !filter.is_empty() && !filter.matches(&o) {
             continue;

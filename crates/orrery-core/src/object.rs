@@ -405,9 +405,8 @@ impl Object {
                 _ => {
                     if w.desired == 0 || (w.ready >= w.desired && w.up_to_date >= w.desired) {
                         StatusClass::Ok
-                    } else if w.ready < w.desired && w.up_to_date >= w.desired && w.ready > 0 {
-                        StatusClass::Pending
-                    } else if w.up_to_date < w.desired && w.ready > 0 {
+                    } else if w.ready > 0 {
+                        // Rolling out or scaling up: some replicas serve traffic.
                         StatusClass::Pending
                     } else {
                         StatusClass::Problem

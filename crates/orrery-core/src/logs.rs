@@ -125,10 +125,12 @@ pub fn strip_level_prefix(text: &str) -> &str {
 
 /// Splits `2026-11-26T10:41:02.114123Z message` (kubectl `--timestamps`) into parts.
 pub fn split_timestamp(line: &str) -> (Option<&str>, &str) {
-    if let Some((ts, rest)) = line.split_once(' ') {
-        if ts.len() >= 20 && ts.as_bytes()[4] == b'-' && ts.contains('T') {
-            return (Some(ts), rest);
-        }
+    if let Some((ts, rest)) = line.split_once(' ')
+        && ts.len() >= 20
+        && ts.as_bytes()[4] == b'-'
+        && ts.contains('T')
+    {
+        return (Some(ts), rest);
     }
     (None, line)
 }

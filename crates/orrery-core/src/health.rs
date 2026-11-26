@@ -152,19 +152,18 @@ pub fn workload_name(o: &Object) -> String {
         return v.to_string();
     }
     if let Some(owner) = o.controller() {
-        if owner.kind == "ReplicaSet" {
-            if let Some((base, hash)) = owner.name.rsplit_once('-') {
-                if hash.len() >= 5 && hash.chars().all(|c| c.is_ascii_alphanumeric()) {
-                    return base.to_string();
-                }
-            }
+        if owner.kind == "ReplicaSet"
+            && let Some((base, hash)) = owner.name.rsplit_once('-')
+            && hash.len() >= 5
+            && hash.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return base.to_string();
         }
-        if owner.kind == "Job" {
-            if let Some((base, n)) = owner.name.rsplit_once('-') {
-                if n.chars().all(|c| c.is_ascii_digit()) {
-                    return base.to_string();
-                }
-            }
+        if owner.kind == "Job"
+            && let Some((base, n)) = owner.name.rsplit_once('-')
+            && n.chars().all(|c| c.is_ascii_digit())
+        {
+            return base.to_string();
         }
         return owner.name.clone();
     }
@@ -335,24 +334,23 @@ fn issues(input: &HealthInput<'_>, report: &HealthReport) -> Vec<Issue> {
             ns
         );
         let why = pod_reason(first).map(|r| r.1).unwrap_or("");
-        if kind == IssueKind::OomKilled {
-            if let (Some(pi), Some(u)) = (
+        if kind == IssueKind::OomKilled
+            && let (Some(pi), Some(u)) = (
                 first.pod(),
                 input.pod_usage.get(&(
                     first.key.cluster.clone(),
                     first.key.namespace.clone().unwrap_or_default(),
                     first.key.name.clone(),
                 )),
-            ) {
-                if let Some(l) = pi.limits.mem_bytes.filter(|l| *l > 0) {
-                    detail = format!(
-                        "{} · {} · memory at {:.0}% of limit",
-                        clusters,
-                        ns,
-                        u.mem_bytes as f64 * 100.0 / l as f64
-                    );
-                }
-            }
+            )
+            && let Some(l) = pi.limits.mem_bytes.filter(|l| *l > 0)
+        {
+            detail = format!(
+                "{} · {} · memory at {:.0}% of limit",
+                clusters,
+                ns,
+                u.mem_bytes as f64 * 100.0 / l as f64
+            );
         }
         if kind == IssueKind::Pending {
             let age = first
@@ -379,42 +377,43 @@ fn issues(input: &HealthInput<'_>, report: &HealthReport) -> Vec<Issue> {
 
     // Nodes not ready.
     for n in input.nodes {
-        if let Some(ni) = n.node() {
-            if !ni.ready {
-                let since = ni
-                    .ready_transition
-                    .map(|t| format!(" {} ago", format_age(input.now - t)))
-                    .unwrap_or_default();
-                let reason = ni
-                    .not_ready_reason
-                    .clone()
-                    .unwrap_or_else(|| "kubelet stopped posting status".into());
-                out.push(Issue {
-                    kind: IssueKind::NodeNotReady,
-                    what: n.name().to_string(),
-                    why: "node NotReady".into(),
-                    detail: format!("{} · {}{}", n.key.cluster, reason, since),
-                    target: Some(n.key.clone()),
-                    weight: 0,
-                });
-            }
+        if let Some(ni) = n.node()
+            && !ni.ready
+        {
+            let since = ni
+                .ready_transition
+                .map(|t| format!(" {} ago", format_age(input.now - t)))
+                .unwrap_or_default();
+            let reason = ni
+                .not_ready_reason
+                .clone()
+                .unwrap_or_else(|| "kubelet stopped posting status".into());
+            out.push(Issue {
+                kind: IssueKind::NodeNotReady,
+                what: n.name().to_string(),
+                why: "node NotReady".into(),
+                detail: format!("{} · {}{}", n.key.cluster, reason, since),
+                target: Some(n.key.clone()),
+                weight: 0,
+            });
         }
     }
 
     // Failed Flux objects, grouped per (cluster, namespace, kind).
     let mut flux_groups: BTreeMap<(String, String, Kind), Vec<Arc<Object>>> = BTreeMap::new();
     for f in input.flux {
-        if let ObjectData::Flux(fi) = &f.data {
-            if fi.ready == Some(false) && !fi.suspended {
-                flux_groups
-                    .entry((
-                        f.key.cluster.to_string(),
-                        f.namespace().to_string(),
-                        f.key.kind,
-                    ))
-                    .or_default()
-                    .push(f.clone());
-            }
+        if let ObjectData::Flux(fi) = &f.data
+            && fi.ready == Some(false)
+            && !fi.suspended
+        {
+            flux_groups
+                .entry((
+                    f.key.cluster.to_string(),
+                    f.namespace().to_string(),
+                    f.key.kind,
+                ))
+                .or_default()
+                .push(f.clone());
         }
     }
     for ((cluster, ns, kind), objs) in flux_groups {
@@ -479,37 +478,37 @@ fn issues(input: &HealthInput<'_>, report: &HealthReport) -> Vec<Issue> {
             });
             continue;
         }
-        if let Some(r) = pi.requests.mem_bytes.filter(|r| *r > 0) {
-            if u.mem_bytes > r {
-                let e = over_request
-                    .entry((
-                        workload_name(p),
-                        p.key.cluster.to_string(),
-                        p.namespace().to_string(),
-                    ))
-                    .or_insert((0, 0.0, p.key.clone()));
-                e.0 += 1;
-                e.1 = e.1.max(u.mem_bytes as f64 / r as f64);
-            }
+        if let Some(r) = pi.requests.mem_bytes.filter(|r| *r > 0)
+            && u.mem_bytes > r
+        {
+            let e = over_request
+                .entry((
+                    workload_name(p),
+                    p.key.cluster.to_string(),
+                    p.namespace().to_string(),
+                ))
+                .or_insert((0, 0.0, p.key.clone()));
+            e.0 += 1;
+            e.1 = e.1.max(u.mem_bytes as f64 / r as f64);
         }
-        if let Some(r) = pi.requests.cpu_milli.filter(|r| *r >= 100) {
-            if (u.cpu_milli as f64) < r as f64 * 0.1 {
-                out.push(Issue {
-                    kind: IssueKind::UnusedRequest,
-                    what: workload_name(p),
-                    why: "unused request".into(),
-                    detail: format!(
-                        "{} · {} · uses {:.0}% of CPU request ({} of {})",
-                        p.key.cluster,
-                        p.namespace(),
-                        u.cpu_milli as f64 * 100.0 / r as f64,
-                        format_cpu(u.cpu_milli),
-                        format_cpu(r)
-                    ),
-                    target: Some(p.key.clone()),
-                    weight: r as i64 - u.cpu_milli as i64,
-                });
-            }
+        if let Some(r) = pi.requests.cpu_milli.filter(|r| *r >= 100)
+            && (u.cpu_milli as f64) < r as f64 * 0.1
+        {
+            out.push(Issue {
+                kind: IssueKind::UnusedRequest,
+                what: workload_name(p),
+                why: "unused request".into(),
+                detail: format!(
+                    "{} · {} · uses {:.0}% of CPU request ({} of {})",
+                    p.key.cluster,
+                    p.namespace(),
+                    u.cpu_milli as f64 * 100.0 / r as f64,
+                    format_cpu(u.cpu_milli),
+                    format_cpu(r)
+                ),
+                target: Some(p.key.clone()),
+                weight: r as i64 - u.cpu_milli as i64,
+            });
         }
     }
     for ((name, cluster, ns), (n, ratio, key)) in over_request {
@@ -529,21 +528,21 @@ fn issues(input: &HealthInput<'_>, report: &HealthReport) -> Vec<Issue> {
 
     // Clusters with little room left to schedule.
     for h in &report.clusters {
-        if let Some(f) = h.memory.requested_fraction() {
-            if f >= 0.85 {
-                out.push(Issue {
-                    kind: IssueKind::RequestsHigh,
-                    what: h.cluster.to_string(),
-                    why: format!("memory {:.0}% requested", f * 100.0),
-                    detail: format!(
-                        "little room left to schedule new pods ({} of {})",
-                        format_mem(h.memory.requested),
-                        format_mem(h.memory.allocatable)
-                    ),
-                    target: None,
-                    weight: (f * 100.0) as i64,
-                });
-            }
+        if let Some(f) = h.memory.requested_fraction()
+            && f >= 0.85
+        {
+            out.push(Issue {
+                kind: IssueKind::RequestsHigh,
+                what: h.cluster.to_string(),
+                why: format!("memory {:.0}% requested", f * 100.0),
+                detail: format!(
+                    "little room left to schedule new pods ({} of {})",
+                    format_mem(h.memory.requested),
+                    format_mem(h.memory.allocatable)
+                ),
+                target: None,
+                weight: (f * 100.0) as i64,
+            });
         }
     }
 

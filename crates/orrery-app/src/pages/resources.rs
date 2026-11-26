@@ -112,14 +112,14 @@ impl TableDelegate for ResourceTable {
         let mut c = Column::new(SharedString::from(format!("{col:?}")), col.title())
             .width(px(col.width()))
             .sortable();
-        if let Some((sorted, desc)) = self.sort {
-            if sorted == col {
-                c = c.sort(if desc {
-                    ColumnSort::Descending
-                } else {
-                    ColumnSort::Ascending
-                });
-            }
+        if let Some((sorted, desc)) = self.sort
+            && sorted == col
+        {
+            c = c.sort(if desc {
+                ColumnSort::Descending
+            } else {
+                ColumnSort::Ascending
+            });
         }
         c
     }
@@ -210,6 +210,15 @@ impl TableDelegate for ResourceTable {
     }
 }
 
+/// Inputs of the last query; the table is rebuilt only when they change.
+type QueryKey = (
+    Vec<ClusterId>,
+    Option<String>,
+    String,
+    StatusTab,
+    Option<(ColumnId, bool)>,
+);
+
 pub struct ResourcesPage {
     kind: Kind,
     state: Entity<AppState>,
@@ -221,13 +230,7 @@ pub struct ResourcesPage {
     ns_open: bool,
     add_open: bool,
     fingerprint: u64,
-    query_key: Option<(
-        Vec<ClusterId>,
-        Option<String>,
-        String,
-        StatusTab,
-        Option<(ColumnId, bool)>,
-    )>,
+    query_key: Option<QueryKey>,
     last_change_ms: u64,
     _subs: Vec<Subscription>,
 }
@@ -255,7 +258,7 @@ impl ResourcesPage {
                 this.refresh(false, cx);
             }),
             cx.observe(&tick, |this: &mut Self, tick: Entity<StoreTick>, cx| {
-                if tick.read(cx).ticks % 6 == 0 {
+                if tick.read(cx).ticks.is_multiple_of(6) {
                     this.touch(cx);
                 }
                 this.refresh(false, cx);

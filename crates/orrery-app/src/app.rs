@@ -42,10 +42,10 @@ impl OrreryApp {
 
     fn ensure_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyView {
         let page = self.state.read(cx).page().clone();
-        if let Some((p, view)) = &self.page {
-            if *p == page {
-                return view.clone();
-            }
+        if let Some((p, view)) = &self.page
+            && *p == page
+        {
+            return view.clone();
         }
         window.set_window_title(&format!("{} · Orrery", page.title()));
         let state = self.state.clone();

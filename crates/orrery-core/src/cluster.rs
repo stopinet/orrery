@@ -20,10 +20,10 @@ impl ClusterId {
     /// The cluster's colour: the assigned one (see [`assign_colors`]) or the
     /// hash-based default.
     pub fn color(&self) -> u32 {
-        if let Some(map) = ASSIGNED.read().unwrap().as_ref() {
-            if let Some(c) = map.get(&*self.0) {
-                return *c;
-            }
+        if let Some(map) = ASSIGNED.read().unwrap().as_ref()
+            && let Some(c) = map.get(&*self.0)
+        {
+            return *c;
         }
         cluster_color(&self.0)
     }

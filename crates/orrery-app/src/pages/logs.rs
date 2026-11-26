@@ -568,8 +568,10 @@ impl Render for LogsPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{replica_pods, short_pod};
     use orrery_core::object::OwnerRef;
+    use orrery_core::{Kind, Object, ObjectKey};
+    use std::sync::Arc;
 
     #[test]
     fn short_names() {

@@ -65,10 +65,10 @@ fn summary(clusters: &[ClusterInfo], sources: &[String]) -> String {
 }
 
 fn short_path(p: &str) -> String {
-    if let Some(home) = std::env::var_os("HOME").map(|h| h.to_string_lossy().to_string()) {
-        if let Some(rest) = p.strip_prefix(&home) {
-            return format!("~{rest}");
-        }
+    if let Some(home) = std::env::var_os("HOME").map(|h| h.to_string_lossy().to_string())
+        && let Some(rest) = p.strip_prefix(&home)
+    {
+        return format!("~{rest}");
     }
     p.to_string()
 }
@@ -87,7 +87,7 @@ impl HubPage {
     fn card(&self, info: &ClusterInfo, cx: &mut Context<Self>) -> impl IntoElement {
         let (fg, bg) = state_color(info.state);
         let id = info.id.clone();
-        let dash = |v: Option<usize>| v.map(|n| fmt_count(n)).unwrap_or_else(|| "–".into());
+        let dash = |v: Option<usize>| v.map(fmt_count).unwrap_or_else(|| "–".into());
         let usable = info.state.is_usable();
         let warn_color = match info.warnings {
             Some(n) if n > 0 && usable => c(WARNING),
@@ -268,7 +268,7 @@ pub fn fmt_count(n: usize) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -343,8 +343,9 @@ impl Render for HubPage {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{fmt_count, summary};
     use orrery_core::ClusterId;
+    use orrery_core::{ClusterInfo, SessionState};
 
     #[test]
     fn counts() {
