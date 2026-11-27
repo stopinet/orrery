@@ -107,6 +107,11 @@ crates/
   single-cluster and combined views are the same code.
 - Watches are lazy: a view declares the kinds it shows; a watch stops after 5 minutes
   without a visible view. ConfigMaps and Secrets use metadata-only watches.
+- Initial loads are shown as they arrive (each chunk goes into the store at once;
+  objects missing from a reload are pruned when it completes). Where the API server
+  supports streaming lists (probed per cluster in the background; Kubernetes 1.34 does),
+  the initial load is one watch stream instead of paged lists.
+  `ORRERY_INITIAL_LIST=paged|streaming` overrides the probe.
 - Discovery runs per cluster. Flux CRD versions and metrics.k8s.io are found before
   a cluster goes live; custom API groups (one request per group) are discovered in
   the background right after, so many operators do not delay *Live*.
@@ -193,13 +198,16 @@ Vulkan), release build. Numbers that depend on the renderer are marked.
 | Idle memory, 1 cluster < 100 MB | Orrery's own memory: **42–53 MB** anonymous (heap 24 MB), **69 MB** private dirty. Total RSS is 185–200 MB here, of which ~90 MB is the software Vulkan stack (libLLVM 56 MB, lavapipe 7.5 MB, 27 MB shared framebuffers) and 42 MB mapped binary code. Not yet measured on GPU hardware. |
 | 10,000-row pods table without dropped frames | Query + sort of 10k pods: **10 ms**; filter / tab: 5–6 ms; palette search over 10k: 8 ms. Rebuilds of tables over 2,000 rows are throttled to 10/s. Scrolling 10k rows: frame intervals identical to idle (p50 48 ms, p99 ≤ 55 ms) — the software renderer caps this VM at ~20 fps, so 60/120 Hz needs verifying on GPU hardware. |
 | Logs at 5,000 lines/s without stalls | Followed a pod at **4,400–4,700 lines/s**: UI poll cost ~2 ms per second, 50,000-line ring buffer, frame intervals unchanged from idle. |
+| Time to first rows | 3,021 ConfigMaps on kind: first rows after **3.5–4.4 ms** (streaming) or 10–11 ms (paged), complete after 50–70 ms; before progressive loading, rows appeared only when complete. On remote or large clusters the gap between first rows and complete is seconds. |
 | Watch event to screen < 100 ms | API write → watch → store: **median 3.6 ms** (5 samples, kind); the UI adds at most one 16 ms coalescing frame. |
 
 Reproduce: `ORRERY_SYNTHETIC_PODS=10000` adds a synthetic 10k-pod cluster,
 `ORRERY_FRAME_STATS=1` logs frame-interval percentiles, and
 `RUST_LOG=orrery::perf=debug` logs startup timings and log throughput.
 `cargo test --release -p orrery-kube --lib synthetic::tests::query_10k -- --ignored --nocapture`
-prints the query timings.
+prints the query timings, and
+`ORRERY_INITIAL_LIST=streaming cargo test --release -p orrery-kube --test kind initial_load_timing -- --ignored --nocapture`
+the initial load timings (it creates 3,000 ConfigMaps in `orrery-bulk` once).
 
 ## Licenses
 

@@ -35,7 +35,7 @@ fn wait_for(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
         if f() {
             return;
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(1));
     }
     panic!("timed out after {timeout:?} waiting for {what}");
 }
@@ -428,4 +428,82 @@ fn generic_kinds_helm_and_custom_resources() {
         api.generic().unwrap().fields[1],
         FieldValue::Text("api-tls".into())
     );
+}
+
+/// Prints time to first rows and to a complete initial load for 3,000 ConfigMaps
+/// (created once in namespace `orrery-bulk`). Compare strategies with
+/// `ORRERY_INITIAL_LIST=paged` / `=streaming`.
+#[test]
+#[ignore]
+fn initial_load_timing() {
+    let ns = "orrery-bulk";
+    let existing = std::process::Command::new("kubectl")
+        .args([
+            "--context",
+            dev().as_str(),
+            "-n",
+            ns,
+            "get",
+            "configmaps",
+            "--no-headers",
+        ])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).lines().count())
+        .unwrap_or(0);
+    if existing < 3000 {
+        let mut yaml = format!("apiVersion: v1\nkind: Namespace\nmetadata: {{name: {ns}}}\n");
+        for i in 0..3000 {
+            yaml.push_str(&format!(
+                "---\napiVersion: v1\nkind: ConfigMap\nmetadata: {{name: bulk-{i:04}, namespace: {ns}, labels: {{app: bulk, shard: s{}}}}}\ndata: {{value: \"{}\"}}\n",
+                i % 20,
+                "x".repeat(200)
+            ));
+        }
+        let mut child = std::process::Command::new("kubectl")
+            .args([
+                "--context",
+                dev().as_str(),
+                "apply",
+                "--server-side",
+                "-f",
+                "-",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("kubectl");
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(yaml.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+    let m = manager();
+    // Let the background probe settle so the configured strategy is used.
+    std::thread::sleep(Duration::from_secs(1));
+    let store = m.store();
+    let t0 = Instant::now();
+    m.watch(&[dev()], &[Kind::ConfigMap]);
+    let mut first = None;
+    wait_for("configmaps loaded", Duration::from_secs(60), || {
+        if first.is_none() && store.count(&dev(), Kind::ConfigMap) > 0 {
+            first = Some(t0.elapsed());
+        }
+        store
+            .status(&dev(), Kind::ConfigMap)
+            .is_some_and(|s| s.synced)
+    });
+    let done = t0.elapsed();
+    let n = store.count(&dev(), Kind::ConfigMap);
+    eprintln!(
+        "strategy={} objects={n} first rows after {:?}, complete after {:?}",
+        std::env::var("ORRERY_INITIAL_LIST").unwrap_or_else(|_| "auto".into()),
+        first.unwrap(),
+        done
+    );
+    assert!(n >= 3000);
+    assert!(first.unwrap() <= done);
 }

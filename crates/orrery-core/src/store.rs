@@ -131,6 +131,27 @@ impl Store {
         self.bump();
     }
 
+    /// Ends an initial load that was applied progressively: removes objects that
+    /// were not part of it (`seen` holds `(namespace, name)` of every loaded
+    /// object) and marks the bucket synced.
+    pub fn finish_initial(
+        &self,
+        cluster: &ClusterId,
+        kind: Kind,
+        seen: &std::collections::HashSet<(Option<Arc<str>>, Arc<str>)>,
+    ) {
+        let rev = self.next_rev();
+        {
+            let mut buckets = self.buckets.write().unwrap();
+            let bucket = buckets.entry((cluster.clone(), kind)).or_default();
+            bucket.objects.retain(|k, _| seen.contains(k));
+            bucket.synced = true;
+            bucket.error = None;
+            bucket.rev = rev;
+        }
+        self.bump();
+    }
+
     pub fn upsert(&self, object: Object) {
         let rev = self.next_rev();
         {
@@ -493,6 +514,20 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["new"]);
         assert!(store.status(&a, Kind::Pod).unwrap().synced);
+
+        // Progressive initial load: rows appear before the bucket is synced, and
+        // objects missing from the new load are pruned at the end.
+        let b = ClusterId::new("b");
+        store.upsert(pod("b", "ns", "gone", "Running"));
+        store.apply_batch(vec![pod("b", "ns", "kept", "Running")], vec![]);
+        assert_eq!(store.count(&b, Kind::Pod), 2);
+        assert!(!store.status(&b, Kind::Pod).unwrap().synced);
+        let seen = [(Some(Arc::from("ns")), Arc::from("kept"))]
+            .into_iter()
+            .collect();
+        store.finish_initial(&b, Kind::Pod, &seen);
+        assert_eq!(store.count(&b, Kind::Pod), 1);
+        assert!(store.status(&b, Kind::Pod).unwrap().synced);
     }
 
     #[test]

@@ -4,7 +4,7 @@
 //! provider, discovery result, watches and pollers. All of it runs on the shared
 //! tokio runtime; nothing here ever blocks the UI or another session.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -63,6 +63,9 @@ pub(crate) struct Discovered {
     pub flux: HashMap<Kind, ApiResource>,
     /// Custom kinds (CRDs and aggregated APIs) with the version this cluster serves.
     pub custom: HashMap<Kind, ApiResource>,
+    /// The API server sends initial loads as one watch stream (Kubernetes
+    /// streaming lists); otherwise watches start with paged lists.
+    pub streaming_lists: bool,
     pub metrics: bool,
 }
 
@@ -468,7 +471,14 @@ impl ClusterSession {
         let this = self.clone();
         let client = self.client().expect("client was just set");
         self.handle.spawn(async move {
-            let custom = discover_custom(&client, custom_groups).await;
+            let (custom, streaming) = tokio::join!(
+                discover_custom(&client, custom_groups),
+                supports_streaming_lists(&client)
+            );
+            if this.generation.load(Ordering::Acquire) == generation {
+                tracing::info!(cluster = %this.id, streaming, "initial load strategy");
+                this.discovered.write().unwrap().streaming_lists = streaming;
+            }
             this.apply_custom_discovery(generation, custom);
         });
         Ok(())
@@ -621,7 +631,11 @@ impl ClusterSession {
     fn spawn_watch(self: &Arc<Self>, kind: Kind) {
         let Some(client) = self.client() else { return };
         let this = self.clone();
-        let cfg = watcher::Config::default().page_size(500);
+        let cfg = if self.discovered().streaming_lists {
+            watcher::Config::default().streaming_lists()
+        } else {
+            watcher::Config::default().page_size(500)
+        };
         let cid = self.id.clone();
         let task: Option<JoinHandle<()>> = match kind {
             Kind::Pod => Some(self.handle.spawn(this.drive(
@@ -800,7 +814,9 @@ impl ClusterSession {
         F: Fn(&T) -> Object + Send + 'static,
     {
         let store = self.shared.store.clone();
-        let mut initial: Vec<Object> = Vec::new();
+        // Keys of the objects in the current initial load. Rows are shown as
+        // they arrive; objects the load did not include are removed at the end.
+        let mut seen: HashSet<(Option<Arc<str>>, Arc<str>)> = HashSet::new();
         let mut chunks = std::pin::pin!(stream.ready_chunks(512));
         while let Some(chunk) = chunks.next().await {
             let mut upserts = Vec::new();
@@ -809,10 +825,19 @@ impl ClusterSession {
             let mut ok = false;
             for ev in chunk {
                 match ev {
-                    Ok(Event::Init) => initial.clear(),
-                    Ok(Event::InitApply(o)) => initial.push(convert(&o)),
+                    Ok(Event::Init) => seen.clear(),
+                    Ok(Event::InitApply(o)) => {
+                        let obj = convert(&o);
+                        seen.insert((obj.key.namespace.clone(), obj.key.name.clone()));
+                        upserts.push(obj);
+                    }
                     Ok(Event::InitDone) => {
-                        store.replace_all(&self.id, kind, std::mem::take(&mut initial));
+                        store.apply_batch(
+                            std::mem::take(&mut upserts),
+                            std::mem::take(&mut removals),
+                        );
+                        store.finish_initial(&self.id, kind, &seen);
+                        seen = HashSet::new();
                         ok = true;
                     }
                     Ok(Event::Apply(o)) => {
@@ -990,6 +1015,37 @@ async fn fetch_helm_charts(
             }
         })
         .await;
+}
+
+/// Whether the API server supports streaming lists: a watch with
+/// `sendInitialEvents` on namespaces (metadata only, small) must end its initial
+/// events within a few seconds. Older servers reject the parameter or never send
+/// the end marker; they keep paged lists.
+///
+/// `ORRERY_INITIAL_LIST=paged|streaming` overrides the probe (for comparisons
+/// and for API servers that misbehave).
+async fn supports_streaming_lists(client: &Client) -> bool {
+    match std::env::var("ORRERY_INITIAL_LIST").as_deref() {
+        Ok("paged") => return false,
+        Ok("streaming") => return true,
+        _ => {}
+    }
+    let api: Api<PartialObjectMeta<Namespace>> = Api::all(client.clone());
+    let stream = watcher::watcher(api, watcher::Config::default().streaming_lists());
+    let probe = async {
+        let mut stream = std::pin::pin!(stream);
+        while let Some(ev) = stream.next().await {
+            match ev {
+                Ok(Event::InitDone) => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+        false
+    };
+    tokio::time::timeout(Duration::from_secs(5), probe)
+        .await
+        .unwrap_or(false)
 }
 
 /// `(group, group/version, version)` of an API group to look up.
