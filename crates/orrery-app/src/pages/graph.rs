@@ -29,19 +29,38 @@ const MAX_ZOOM: f32 = 2.;
 /// Healthy edges.
 const EDGE: u32 = 0x3A4452;
 
+/// Pan, zoom and expanded groups, remembered per object so that going back
+/// to a graph shows it as it was left.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GraphView {
+    pan: Point<Pixels>,
+    zoom: f32,
+    expanded: HashSet<String>,
+    /// Zoom and pan were set (by Fit or by the user); otherwise fit on next paint.
+    fitted: bool,
+}
+
+impl Default for GraphView {
+    fn default() -> Self {
+        Self {
+            pan: point(px(PAD), px(PAD)),
+            zoom: 1.,
+            expanded: HashSet::new(),
+            fitted: false,
+        }
+    }
+}
+
 pub struct GraphPanel {
     key: ObjectKey,
     state: Entity<AppState>,
-    pan: Point<Pixels>,
-    zoom: f32,
+    view: GraphView,
     /// Mouse position and pan when a drag started.
     drag: Option<(Point<Pixels>, Point<Pixels>)>,
     /// The drag moved far enough to not count as a click.
     dragged: bool,
-    expanded: HashSet<String>,
     /// Viewport bounds in window coordinates, recorded while painting.
     viewport: Rc<Cell<Option<Bounds<Pixels>>>>,
-    fitted: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -49,16 +68,14 @@ impl GraphPanel {
     pub fn new(key: ObjectKey, state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let tick = state.read(cx).tick.clone();
         let subs = vec![cx.observe(&tick, |_, _: Entity<StoreTick>, cx| cx.notify())];
+        let view = state.read(cx).detail_memory(&key).graph.unwrap_or_default();
         Self {
             key,
             state,
-            pan: point(px(PAD), px(PAD)),
-            zoom: 1.,
+            view,
             drag: None,
             dragged: false,
-            expanded: HashSet::new(),
             viewport: Rc::new(Cell::new(None)),
-            fitted: false,
             _subs: subs,
         }
     }
@@ -75,10 +92,10 @@ impl GraphPanel {
 
     fn set_zoom(&mut self, zoom: f32, around: Point<Pixels>) {
         let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
-        let ratio = zoom / self.zoom;
+        let ratio = zoom / self.view.zoom;
         // Keep the point under the cursor in place.
-        self.pan = around - (around - self.pan) * ratio;
-        self.zoom = zoom;
+        self.view.pan = around - (around - self.view.pan) * ratio;
+        self.view.zoom = zoom;
     }
 
     /// Zoom and pan so the whole graph fits (never above 100%).
@@ -89,11 +106,11 @@ impl GraphPanel {
         let (w, h) = extent(g);
         let zx = (f32::from(view.size.width) - 2. * PAD) / w;
         let zy = (f32::from(view.size.height) - 2. * PAD) / h;
-        self.zoom = zx.min(zy).clamp(MIN_ZOOM, 1.);
+        self.view.zoom = zx.min(zy).clamp(MIN_ZOOM, 1.);
         // Centre vertically when it is shorter than the viewport.
-        let top = ((f32::from(view.size.height) - h * self.zoom) / 2.).max(PAD);
-        self.pan = point(px(PAD), px(top));
-        self.fitted = true;
+        let top = ((f32::from(view.size.height) - h * self.view.zoom) / 2.).max(PAD);
+        self.view.pan = point(px(PAD), px(top));
+        self.view.fitted = true;
     }
 
     fn center(&self) -> Point<Pixels> {
@@ -104,7 +121,7 @@ impl GraphPanel {
     }
 
     fn render_node(&self, i: usize, n: &Node, cx: &mut Context<Self>) -> AnyElement {
-        let z = self.zoom;
+        let z = self.view.zoom;
         let (x, y) = position(n);
         let tone = match (&n.state, n.class()) {
             // Services report their type and metadata-only kinds nothing at all.
@@ -165,8 +182,8 @@ impl GraphPanel {
         div()
             .id(("graph-node", i))
             .absolute()
-            .left(px(x * z) + self.pan.x)
-            .top(px(y * z) + self.pan.y)
+            .left(px(x * z) + self.view.pan.x)
+            .top(px(y * z) + self.view.pan.y)
             .w(px(NODE_W * z))
             .h(px(NODE_H * z))
             .flex()
@@ -184,7 +201,7 @@ impl GraphPanel {
                             return;
                         }
                         if let Some(id) = &group_id {
-                            this.expanded.insert(id.clone());
+                            this.view.expanded.insert(id.clone());
                             cx.notify();
                         } else if let Some(key) = key.clone() {
                             this.state
@@ -263,7 +280,7 @@ impl Render for GraphPanel {
         let store = state.store.clone();
         let info = state.clusters.iter().find(|c| c.id == self.key.cluster);
         let served = |k: Kind| info.and_then(|c| c.serves(k)) != Some(false);
-        let built = graph::build(&store, &self.key, &self.expanded, &served);
+        let built = graph::build(&store, &self.key, &self.view.expanded, &served);
         let Some(g) = built else {
             return div()
                 .size_full()
@@ -273,11 +290,14 @@ impl Render for GraphPanel {
                 ))
                 .into_any_element();
         };
-        if !self.fitted && self.viewport.get().is_some() {
+        if !self.view.fitted && self.viewport.get().is_some() {
             self.fit(&g);
         }
-        let z = self.zoom;
-        let pan = self.pan;
+        self.state
+            .read(cx)
+            .remember_graph(&self.key, self.view.clone());
+        let z = self.view.zoom;
+        let pan = self.view.pan;
 
         // Edges: parent's right edge to child's left edge, problem paths in red.
         let edges: Vec<(Point<f32>, Point<f32>, bool)> = g
@@ -343,8 +363,12 @@ impl Render for GraphPanel {
         };
         let toolbar = h_flex()
             .absolute()
-            .top(px(10.))
-            .right(px(10.))
+            .top(px(6.))
+            .right(px(6.))
+            .p(px(4.))
+            .rounded(px(8.))
+            // Opaque so nodes panned underneath do not show through.
+            .bg(c(TABLE))
             .gap(px(6.))
             .items_center()
             .when(problems > 0, |d| {
@@ -353,10 +377,10 @@ impl Render for GraphPanel {
                     Tone::Danger,
                 ))
             })
-            .when(!self.expanded.is_empty(), |d| {
+            .when(!self.view.expanded.is_empty(), |d| {
                 d.child(zoom_btn("graph-collapse", "Collapse").on_click(cx.listener(
                     |this, _, _, cx| {
-                        this.expanded.clear();
+                        this.view.expanded.clear();
                         cx.notify();
                     },
                 )))
@@ -372,20 +396,20 @@ impl Render for GraphPanel {
             .child(
                 zoom_btn("graph-zoom-out", "−").on_click(cx.listener(|this, _, _, cx| {
                     let c = this.center();
-                    this.set_zoom(this.zoom / 1.25, c);
+                    this.set_zoom(this.view.zoom / 1.25, c);
                     cx.notify();
                 })),
             )
             .child(
                 zoom_btn("graph-zoom-in", "+").on_click(cx.listener(|this, _, _, cx| {
                     let c = this.center();
-                    this.set_zoom(this.zoom * 1.25, c);
+                    this.set_zoom(this.view.zoom * 1.25, c);
                     cx.notify();
                 })),
             )
             .child(
                 zoom_btn("graph-fit", "Fit").on_click(cx.listener(move |this, _, _, cx| {
-                    this.fitted = false;
+                    this.view.fitted = false;
                     cx.notify();
                 })),
             );
@@ -405,21 +429,21 @@ impl Render for GraphPanel {
                     let origin = this.viewport.get().map(|b| b.origin).unwrap_or_default();
                     // Wheel up zooms in, about 15% per notch.
                     let factor = (f32::from(d.y) * 0.0025).exp();
-                    this.set_zoom(this.zoom * factor, e.position - origin);
+                    this.set_zoom(this.view.zoom * factor, e.position - origin);
                 } else {
-                    this.pan += d;
+                    this.view.pan += d;
                 }
                 cx.notify();
             }))
             .on_pinch(cx.listener(|this, e: &PinchEvent, _, cx| {
                 let origin = this.viewport.get().map(|b| b.origin).unwrap_or_default();
-                this.set_zoom(this.zoom * (1. + e.delta), e.position - origin);
+                this.set_zoom(this.view.zoom * (1. + e.delta), e.position - origin);
                 cx.notify();
             }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseDownEvent, _, _| {
-                    this.drag = Some((e.position, this.pan));
+                    this.drag = Some((e.position, this.view.pan));
                     this.dragged = false;
                 }),
             )
@@ -434,7 +458,7 @@ impl Render for GraphPanel {
                         this.dragged = true;
                     }
                     if this.dragged {
-                        this.pan = pan + d;
+                        this.view.pan = pan + d;
                         cx.notify();
                     }
                 }
@@ -458,8 +482,12 @@ impl Render for GraphPanel {
             .child(
                 div()
                     .absolute()
-                    .bottom(px(8.))
-                    .left(px(12.))
+                    .bottom(px(4.))
+                    .left(px(8.))
+                    .px(px(4.))
+                    .py(px(2.))
+                    .rounded(px(6.))
+                    .bg(c(TABLE))
                     .text_size(px(11.5))
                     .text_color(c(FAINT))
                     .child("Drag to pan · Ctrl + scroll to zoom · click a node to open it"),

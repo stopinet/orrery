@@ -5,16 +5,33 @@
 //! UI: it awaits the manager's runtime-agnostic watch channels on the GPUI
 //! executor, so the UI thread never waits on network I/O.
 
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::*;
 use orrery_core::object::ObjectData;
-use orrery_core::{ClusterId, ClusterInfo, Kind, Store};
+use orrery_core::{ClusterId, ClusterInfo, Kind, ObjectKey, Store};
 use orrery_kube::ClusterManager;
 
 use crate::nav::{History, Page};
+use crate::pages::detail::Tab;
+use crate::pages::graph::GraphView;
+
+/// Objects whose detail view state is remembered (the oldest half is dropped
+/// beyond this).
+const MEMORY_LIMIT: usize = 200;
+
+/// How a detail page was left, restored when it opens again (Back, Forward or
+/// another visit): the tab and the graph's pan, zoom and expanded groups.
+#[derive(Clone, Default)]
+pub struct DetailMemory {
+    pub tab: Option<Tab>,
+    pub graph: Option<GraphView>,
+    /// Last-touched order, for trimming.
+    used: u64,
+}
 
 /// Ticks whenever the store changes (coalesced to one per frame) or every few
 /// seconds. Pages observe it and rebuild only when their fingerprint changed.
@@ -39,6 +56,9 @@ pub struct AppState {
     pub pending_namespace: Option<String>,
     /// Startup timestamp for measuring time-to-first-list.
     pub started: std::time::Instant,
+    /// Detail view state per object; a `RefCell` so views can record it while
+    /// rendering (it never triggers a re-render).
+    memory: RefCell<(u64, HashMap<ObjectKey, DetailMemory>)>,
     first_frame: bool,
     all_settled: bool,
     _tasks: Vec<Task<()>>,
@@ -64,6 +84,7 @@ impl AppState {
                 .get()
                 .copied()
                 .unwrap_or_else(std::time::Instant::now),
+            memory: RefCell::default(),
             first_frame: false,
             all_settled: false,
             _tasks: Vec::new(),
@@ -181,6 +202,39 @@ impl AppState {
 
     pub fn page(&self) -> &Page {
         self.history.current()
+    }
+
+    /// How the detail page of `key` was left (default when never opened).
+    pub fn detail_memory(&self, key: &ObjectKey) -> DetailMemory {
+        self.memory.borrow().1.get(key).cloned().unwrap_or_default()
+    }
+
+    pub fn remember_tab(&self, key: &ObjectKey, tab: Tab) {
+        self.remember(key, |m| m.tab = Some(tab));
+    }
+
+    pub fn remember_graph(&self, key: &ObjectKey, view: GraphView) {
+        self.remember(key, |m| {
+            if m.graph.as_ref() != Some(&view) {
+                m.graph = Some(view);
+            }
+        });
+    }
+
+    fn remember(&self, key: &ObjectKey, f: impl FnOnce(&mut DetailMemory)) {
+        let mut guard = self.memory.borrow_mut();
+        let (clock, map) = &mut *guard;
+        *clock += 1;
+        if !map.contains_key(key) && map.len() >= MEMORY_LIMIT {
+            // Drop the least recently used half.
+            let mut used: Vec<u64> = map.values().map(|m| m.used).collect();
+            used.sort_unstable();
+            let cutoff = used[used.len() / 2];
+            map.retain(|_, m| m.used > cutoff);
+        }
+        let m = map.entry(key.clone()).or_default();
+        m.used = *clock;
+        f(m);
     }
 
     pub fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {

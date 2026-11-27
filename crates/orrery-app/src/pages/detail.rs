@@ -19,8 +19,8 @@ use crate::state::{AppState, StoreTick};
 use crate::theme::*;
 use crate::widgets::*;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
     Summary,
     Logs,
     Graph,
@@ -85,8 +85,12 @@ impl DetailPage {
             _fetch: None,
         };
         this.touch(cx);
-        if is_pod {
-            this.ensure_logs(window, cx);
+        // Reopen on the tab the page was left on (Back / Forward).
+        let remembered = this.state.read(cx).detail_memory(&this.key).tab;
+        match remembered {
+            Some(tab) if tab != this.tab => this.set_tab(tab, window, cx),
+            _ if is_pod => this.ensure_logs(window, cx),
+            _ => {}
         }
         this
     }
@@ -131,6 +135,7 @@ impl DetailPage {
 
     fn set_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.tab = tab;
+        self.state.read(cx).remember_tab(&self.key, tab);
         match tab {
             Tab::Logs => self.ensure_logs(window, cx),
             Tab::Graph => {
