@@ -74,6 +74,24 @@ fn find_close(p: &str, open: usize) -> Option<usize> {
     None
 }
 
+/// Position of the first `==` or `!=` outside quoted strings, and whether it is `!=`.
+fn find_operator(f: &str) -> Option<(usize, bool)> {
+    let b = f.as_bytes();
+    let mut quote: Option<u8> = None;
+    for j in 0..b.len() {
+        match (quote, b[j]) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, c @ (b'"' | b'\'')) => quote = Some(c),
+            (None, c @ (b'=' | b'!')) if b.get(j + 1) == Some(&b'=') => {
+                return Some((j, c == b'!'));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn unquote(s: &str) -> String {
     let s = s.trim();
     if s.len() >= 2
@@ -93,12 +111,8 @@ fn parse_bracket(inner: &str) -> Option<Step> {
         return Some(Step::Index(n));
     }
     if let Some(f) = inner.strip_prefix("?(").and_then(|f| f.strip_suffix(')')) {
-        let (lhs, rhs, negate) = if let Some((l, r)) = f.split_once("!=") {
-            (l, r, true)
-        } else {
-            let (l, r) = f.split_once("==")?;
-            (l, r, false)
-        };
+        let (at, negate) = find_operator(f)?;
+        let (lhs, rhs) = (&f[..at], &f[at + 2..]);
         let lhs = lhs.trim().strip_prefix('@')?;
         let path = lhs
             .split('.')
@@ -220,5 +234,26 @@ mod tests {
             Some("Issuing")
         );
         assert_eq!(text(&o, "{.spec.replicas}").as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn operators_inside_quotes() {
+        let o = json!({"items": [
+            {"message": "a!=b", "n": 1},
+            {"message": "x==y", "n": 2},
+            {"message": "other", "n": 3}
+        ]});
+        assert_eq!(
+            text(&o, r#".items[?(@.message=="a!=b")].n"#).as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            text(&o, r#".items[?(@.message=='x==y')].n"#).as_deref(),
+            Some("2")
+        );
+        assert_eq!(
+            text(&o, r#".items[?(@.message!="a!=b")].n"#).as_deref(),
+            Some("2,3")
+        );
     }
 }

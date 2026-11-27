@@ -102,16 +102,27 @@ impl Store {
         self.started.elapsed().as_millis() as u64
     }
 
-    fn bump(&self) -> u64 {
-        let rev = self.counter.fetch_add(1, Ordering::AcqRel) + 1;
+    /// Publishes the latest revision to subscribers.
+    fn bump(&self) {
         self.last_write_ms
             .store(self.elapsed_ms(), Ordering::Relaxed);
-        self.tx.send_replace(rev);
-        rev
+        let rev = self.counter.load(Ordering::Acquire);
+        // Concurrent writers may publish out of order; keep the newest.
+        self.tx.send_if_modified(|cur| {
+            if rev > *cur {
+                *cur = rev;
+                true
+            } else {
+                false
+            }
+        });
     }
 
+    /// Reserves a revision for one write. Every write gets a distinct value, so two
+    /// concurrent writes to the same bucket can never leave its revision (and the
+    /// UI's fingerprint) unchanged.
     fn next_rev(&self) -> u64 {
-        self.counter.load(Ordering::Acquire) + 1
+        self.counter.fetch_add(1, Ordering::AcqRel) + 1
     }
 
     /// Replaces the whole bucket (initial list or re-list after a watch restart).
@@ -245,6 +256,7 @@ impl Store {
             .remove(&(cluster.clone(), kind))
             .is_some();
         if removed {
+            self.next_rev();
             self.bump();
         }
     }
@@ -256,6 +268,7 @@ impl Store {
             .unwrap()
             .retain(|(c, _), _| c != cluster);
         self.metrics.write().unwrap().remove(cluster);
+        self.next_rev();
         self.bump();
     }
 

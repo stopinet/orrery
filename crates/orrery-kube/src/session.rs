@@ -81,7 +81,12 @@ pub struct ClusterSession {
     watch_errors: Mutex<HashMap<Kind, String>>,
     /// Bumped on every (re)connect; tasks of an older generation stop.
     generation: AtomicU64,
+    /// Forces a reconnect (user retry, sign-in).
     wake: Notify,
+    /// Asks the supervisor to check the API server now (a watch failed at the
+    /// connection level). Reconnects only if the check fails; the watch itself
+    /// retries with backoff.
+    check: Notify,
     /// Wakes the metrics poller when pods or nodes become visible.
     metrics_wake: Notify,
     shared: Arc<Shared>,
@@ -233,6 +238,7 @@ impl ClusterSession {
             watch_errors: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
             wake: Notify::new(),
+            check: Notify::new(),
             metrics_wake: Notify::new(),
             shared,
             helm_charts: Default::default(),
@@ -332,6 +338,7 @@ impl ClusterSession {
                         self.refresh_counts().await;
                         let woke = tokio::select! {
                             _ = tokio::time::sleep(HEALTH_INTERVAL) => false,
+                            _ = self.check.notified() => false,
                             _ = self.wake.notified() => true,
                         };
                         if woke {
@@ -840,12 +847,19 @@ impl ClusterSession {
                         seen = HashSet::new();
                         ok = true;
                     }
+                    // Upserts are applied before removals, so keep only the last
+                    // event per object: a delete followed by a re-create in one
+                    // chunk must leave the object in the store.
                     Ok(Event::Apply(o)) => {
-                        upserts.push(convert(&o));
+                        let obj = convert(&o);
+                        removals.retain(|k| k != &obj.key);
+                        upserts.push(obj);
                         ok = true;
                     }
                     Ok(Event::Delete(o)) => {
-                        removals.push(convert(&o).key);
+                        let key = convert(&o).key;
+                        upserts.retain(|u: &Object| u.key != key);
+                        removals.push(key);
                         ok = true;
                     }
                     Err(e) => error = Some(watcher_err(&e)),
@@ -859,8 +873,10 @@ impl ClusterSession {
                     self.watch_errors.lock().unwrap().insert(kind, msg);
                     self.refresh_connected_state();
                 } else {
-                    // Connection-level failure: let the supervisor confirm and reconnect.
-                    self.wake.notify_one();
+                    // Connection-level failure of this watch (it retries with
+                    // backoff): have the supervisor check the API server, which
+                    // reconnects only if the whole cluster is unreachable.
+                    self.check.notify_one();
                 }
             } else if ok {
                 let had = self.watch_errors.lock().unwrap().remove(&kind).is_some();
@@ -967,6 +983,9 @@ where
     watcher::watcher(api, cfg).default_backoff()
 }
 
+/// How often (every 250 ms) the Helm fetcher re-checks a row it updated.
+const HELM_ROW_ATTEMPTS: usize = 20;
+
 /// Reads the release payload of Helm Secrets as they are requested, keeps only the
 /// chart metadata and re-publishes the row with it.
 async fn fetch_helm_charts(
@@ -1006,11 +1025,23 @@ async fn fetch_helm_charts(
                     .unwrap()
                     .insert((ns.clone(), name.clone()), Some(chart.clone()));
                 let key = ObjectKey::new(cluster.clone(), Kind::HelmChartRelease, Some(&ns), &name);
-                // Only update rows that still exist (the release may be gone).
-                if store.get(&key).is_some() {
-                    let row =
-                        crate::generic::helm_release(&cluster, &secret.metadata, Some(&chart));
-                    store.apply_batch(vec![row], vec![]);
+                let row = crate::generic::helm_release(&cluster, &secret.metadata, Some(&chart));
+                // The watch may still be applying a row it converted before the
+                // cache was filled (or not have applied it yet), so update the row
+                // until the store shows the chart. Rows that never appear (the
+                // release was deleted) are left alone.
+                for _ in 0..HELM_ROW_ATTEMPTS {
+                    if let Some(cur) = store.get(&key) {
+                        let has_chart = cur
+                            .generic()
+                            .and_then(|g| g.fields.get(1))
+                            .is_some_and(|f| *f != orrery_core::generic::FieldValue::Empty);
+                        if has_chart {
+                            break;
+                        }
+                        store.apply_batch(vec![row.clone()], vec![]);
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
                 }
             }
         })

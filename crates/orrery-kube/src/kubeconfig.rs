@@ -76,22 +76,27 @@ pub fn load_paths(paths: &[PathBuf]) -> KubeconfigSet {
         }
         match Kubeconfig::read_from(path) {
             Ok(cfg) => {
-                for ctx in &cfg.contexts {
-                    if !first_def.iter().any(|(n, _)| n == &ctx.name) {
-                        first_def.push((ctx.name.clone(), path.clone()));
+                let names: Vec<String> = cfg.contexts.iter().map(|c| c.name.clone()).collect();
+                let result = match merged.take() {
+                    None => Ok(cfg),
+                    Some(m) => m.clone().merge(cfg).map_err(|e| (m, e.to_string())),
+                };
+                match result {
+                    Ok(x) => {
+                        merged = Some(x);
+                        // Record the file only once its contents are part of the merge.
+                        for name in names {
+                            if !first_def.iter().any(|(n, _)| n == &name) {
+                                first_def.push((name, path.clone()));
+                            }
+                        }
+                        set.sources.push(path.clone());
+                    }
+                    Err((m, e)) => {
+                        merged = Some(m);
+                        set.errors.push((path.clone(), e));
                     }
                 }
-                set.sources.push(path.clone());
-                merged = Some(match merged {
-                    None => cfg,
-                    Some(m) => match m.clone().merge(cfg) {
-                        Ok(x) => x,
-                        Err(e) => {
-                            set.errors.push((path.clone(), e.to_string()));
-                            m
-                        }
-                    },
-                });
             }
             Err(e) => set.errors.push((path.clone(), e.to_string())),
         }

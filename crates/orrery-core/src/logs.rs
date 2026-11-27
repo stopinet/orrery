@@ -63,7 +63,11 @@ impl LogLine {
 /// Detects the level of a log line from common formats (`ERROR`, `level=error`,
 /// `"level":"error"`, `E1126 ...` klog prefixes, panics, exceptions).
 pub fn detect_level(text: &str) -> LogLevel {
-    let head: &str = &text[..text.len().min(160)];
+    let mut cut = text.len().min(160);
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let head: &str = &text[..cut];
     let b = head.as_bytes();
     // klog: E1126 10:41:06.514
     if b.len() > 5 && b[1..5].iter().all(u8::is_ascii_digit) {
@@ -237,21 +241,28 @@ impl LogBuffer {
     /// Copies lines with sequence numbers in `range` (clamped to what is retained).
     pub fn range(&self, range: std::ops::Range<u64>) -> Vec<LogLine> {
         let ring = self.ring.lock().unwrap();
-        let first = ring.lines.front().map(|l| l.seq).unwrap_or(0);
+        let first = ring
+            .lines
+            .front()
+            .map_or_else(|| self.first_seq(), |l| l.seq);
         let start = range.start.max(first);
         let end = range.end;
         if start >= end {
             return Vec::new();
         }
-        let from = (start - first) as usize;
-        let to = ((end - first) as usize).min(ring.lines.len());
+        let len = ring.lines.len();
+        let from = ((start - first) as usize).min(len);
+        let to = ((end - first) as usize).min(len);
         ring.lines.range(from..to.max(from)).cloned().collect()
     }
 
     /// Visits lines with `seq >= since`, returning matching sequence numbers.
     pub fn scan_since(&self, since: u64, mut f: impl FnMut(&LogLine) -> bool) -> Vec<u64> {
         let ring = self.ring.lock().unwrap();
-        let first = ring.lines.front().map(|l| l.seq).unwrap_or(0);
+        let first = ring
+            .lines
+            .front()
+            .map_or_else(|| self.first_seq(), |l| l.seq);
         let from = since.saturating_sub(first) as usize;
         let mut out = Vec::new();
         for l in ring.lines.range(from.min(ring.lines.len())..) {
@@ -374,5 +385,26 @@ mod tests {
         assert_eq!(hits, vec![0, 2]);
         let hits = buf.scan_since(1, |l| l.level == LogLevel::Error);
         assert_eq!(hits, vec![2]);
+    }
+
+    #[test]
+    fn level_detection_cuts_at_char_boundary() {
+        // 'é' is two bytes; put it across byte 160.
+        let line = format!("{}é ERROR", "x".repeat(159));
+        assert_eq!(detect_level(&line), LogLevel::Other);
+        let line = format!("{}ERROR 日本語{}", "x".repeat(150), "日".repeat(10));
+        assert_eq!(detect_level(&line), LogLevel::Error);
+    }
+
+    #[test]
+    fn range_after_clear_is_empty() {
+        let buf = LogBuffer::new(1000);
+        buf.push_lines(0, (0..100).map(|i| format!("line {i}")));
+        buf.clear();
+        assert!(buf.range(100..101).is_empty());
+        assert!(buf.range(0..200).is_empty());
+        assert!(buf.scan_since(50, |_| true).is_empty());
+        buf.push_lines(0, ["next".to_string()]);
+        assert_eq!(buf.range(100..101)[0].text, "next");
     }
 }

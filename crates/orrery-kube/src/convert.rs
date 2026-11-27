@@ -147,10 +147,22 @@ fn pod_status_text(pod: &Pod, phase: PodPhase) -> String {
         .and_then(|s| s.init_containers.as_ref())
         .map(|v| v.len())
         .unwrap_or(0);
+    // Native sidecars: init containers with `restartPolicy: Always` keep running
+    // next to the main containers once started.
+    let is_sidecar = |name: &str| {
+        pod.spec
+            .as_ref()
+            .and_then(|s| s.init_containers.as_ref())
+            .and_then(|v| v.iter().find(|c| c.name == name))
+            .is_some_and(|c| c.restart_policy.as_deref() == Some("Always"))
+    };
     let mut initializing = false;
     if let Some(statuses) = status.and_then(|s| s.init_container_statuses.as_ref()) {
         for (i, cs) in statuses.iter().enumerate() {
             let st = cs.state.as_ref();
+            if cs.started == Some(true) && is_sidecar(&cs.name) {
+                continue;
+            }
             if let Some(t) = st.and_then(|s| s.terminated.as_ref()) {
                 if t.exit_code == 0 {
                     continue;
@@ -781,6 +793,33 @@ mod tests {
         let o = pod(&cid(), &p);
         assert_eq!(&*o.pod().unwrap().status, "OOMKilled");
         assert!(o.pod().unwrap().oom_killed);
+    }
+
+    #[test]
+    fn native_sidecar_pod_is_running() {
+        let mk = |sidecar_started: bool| -> Pod {
+            serde_json::from_value(json!({
+                "metadata": {"name": "app", "namespace": "x"},
+                "spec": {
+                    "initContainers": [{"name": "proxy", "restartPolicy": "Always"}],
+                    "containers": [{"name": "app"}]
+                },
+                "status": {"phase": if sidecar_started { "Running" } else { "Pending" },
+                    "initContainerStatuses": [{"name": "proxy", "ready": sidecar_started,
+                        "started": sidecar_started, "restartCount": 0, "image": "", "imageID": "",
+                        "state": {"running": {"startedAt": "2026-11-26T10:00:05Z"}}}],
+                    "containerStatuses": [{"name": "app", "ready": sidecar_started, "restartCount": 0,
+                        "image": "", "imageID": "",
+                        "state": if sidecar_started {
+                            json!({"running": {"startedAt": "2026-11-26T10:00:06Z"}})
+                        } else {
+                            json!({"waiting": {"reason": "PodInitializing"}})
+                        }}]}
+            }))
+            .unwrap()
+        };
+        assert_eq!(&*pod(&cid(), &mk(true)).pod().unwrap().status, "Running");
+        assert_eq!(&*pod(&cid(), &mk(false)).pod().unwrap().status, "Init:0/1");
     }
 
     #[test]

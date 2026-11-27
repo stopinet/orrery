@@ -33,7 +33,7 @@ containerdConfigPatches:
 
 create() {
   local name=$1
-  if kind get clusters 2>/dev/null | grep -x "$name" >/dev/null; then
+  if kind get clusters 2>/dev/null | grep -Fx "$name" >/dev/null; then
     echo "cluster $name exists"
   else
     echo "$KIND_CONFIG" | kind create cluster --name "$name" --image "$NODE_IMAGE" --config - --wait 120s
@@ -43,8 +43,11 @@ create() {
 # Sample workloads use a busybox image that kind preloads on every node, so they
 # work without pulling from Docker Hub (rate limits) or behind restrictive proxies.
 sample_image() {
+  # Rows without a tag (`<none>`) would give an invalid reference; callers fall
+  # back to busybox when nothing matches or crictl is unavailable.
   docker exec "$1-control-plane" crictl images 2>/dev/null \
-    | awk '/local-path-helper/ && !found {print $1":"$2; found=1}'
+    | awk '/local-path-helper/ && $2 != "<none>" && !found {print $1":"$2; found=1}' \
+    || true
   # awk reads to the end: exiting early would kill crictl with SIGPIPE, which
   # pipefail turns into a script failure (exit code 141).
 }
@@ -52,7 +55,7 @@ sample_image() {
 apply_manifest() {
   local ctx=$1 file=$2 node=${1#kind-}
   local img
-  img=$(sample_image "$node")
+  img=$(sample_image "$node") || true
   img=${img:-busybox:1.37}
   sed "s|busybox:1.37|$img|g" "$file" | kubectl --context "$ctx" apply -f -
 }
