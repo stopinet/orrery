@@ -204,6 +204,9 @@ pub struct ServiceInfo {
     pub cluster_ip: Option<String>,
     pub external: Option<String>,
     pub ports: String,
+    /// `spec.selector`: the pods this Service sends traffic to (empty when it has
+    /// none, e.g. ExternalName or manually managed endpoints).
+    pub selector: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]

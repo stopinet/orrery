@@ -1,16 +1,19 @@
 //! The resource tree of a Flux object (Argo CD style): its source, the objects it
-//! applied and, through owner references, what those objects created.
+//! applied, what those created (owner references), the pods each Service selects,
+//! and nested Kustomizations / HelmReleases that open in place.
 //!
 //! [`build`] produces nodes in pre-order with a layered left-to-right layout: a
 //! node's column is its depth and its row is the middle of its children's rows.
+//! [`causes`] walks the red paths down to what is actually broken.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::cluster::ClusterId;
 use crate::inventory::{self, EntryState};
 use crate::kind::Kind;
-use crate::object::{Object, ObjectData, ObjectKey, StatusClass};
+use crate::object::{ContainerState, Object, ObjectData, ObjectKey, StatusClass};
 use crate::store::Store;
 
 /// Children of one kind shown before the rest collapse into a group node.
@@ -19,6 +22,10 @@ pub const GROUP_AFTER: usize = 5;
 const SHOWN_WHEN_GROUPED: usize = GROUP_AFTER - 1;
 /// Levels of owner references followed below an applied object.
 const MAX_OWNER_DEPTH: usize = 3;
+/// Levels of nested Kustomizations / HelmReleases followed.
+const MAX_NESTING: usize = 4;
+/// Prefix of the `expanded` ids that open a nested Flux object.
+pub const OPEN_PREFIX: &str = "open:";
 
 /// Kinds followed through owner references.
 pub const OWNED_KINDS: [Kind; 3] = [Kind::ReplicaSet, Kind::Job, Kind::Pod];
@@ -55,6 +62,16 @@ pub enum NodeState {
     },
 }
 
+/// A Kustomization or HelmRelease inside another one, which opens in place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Nested {
+    pub open: bool,
+    /// Objects it applied (its direct children).
+    pub objects: usize,
+    /// Objects below it that need attention.
+    pub problems: usize,
+}
+
 #[derive(Clone, Debug)]
 pub struct Node {
     /// Stable id (`Kind/namespace/name`, or the parent's id and `#Kind` for a group).
@@ -76,9 +93,38 @@ pub struct Node {
     pub problem: bool,
     /// This node or something below it needs attention.
     pub problem_below: bool,
+    /// Shown instead of the object's status (e.g. a Service selecting no pods).
+    pub note: Option<String>,
+    /// Worth a look without being broken (shown in the warning colour).
+    pub warning: bool,
+    /// Reached through a Service's selector rather than ownership.
+    pub selected: bool,
+    /// Set for nested Kustomizations and HelmReleases.
+    pub nested: Option<Nested>,
 }
 
 impl Node {
+    fn new(id: String, kind: String, group: String, name: String, state: NodeState) -> Node {
+        Node {
+            id,
+            parent: None,
+            depth: 0,
+            row: 0.,
+            kind,
+            group,
+            name,
+            namespace: None,
+            key: None,
+            state,
+            problem: false,
+            problem_below: false,
+            note: None,
+            warning: false,
+            selected: false,
+            nested: None,
+        }
+    }
+
     /// Status bucket for colouring; `None` when there is nothing to say.
     pub fn class(&self) -> Option<StatusClass> {
         match &self.state {
@@ -97,30 +143,70 @@ pub struct Graph {
     pub columns: usize,
     /// Number of rows.
     pub rows: usize,
+    /// Index of the object the graph is for (1 when its source is shown).
+    pub root: usize,
 }
 
 impl Graph {
+    /// Distinct objects that need attention (a pod under both its ReplicaSet
+    /// and a Service counts once).
     pub fn problems(&self) -> usize {
-        self.nodes.iter().filter(|n| n.problem).count()
+        self.nodes
+            .iter()
+            .filter(|n| n.problem)
+            .map(|n| n.id.as_str())
+            .collect::<HashSet<_>>()
+            .len()
     }
 }
 
-/// Kinds the graph of `root` needs watched.
-pub fn watch_kinds(root: &Object) -> Vec<Kind> {
+/// How to build a graph.
+pub struct Options<'a> {
+    /// Ids of group nodes, and (with [`OPEN_PREFIX`]) nested Flux objects, the
+    /// user opened.
+    pub expanded: &'a HashSet<String>,
+    /// Open everything: no groups, nested objects open (for [`causes`]).
+    pub expand_all: bool,
+    /// Whether the cluster serves a kind (unserved kinds show as not watched,
+    /// not loading).
+    pub served: &'a dyn Fn(Kind) -> bool,
+}
+
+/// Kinds the graph of `root` needs watched, following nested Kustomizations and
+/// HelmReleases already in the store.
+pub fn watch_kinds(store: &Store, root: &Object) -> Vec<Kind> {
     let mut kinds: Vec<Kind> = OWNED_KINDS.to_vec();
-    if let ObjectData::Flux(f) = &root.data {
+    kinds.push(Kind::Service);
+    let mut seen: HashSet<ObjectKey> = HashSet::new();
+    let mut todo: Vec<Arc<Object>> = vec![Arc::new(root.clone())];
+    while let Some(o) = todo.pop() {
+        if !seen.insert(o.key.clone()) || seen.len() > 200 {
+            continue;
+        }
+        let ObjectData::Flux(f) = &o.data else {
+            continue;
+        };
         if let Some(src) = &f.source
             && let Some(k) = flux_kind(&src.kind)
         {
             kinds.push(k);
         }
-        match root.key.kind {
-            Kind::Kustomization => kinds.extend(
-                f.inventory
-                    .as_deref()
-                    .map(inventory::kinds)
-                    .unwrap_or_default(),
-            ),
+        match o.key.kind {
+            Kind::Kustomization => {
+                let inv = f.inventory.as_deref().unwrap_or_default();
+                kinds.extend(inventory::kinds(inv));
+                for e in inv {
+                    if let Some(k @ (Kind::Kustomization | Kind::HelmRelease)) = e.orrery_kind() {
+                        let key = ObjectKey::new(
+                            o.key.cluster.clone(),
+                            k,
+                            e.namespace.as_deref(),
+                            &e.name,
+                        );
+                        todo.extend(store.get(&key));
+                    }
+                }
+            }
             Kind::HelmRelease => kinds.extend(HELM_KINDS),
             _ => {}
         }
@@ -142,15 +228,31 @@ fn flux_kind(name: &str) -> Option<Kind> {
 struct Pending {
     node: Node,
     children: Vec<Pending>,
+    /// Children already sorted and grouped.
+    arranged: bool,
+}
+
+impl Pending {
+    fn leaf(node: Node) -> Pending {
+        Pending {
+            node,
+            children: Vec::new(),
+            arranged: false,
+        }
+    }
 }
 
 struct Builder<'a> {
     store: &'a Store,
     cluster: ClusterId,
-    expanded: &'a HashSet<String>,
-    served: &'a dyn Fn(Kind) -> bool,
+    opts: &'a Options<'a>,
     /// Owner uid -> owned objects.
     owned: HashMap<String, Vec<Arc<Object>>>,
+    /// Pods per namespace (for Service selectors).
+    pods: HashMap<Arc<str>, Vec<Arc<Object>>>,
+    pods_loaded: bool,
+    /// Flux objects on the current path (cycle guard: `flux-system` lists itself).
+    flux_path: RefCell<Vec<ObjectKey>>,
 }
 
 fn id_of(kind: &str, ns: Option<&str>, name: &str) -> String {
@@ -168,24 +270,28 @@ fn rank(class: Option<StatusClass>, state: &NodeState) -> u8 {
     }
 }
 
+fn count_problems(p: &[Pending]) -> usize {
+    p.iter()
+        .map(|c| usize::from(c.node.problem) + count_problems(&c.children))
+        .sum()
+}
+
 impl Builder<'_> {
     fn object_node(&self, o: &Arc<Object>) -> Node {
         let (group, kind) = o.key.kind.group_kind();
         let problem = o.status_class() == StatusClass::Problem;
-        Node {
-            id: id_of(kind, o.key.namespace.as_deref(), o.name()),
-            parent: None,
-            depth: 0,
-            row: 0.,
-            kind: kind.to_string(),
-            group: group.to_string(),
-            name: o.display_name().to_string(),
-            namespace: o.key.namespace.as_ref().map(|s| s.to_string()),
-            key: Some(o.key.clone()),
-            state: NodeState::Found(o.clone()),
-            problem,
-            problem_below: problem,
-        }
+        let mut n = Node::new(
+            id_of(kind, o.key.namespace.as_deref(), o.name()),
+            kind.to_string(),
+            group.to_string(),
+            o.display_name().to_string(),
+            NodeState::Found(o.clone()),
+        );
+        n.namespace = o.key.namespace.as_ref().map(|s| s.to_string());
+        n.key = Some(o.key.clone());
+        n.problem = problem;
+        n.problem_below = problem;
+        n
     }
 
     /// Objects created by `o` (owner references), recursively.
@@ -212,16 +318,97 @@ impl Builder<'_> {
             out.push(Pending {
                 node: self.object_node(kid),
                 children,
+                arranged: false,
             });
         }
         out
     }
 
+    /// The pods a Service selects; notes a Service that selects none.
+    fn selected_pods(&self, svc: &Object, node: &mut Node) -> Vec<Pending> {
+        let ObjectData::Service(s) = &svc.data else {
+            return Vec::new();
+        };
+        if s.selector.is_empty() || !self.pods_loaded {
+            return Vec::new();
+        }
+        let ns = svc.key.namespace.clone().unwrap_or_else(|| Arc::from(""));
+        let pods: Vec<Pending> = self
+            .pods
+            .get(&ns)
+            .into_iter()
+            .flatten()
+            .filter(|p| {
+                s.selector
+                    .iter()
+                    .all(|(k, v)| p.label(k) == Some(v.as_str()))
+            })
+            .map(|p| {
+                let mut n = self.object_node(p);
+                n.selected = true;
+                Pending::leaf(n)
+            })
+            .collect();
+        if pods.is_empty() {
+            node.note = Some("No pods selected".into());
+            node.warning = true;
+        }
+        pods
+    }
+
     fn found(&self, o: &Arc<Object>, seen: &mut HashSet<String>) -> Pending {
         seen.insert(o.uid.clone());
+        let mut node = self.object_node(o);
+        let children = match o.key.kind {
+            Kind::Service => self.selected_pods(o, &mut node),
+            Kind::Kustomization | Kind::HelmRelease => return self.nested(o, node),
+            _ => self.owned_children(o, 0, seen),
+        };
         Pending {
-            node: self.object_node(o),
-            children: self.owned_children(o, 0, seen),
+            node,
+            children,
+            arranged: false,
+        }
+    }
+
+    /// A Kustomization or HelmRelease below the root: its own tree, shown when
+    /// opened (its problems count either way).
+    fn nested(&self, o: &Arc<Object>, mut node: Node) -> Pending {
+        let path_len = self.flux_path.borrow().len();
+        if path_len > MAX_NESTING || self.flux_path.borrow().contains(&o.key) {
+            return Pending::leaf(node);
+        }
+        self.flux_path.borrow_mut().push(o.key.clone());
+        let children = self.flux_children(o);
+        let children = self.arrange(&node.id, children);
+        self.flux_path.borrow_mut().pop();
+        let open = self.opts.expand_all
+            || self
+                .opts
+                .expanded
+                .contains(&format!("{OPEN_PREFIX}{}", node.id));
+        let problems = count_problems(&children);
+        node.nested = Some(Nested {
+            open,
+            objects: children.len(),
+            problems,
+        });
+        node.problem_below = node.problem || problems > 0;
+        Pending {
+            node,
+            children: if open { children } else { Vec::new() },
+            arranged: true,
+        }
+    }
+
+    /// What a Kustomization applied or a HelmRelease installed.
+    fn flux_children(&self, o: &Object) -> Vec<Pending> {
+        match &o.data {
+            ObjectData::Flux(f) if o.key.kind == Kind::Kustomization => {
+                self.inventory_children(f.inventory.as_deref().unwrap_or_default())
+            }
+            ObjectData::Flux(_) if o.key.kind == Kind::HelmRelease => self.helm_children(o),
+            _ => self.owned_children(o, 0, &mut HashSet::new()),
         }
     }
 
@@ -237,30 +424,24 @@ impl Builder<'_> {
                     let state = match state {
                         EntryState::Missing => NodeState::Missing,
                         EntryState::Loading
-                            if r.key.as_ref().is_none_or(|k| (self.served)(k.kind)) =>
+                            if r.key.as_ref().is_none_or(|k| (self.opts.served)(k.kind)) =>
                         {
                             NodeState::Loading
                         }
                         _ => NodeState::NotWatched,
                     };
                     let missing = matches!(state, NodeState::Missing);
-                    Pending {
-                        node: Node {
-                            id: id_of(&e.kind, e.namespace.as_deref(), &e.name),
-                            parent: None,
-                            depth: 0,
-                            row: 0.,
-                            kind: e.kind,
-                            group: e.group,
-                            name: e.name,
-                            namespace: e.namespace,
-                            key: None,
-                            state,
-                            problem: missing,
-                            problem_below: missing,
-                        },
-                        children: Vec::new(),
-                    }
+                    let mut n = Node::new(
+                        id_of(&e.kind, e.namespace.as_deref(), &e.name),
+                        e.kind,
+                        e.group,
+                        e.name,
+                        state,
+                    );
+                    n.namespace = e.namespace;
+                    n.problem = missing;
+                    n.problem_below = missing;
+                    Pending::leaf(n)
                 }
             })
             .collect()
@@ -294,9 +475,12 @@ impl Builder<'_> {
     /// runs of one kind into a group node.
     fn arrange(&self, parent_id: &str, mut kids: Vec<Pending>) -> Vec<Pending> {
         for k in &mut kids {
-            let c = std::mem::take(&mut k.children);
-            k.children = self.arrange(&k.node.id, c);
-            k.node.problem_below =
+            if !k.arranged {
+                let c = std::mem::take(&mut k.children);
+                k.children = self.arrange(&k.node.id, c);
+                k.arranged = true;
+            }
+            k.node.problem_below |=
                 k.node.problem || k.children.iter().any(|c| c.node.problem_below);
         }
         kids.sort_by(|a, b| {
@@ -321,7 +505,10 @@ impl Builder<'_> {
                 run.push(iter.next().unwrap());
             }
             let group_id = format!("{parent_id}#{}", run[0].node.kind);
-            if run.len() <= GROUP_AFTER || self.expanded.contains(&group_id) {
+            if run.len() <= GROUP_AFTER
+                || self.opts.expand_all
+                || self.opts.expanded.contains(&group_id)
+            {
                 out.extend(run);
                 continue;
             }
@@ -329,26 +516,19 @@ impl Builder<'_> {
             let problems = rest.iter().filter(|p| p.node.problem_below).count();
             let (kind, group) = (run[0].node.kind.clone(), run[0].node.group.clone());
             out.extend(run);
-            out.push(Pending {
-                node: Node {
-                    id: group_id,
-                    parent: None,
-                    depth: 0,
-                    row: 0.,
-                    name: format!("{} more", rest.len()),
-                    kind,
-                    group,
-                    namespace: None,
-                    key: None,
-                    state: NodeState::Group {
-                        hidden: rest.len(),
-                        problems,
-                    },
-                    problem: problems > 0,
-                    problem_below: problems > 0,
+            let mut n = Node::new(
+                group_id,
+                kind,
+                group,
+                format!("{} more", rest.len()),
+                NodeState::Group {
+                    hidden: rest.len(),
+                    problems,
                 },
-                children: Vec::new(),
-            });
+            );
+            n.problem = problems > 0;
+            n.problem_below = problems > 0;
+            out.push(Pending::leaf(n));
         }
         // Problems surface first across kinds too: kinds with a problem lead.
         let mut kinds: Vec<(String, String, bool)> = Vec::new();
@@ -401,46 +581,48 @@ fn place(
 }
 
 /// The graph of the Flux object at `root`, or `None` when it is not in the store.
-/// `expanded` holds the ids of group nodes the user opened; `served` says whether
-/// the cluster serves a kind (unserved kinds show as not watched, not loading).
-pub fn build(
-    store: &Store,
-    root: &ObjectKey,
-    expanded: &HashSet<String>,
-    served: &dyn Fn(Kind) -> bool,
-) -> Option<Graph> {
+pub fn build(store: &Store, root: &ObjectKey, opts: &Options) -> Option<Graph> {
     let obj = store.get(root)?;
     let cluster = root.cluster.clone();
     let clusters = std::slice::from_ref(&cluster);
     let mut owned: HashMap<String, Vec<Arc<Object>>> = HashMap::new();
+    let mut pods: HashMap<Arc<str>, Vec<Arc<Object>>> = HashMap::new();
     for kind in OWNED_KINDS {
         store.for_each(clusters, kind, |o| {
             for r in &o.owners {
                 owned.entry(r.uid.clone()).or_default().push(o.clone());
             }
+            if kind == Kind::Pod {
+                let ns = o.key.namespace.clone().unwrap_or_else(|| Arc::from(""));
+                pods.entry(ns).or_default().push(o.clone());
+            }
         });
     }
+    let pods_loaded = store
+        .status(&cluster, Kind::Pod)
+        .is_some_and(|s| s.synced && s.error.is_none());
     let b = Builder {
         store,
         cluster: cluster.clone(),
-        expanded,
-        served,
+        opts,
         owned,
+        pods,
+        pods_loaded,
+        flux_path: RefCell::new(vec![obj.key.clone()]),
     };
     let mut root_node = b.object_node(&obj);
-    let children = match &obj.data {
-        ObjectData::Flux(f) if root.kind == Kind::Kustomization => {
-            b.inventory_children(f.inventory.as_deref().unwrap_or_default())
-        }
-        ObjectData::Flux(_) if root.kind == Kind::HelmRelease => b.helm_children(&obj),
-        _ => b.owned_children(&obj, 0, &mut HashSet::new()),
+    let children = match obj.key.kind {
+        Kind::Service => b.selected_pods(&obj, &mut root_node),
+        _ => b.flux_children(&obj),
     };
     let children = b.arrange(&root_node.id, children);
     root_node.problem_below = root_node.problem || children.iter().any(|c| c.node.problem_below);
     let mut tree = Pending {
         node: root_node,
         children,
+        arranged: true,
     };
+    let mut root_index = 0;
     // The source sits left of the root.
     if let ObjectData::Flux(f) = &obj.data
         && let Some(src) = &f.source
@@ -452,43 +634,185 @@ pub fn build(
         let key =
             flux_kind(&src.kind).map(|k| ObjectKey::new(cluster.clone(), k, Some(&ns), &src.name));
         let found = key.as_ref().and_then(|k| store.get(k));
-        let node = match found {
+        let mut node = match found {
             Some(o) => b.object_node(&o),
-            None => Node {
-                id: id_of(&src.kind, Some(&ns), &src.name),
-                parent: None,
-                depth: 0,
-                row: 0.,
-                kind: src.kind.clone(),
-                group: "source.toolkit.fluxcd.io".into(),
-                name: src.name.clone(),
-                namespace: Some(ns.clone()),
-                key: None,
-                state: match key {
-                    Some(k) if !served(k.kind) => NodeState::NotWatched,
+            None => {
+                let state = match key {
+                    Some(k) if !(opts.served)(k.kind) => NodeState::NotWatched,
                     Some(k) => match store.status(&cluster, k.kind) {
                         Some(s) if s.synced && s.error.is_none() => NodeState::Missing,
                         _ => NodeState::Loading,
                     },
                     None => NodeState::NotWatched,
-                },
-                problem: false,
-                problem_below: false,
-            },
+                };
+                let mut n = Node::new(
+                    id_of(&src.kind, Some(&ns), &src.name),
+                    src.kind.clone(),
+                    "source.toolkit.fluxcd.io".into(),
+                    src.name.clone(),
+                    state,
+                );
+                n.namespace = Some(ns.clone());
+                n.problem = matches!(n.state, NodeState::Missing);
+                n
+            }
         };
-        let mut node = node;
-        node.problem |= matches!(node.state, NodeState::Missing);
         node.problem_below = node.problem || tree.node.problem_below;
         tree = Pending {
             node,
             children: vec![tree],
+            arranged: true,
         };
+        root_index = 1;
     }
-    let mut g = Graph::default();
+    let mut g = Graph {
+        root: root_index,
+        ..Graph::default()
+    };
     let mut next_row = 0;
     place(tree, None, 0, &mut next_row, &mut g);
     g.rows = next_row;
     Some(g)
+}
+
+/// Something broken under a Flux object, and how it is reached.
+#[derive(Clone, Debug)]
+pub struct Cause {
+    /// Node indices from just below the root to the culprit (empty when the
+    /// root itself failed; just the source when the source is the problem).
+    pub path: Vec<usize>,
+    /// The culprit.
+    pub node: usize,
+    /// What is wrong, in one line.
+    pub detail: String,
+}
+
+/// What is actually broken in `g` (built with `expand_all`): Flux objects that
+/// failed, and otherwise the deepest unhealthy object on each red path. The root
+/// comes first, then in graph order; each object once.
+pub fn causes(g: &Graph) -> Vec<Cause> {
+    let mut has_problem_child = vec![false; g.nodes.len()];
+    for n in &g.nodes {
+        if let Some(p) = n.parent
+            && n.problem_below
+        {
+            has_problem_child[p] = true;
+        }
+    }
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut out = Vec::new();
+    for (i, n) in g.nodes.iter().enumerate() {
+        if !n.problem {
+            continue;
+        }
+        let flux = matches!(&n.state, NodeState::Found(o) if matches!(o.data, ObjectData::Flux(_)));
+        // The source is a cause whatever happens below it.
+        if !flux && has_problem_child[i] && i >= g.root {
+            continue;
+        }
+        if !seen.insert(n.id.as_str()) {
+            continue;
+        }
+        let mut path = Vec::new();
+        let mut at = Some(i);
+        while let Some(j) = at {
+            if j == g.root {
+                break;
+            }
+            path.push(j);
+            at = g.nodes[j].parent;
+            // The source is not on the way down from the root.
+            if at.is_none() {
+                break;
+            }
+        }
+        path.reverse();
+        out.push(Cause {
+            path,
+            node: i,
+            detail: detail(n),
+        });
+    }
+    // The root's own failure leads.
+    out.sort_by_key(|c| c.node != g.root);
+    out
+}
+
+/// One line on what is wrong with a node.
+fn detail(n: &Node) -> String {
+    let NodeState::Found(o) = &n.state else {
+        return match n.state {
+            NodeState::Missing => "Applied, but not found in the cluster".into(),
+            _ => "Needs attention".into(),
+        };
+    };
+    match &o.data {
+        ObjectData::Flux(f) => {
+            let reason = f.reason.clone().unwrap_or_else(|| o.status_text());
+            match &f.message {
+                Some(m) => format!("{reason}: {m}"),
+                None => reason,
+            }
+        }
+        ObjectData::Pod(p) => {
+            let mut parts = vec![p.status.to_string()];
+            if let Some(c) = p
+                .containers
+                .iter()
+                .find(|c| !c.ready && !c.init)
+                .or_else(|| p.containers.iter().find(|c| !c.ready))
+            {
+                let mut s = format!("container {}", c.name);
+                match (&c.state, &c.last_terminated) {
+                    // A crash loop's waiting message only repeats the back-off;
+                    // how the last run ended is what explains it.
+                    (ContainerState::Waiting { reason, .. }, Some((code, why)))
+                        if reason == "CrashLoopBackOff" =>
+                    {
+                        s.push_str(&format!(": last exit {code} ({why})"))
+                    }
+                    (
+                        ContainerState::Waiting {
+                            message: Some(m), ..
+                        },
+                        _,
+                    ) => s.push_str(&format!(": {m}")),
+                    (_, Some((code, why))) => s.push_str(&format!(": last exit {code} ({why})")),
+                    _ => {}
+                }
+                parts.push(s);
+            }
+            if p.restarts > 0 {
+                parts.push(format!("{} restarts", p.restarts));
+            }
+            parts.join(" · ")
+        }
+        ObjectData::Workload(w) if !matches!(o.key.kind, Kind::Job | Kind::CronJob) => {
+            format!("{} · {}/{} ready", o.status_text(), w.ready, w.desired)
+        }
+        _ => o.status_text(),
+    }
+}
+
+/// The most recent Warning event about `key`.
+pub fn latest_warning(store: &Store, key: &ObjectKey) -> Option<Arc<Object>> {
+    let kind = key.kind.kind_name();
+    let mut best: Option<Arc<Object>> = None;
+    store.for_each(std::slice::from_ref(&key.cluster), Kind::Event, |o| {
+        let Some(e) = o.event() else { return };
+        if e.warning
+            && e.involved_name == *key.name
+            && e.involved_kind == kind
+            && e.involved_namespace.as_deref() == key.namespace.as_deref()
+            && best
+                .as_ref()
+                .and_then(|b| b.event())
+                .is_none_or(|b| e.last_seen > b.last_seen)
+        {
+            best = Some(o.clone());
+        }
+    });
+    best
 }
 
 #[cfg(test)]
@@ -496,6 +820,14 @@ mod tests {
     use super::*;
     use crate::object::testutil::pod;
     use crate::object::{FluxInfo, FluxRef, InventoryEntry, OwnerRef, WorkloadInfo};
+
+    fn opts<'a>(expanded: &'a HashSet<String>, served: &'a dyn Fn(Kind) -> bool) -> Options<'a> {
+        Options {
+            expanded,
+            expand_all: false,
+            served,
+        }
+    }
 
     fn obj(c: &ClusterId, kind: Kind, ns: &str, name: &str, data: ObjectData) -> Object {
         Object {
@@ -531,13 +863,19 @@ mod tests {
     }
 
     fn kustomization(c: &ClusterId, ids: &[&str]) -> Object {
+        ks(c, "apps", Some(true), ids)
+    }
+
+    fn ks(c: &ClusterId, name: &str, ready: Option<bool>, ids: &[&str]) -> Object {
         obj(
             c,
             Kind::Kustomization,
             "flux-system",
-            "apps",
+            name,
             ObjectData::Flux(FluxInfo {
-                ready: Some(true),
+                ready,
+                reason: (ready == Some(false)).then(|| "BuildFailed".into()),
+                message: (ready == Some(false)).then(|| "kustomize build failed".into()),
                 source: Some(FluxRef {
                     kind: "GitRepository".into(),
                     namespace: None,
@@ -606,7 +944,7 @@ mod tests {
             ],
         );
 
-        let g = build(&store, &k.key, &HashSet::new(), &|_| true).unwrap();
+        let g = build(&store, &k.key, &opts(&HashSet::new(), &|_| true)).unwrap();
         let shape: Vec<(usize, &str, &str)> = g
             .nodes
             .iter()
@@ -666,7 +1004,7 @@ mod tests {
                 })
                 .collect(),
         );
-        let g = build(&store, &k.key, &HashSet::new(), &|_| true).unwrap();
+        let g = build(&store, &k.key, &opts(&HashSet::new(), &|_| true)).unwrap();
         let names: Vec<&str> = g.nodes.iter().skip(2).map(|n| n.name.as_str()).collect();
         // Missing ones first, then the group of the rest.
         assert_eq!(names, ["cm6", "cm7", "cm0", "cm1", "4 more"]);
@@ -682,14 +1020,16 @@ mod tests {
 
         // A cluster without GitRepositories: the source is not "loading" forever.
         assert!(matches!(g.nodes[0].state, NodeState::Loading));
-        let g2 = build(&store, &k.key, &HashSet::new(), &|k| {
-            k != Kind::GitRepository
-        })
+        let g2 = build(
+            &store,
+            &k.key,
+            &opts(&HashSet::new(), &|k| k != Kind::GitRepository),
+        )
         .unwrap();
         assert!(matches!(g2.nodes[0].state, NodeState::NotWatched));
 
         let expanded = HashSet::from([group.id.clone()]);
-        let g = build(&store, &k.key, &expanded, &|_| true).unwrap();
+        let g = build(&store, &k.key, &opts(&expanded, &|_| true)).unwrap();
         assert_eq!(g.nodes.len(), 2 + 8);
     }
 
@@ -738,7 +1078,7 @@ mod tests {
                 "redis",
             )],
         );
-        let g = build(&store, &hr.key, &HashSet::new(), &|_| true).unwrap();
+        let g = build(&store, &hr.key, &opts(&HashSet::new(), &|_| true)).unwrap();
         let names: Vec<(&str, &str)> = g
             .nodes
             .iter()
@@ -753,6 +1093,304 @@ mod tests {
             ]
         );
         assert_eq!(g.problems(), 0);
-        assert!(watch_kinds(&hr).contains(&Kind::StatefulSet));
+        assert!(watch_kinds(&store, &hr).contains(&Kind::StatefulSet));
+    }
+
+    fn service(c: &ClusterId, name: &str, selector: &[(&str, &str)]) -> Object {
+        obj(
+            c,
+            Kind::Service,
+            "ns",
+            name,
+            ObjectData::Service(crate::object::ServiceInfo {
+                type_: "ClusterIP".into(),
+                selector: selector
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                ..Default::default()
+            }),
+        )
+    }
+
+    /// A Deployment `web` with one ReplicaSet and pods `web-new-a` (running) and
+    /// `web-new-b` (crashing); both carry `app=web`.
+    fn web(store: &Store, c: &ClusterId) {
+        store.replace_all(
+            c,
+            Kind::Deployment,
+            vec![obj(c, Kind::Deployment, "ns", "web", workload(2, 1))],
+        );
+        store.replace_all(
+            c,
+            Kind::ReplicaSet,
+            vec![owned_by(
+                obj(c, Kind::ReplicaSet, "ns", "web-new", workload(2, 1)),
+                "Deployment",
+                "web",
+            )],
+        );
+        store.replace_all(
+            c,
+            Kind::Pod,
+            vec![
+                pod_of(c, "web-new-a", "Running", "web-new"),
+                pod_of(c, "web-new-b", "CrashLoopBackOff", "web-new"),
+            ],
+        );
+    }
+
+    #[test]
+    fn services_link_the_pods_they_select() {
+        let store = Store::new();
+        let c = ClusterId::new("a");
+        let k = kustomization(
+            &c,
+            &["ns_web__Service", "ns_typo__Service", "ns_ext__Service"],
+        );
+        store.replace_all(&c, Kind::Kustomization, vec![k.clone()]);
+        web(&store, &c);
+        store.replace_all(
+            &c,
+            Kind::Service,
+            vec![
+                service(&c, "web", &[("app", "web")]),
+                service(&c, "typo", &[("app", "wbe")]),
+                // No selector (ExternalName, manual endpoints): nothing to check.
+                service(&c, "ext", &[]),
+            ],
+        );
+        let g = build(&store, &k.key, &opts(&HashSet::new(), &|_| true)).unwrap();
+        let shape: Vec<(usize, &str, bool)> = g
+            .nodes
+            .iter()
+            .skip(2)
+            .map(|n| (n.depth, n.name.as_str(), n.selected))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (2, "web", false),
+                (3, "web-new-b", true),
+                (3, "web-new-a", true),
+                (2, "ext", false),
+                (2, "typo", false),
+            ]
+        );
+        let typo = g.nodes.iter().find(|n| n.name == "typo").unwrap();
+        assert_eq!(typo.note.as_deref(), Some("No pods selected"));
+        assert!(typo.warning && !typo.problem);
+        let ext = g.nodes.iter().find(|n| n.name == "ext").unwrap();
+        assert!(ext.note.is_none() && !ext.warning);
+        // The Service leads to the crashing pod.
+        assert!(g.nodes[2].problem_below);
+        assert_eq!(g.problems(), 1);
+    }
+
+    #[test]
+    fn a_pod_under_its_replicaset_and_a_service_counts_once() {
+        let store = Store::new();
+        let c = ClusterId::new("a");
+        let k = kustomization(&c, &["ns_web_apps_Deployment", "ns_web__Service"]);
+        store.replace_all(&c, Kind::Kustomization, vec![k.clone()]);
+        web(&store, &c);
+        store.replace_all(
+            &c,
+            Kind::Service,
+            vec![service(&c, "web", &[("app", "web")])],
+        );
+        let g = build(&store, &k.key, &opts(&HashSet::new(), &|_| true)).unwrap();
+        let crashing = g.nodes.iter().filter(|n| n.name == "web-new-b").count();
+        assert_eq!((crashing, g.problems()), (2, 1));
+        let all = Options {
+            expanded: &HashSet::new(),
+            expand_all: true,
+            served: &|_| true,
+        };
+        let causes = causes(&build(&store, &k.key, &all).unwrap());
+        assert_eq!(causes.len(), 1);
+    }
+
+    #[test]
+    fn nested_flux_objects_open_in_place() {
+        let store = Store::new();
+        let c = ClusterId::new("a");
+        // Like a Flux bootstrap: flux-system lists itself and the apps Kustomization.
+        let root = ks(
+            &c,
+            "flux-system",
+            Some(true),
+            &[
+                "flux-system_flux-system_kustomize.toolkit.fluxcd.io_Kustomization",
+                "flux-system_apps_kustomize.toolkit.fluxcd.io_Kustomization",
+            ],
+        );
+        let apps = ks(
+            &c,
+            "apps",
+            Some(false),
+            &["ns_web_apps_Deployment", "ns_gone__ConfigMap"],
+        );
+        store.replace_all(&c, Kind::Kustomization, vec![root.clone(), apps]);
+        store.replace_all(&c, Kind::ConfigMap, vec![]);
+        web(&store, &c);
+
+        let g = build(&store, &root.key, &opts(&HashSet::new(), &|_| true)).unwrap();
+        let names: Vec<&str> = g.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["fleet", "flux-system", "apps", "flux-system"]);
+        // apps is closed but says what is below it.
+        let apps = &g.nodes[2];
+        assert_eq!(
+            apps.nested,
+            Some(Nested {
+                open: false,
+                objects: 2,
+                // The missing ConfigMap and the crashing pod.
+                problems: 2
+            })
+        );
+        assert!(apps.problem_below);
+        // flux-system listing itself does not recurse.
+        assert!(g.nodes[3].nested.is_none());
+
+        let open = HashSet::from([format!("{OPEN_PREFIX}{}", apps.id)]);
+        let g = build(&store, &root.key, &opts(&open, &|_| true)).unwrap();
+        let names: Vec<(usize, &str)> =
+            g.nodes.iter().map(|n| (n.depth, n.name.as_str())).collect();
+        assert_eq!(
+            names,
+            [
+                (0, "fleet"),
+                (1, "flux-system"),
+                (2, "apps"),
+                (3, "gone"),
+                (3, "web"),
+                (4, "web-new"),
+                (5, "web-new-b"),
+                (5, "web-new-a"),
+                (2, "flux-system"),
+            ]
+        );
+        assert!(g.nodes[2].nested.unwrap().open);
+        // Watches follow the nesting.
+        let kinds = watch_kinds(&store, store.get(&root.key).as_deref().unwrap());
+        assert!(kinds.contains(&Kind::Deployment) && kinds.contains(&Kind::ConfigMap));
+    }
+
+    #[test]
+    fn causes_follow_red_paths_to_the_culprits() {
+        let store = Store::new();
+        let c = ClusterId::new("a");
+        let root = ks(
+            &c,
+            "flux-system",
+            Some(false),
+            &["flux-system_apps_kustomize.toolkit.fluxcd.io_Kustomization"],
+        );
+        let apps = ks(
+            &c,
+            "apps",
+            Some(false),
+            &["ns_web_apps_Deployment", "ns_gone__ConfigMap"],
+        );
+        store.replace_all(&c, Kind::Kustomization, vec![root.clone(), apps]);
+        store.replace_all(&c, Kind::ConfigMap, vec![]);
+        store.replace_all(&c, Kind::GitRepository, vec![]);
+        web(&store, &c);
+        let all = Options {
+            expanded: &HashSet::new(),
+            expand_all: true,
+            served: &|_| true,
+        };
+        let g = build(&store, &root.key, &all).unwrap();
+        let cs = causes(&g);
+        let found: Vec<(Vec<&str>, &str, &str)> = cs
+            .iter()
+            .map(|c| {
+                (
+                    c.path.iter().map(|&i| g.nodes[i].name.as_str()).collect(),
+                    g.nodes[c.node].name.as_str(),
+                    c.detail.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                // The root's own failure first.
+                (vec![], "flux-system", "BuildFailed: kustomize build failed"),
+                // The missing source.
+                (
+                    vec!["fleet"],
+                    "fleet",
+                    "Applied, but not found in the cluster"
+                ),
+                // A failed nested Flux object, even with broken things below it.
+                (vec!["apps"], "apps", "BuildFailed: kustomize build failed"),
+                (
+                    vec!["apps", "gone"],
+                    "gone",
+                    "Applied, but not found in the cluster"
+                ),
+                // Not the Deployment or ReplicaSet: the pod that breaks them.
+                (
+                    vec!["apps", "web", "web-new", "web-new-b"],
+                    "web-new-b",
+                    "CrashLoopBackOff"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn crash_loops_explain_themselves_by_the_last_exit() {
+        use crate::object::{ContainerInfo, Resources};
+        let c = ClusterId::new("a");
+        let container = |state: ContainerState| ContainerInfo {
+            name: "api".into(),
+            image: "api:1".into(),
+            init: false,
+            ready: false,
+            restarts: 4,
+            state,
+            last_terminated: Some((1, "Error".into())),
+            requests: Resources::default(),
+            limits: Resources::default(),
+        };
+        let mut p = pod(c.as_str(), "ns", "api-x", "CrashLoopBackOff");
+        let node = |p: &Object| {
+            let mut n = Node::new(
+                String::new(),
+                "Pod".into(),
+                String::new(),
+                "api-x".into(),
+                NodeState::Found(Arc::new(p.clone())),
+            );
+            n.problem = true;
+            n
+        };
+        if let ObjectData::Pod(info) = &mut p.data {
+            info.restarts = 4;
+            info.containers = vec![container(ContainerState::Waiting {
+                reason: "CrashLoopBackOff".into(),
+                message: Some("back-off 2m40s restarting failed container".into()),
+            })];
+        }
+        assert_eq!(
+            detail(&node(&p)),
+            "CrashLoopBackOff · container api: last exit 1 (Error) · 4 restarts"
+        );
+        // Other waiting reasons carry the useful message.
+        if let ObjectData::Pod(info) = &mut p.data {
+            info.status = Arc::from("ImagePullBackOff");
+            info.containers = vec![container(ContainerState::Waiting {
+                reason: "ImagePullBackOff".into(),
+                message: Some("pull access denied for api:1".into()),
+            })];
+        }
+        assert_eq!(
+            detail(&node(&p)),
+            "ImagePullBackOff · container api: pull access denied for api:1 · 4 restarts"
+        );
     }
 }

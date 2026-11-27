@@ -15,7 +15,9 @@ view across clusters.
 | ![Pod summary](docs/screenshots/pod-summary.png) | ![Read-only YAML](docs/screenshots/yaml.png) |
 | ![Custom resources with CRD printer columns](docs/screenshots/custom-resources.png) | ![Flux Kustomization detail](docs/screenshots/flux-detail.png) |
 
-![Flux resource graph](docs/screenshots/flux-graph.png)
+| | |
+| --- | --- |
+| ![Flux resource graph](docs/screenshots/flux-graph.png) | ![Why a Flux object is not ready](docs/screenshots/flux-causes.png) |
 
 ## What's in v0.1
 
@@ -53,10 +55,18 @@ view across clusters.
   Kustomization or HelmRelease (*Managed by*).
 - **Flux graph**: a *Graph* tab on Kustomizations and HelmReleases draws the source,
   the object, what it applied (inventory, or helm-controller's labels for a
-  HelmRelease) and what those own (ReplicaSets, Jobs, Pods) as a left-to-right tree.
-  Live status on every node, red edges along the path to anything unhealthy, long
-  runs of one kind collapsed into a "N more" node; drag to pan, Ctrl/⌘ + scroll or
-  pinch to zoom, click a node to open it.
+  HelmRelease), what those own (ReplicaSets, Jobs, Pods) and the pods each Service
+  selects (blue edges; a Service selecting none is flagged) as a left-to-right tree.
+  Nested Kustomizations and HelmReleases open in place (+N), with their problems
+  counted while closed. Live status on every node, red edges along the path to
+  anything unhealthy, long runs of one kind collapsed into a "N more" node; drag to
+  pan, Ctrl/⌘ + scroll or pinch to zoom, click a node to open it. Tab, zoom, pan and
+  opened nodes are remembered when you go back.
+- **Why it's not ready**: a Kustomization or HelmRelease with something broken below
+  it lists the causes on its Summary: failed Flux objects and otherwise the deepest
+  unhealthy object on each red path (the crashing pod, not the Deployment above
+  it), each with the way down to it, what is wrong (a crash loop's last exit code,
+  an image pull error, a missing applied object) and its latest Warning event.
 - **CPU and memory bars** from metrics.k8s.io (polled every 15 s while pods or nodes
   are visible): usage with a request tick and a limit tick; blue, yellow above the
   request or at 80 % of the limit, red at 90 % of the limit; exact numbers on hover;

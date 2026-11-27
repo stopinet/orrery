@@ -28,6 +28,8 @@ const MIN_ZOOM: f32 = 0.25;
 const MAX_ZOOM: f32 = 2.;
 /// Healthy edges.
 const EDGE: u32 = 0x3A4452;
+/// Service → selected pod edges.
+const SELECT_EDGE: u32 = 0x3E5F86;
 
 /// Pan, zoom and expanded groups, remembered per object so that going back
 /// to a graph shows it as it was left.
@@ -80,16 +82,6 @@ impl GraphPanel {
         }
     }
 
-    /// Kinds this graph needs watched (called by the detail page's `touch`).
-    pub fn watch_kinds(&self, cx: &App) -> Vec<Kind> {
-        self.state
-            .read(cx)
-            .store
-            .get(&self.key)
-            .map(|o| graph::watch_kinds(&o))
-            .unwrap_or_default()
-    }
-
     fn set_zoom(&mut self, zoom: f32, around: Point<Pixels>) {
         let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         let ratio = zoom / self.view.zoom;
@@ -124,6 +116,7 @@ impl GraphPanel {
         let z = self.view.zoom;
         let (x, y) = position(n);
         let tone = match (&n.state, n.class()) {
+            _ if n.warning && !n.problem => Tone::Warning,
             // Services report their type and metadata-only kinds nothing at all.
             (NodeState::Found(o), _)
                 if o.key.kind == Kind::Service || o.status_text().is_empty() =>
@@ -134,6 +127,7 @@ impl GraphPanel {
             _ => Tone::Muted,
         };
         let status: String = match &n.state {
+            _ if n.note.is_some() => n.note.clone().unwrap_or_default(),
             NodeState::Found(o) => {
                 let t = o.status_text();
                 if o.key.kind == Kind::Service {
@@ -179,6 +173,42 @@ impl GraphPanel {
         let clickable = (n.key.is_some() && !is_root) || is_group;
         let key = n.key.clone();
         let group_id = is_group.then(|| n.id.clone());
+        // Nested Kustomizations / HelmReleases open in place from a strip on the right.
+        let toggle = n.nested.filter(|n| n.objects > 0).map(|nested| {
+            let open_id = format!("{}{}", graph::OPEN_PREFIX, n.id);
+            let (label, color) = if nested.open {
+                ("−".to_string(), c(MUTED))
+            } else if nested.problems > 0 {
+                (format!("+{}", nested.objects), c(DANGER_TEXT))
+            } else {
+                (format!("+{}", nested.objects), c(LINK))
+            };
+            div()
+                .id(("graph-toggle", i))
+                .w(px(34. * z))
+                .h_full()
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_l_1()
+                .border_color(c(BORDER))
+                .text_size(px(11.5 * z))
+                .text_color(color)
+                .cursor_pointer()
+                .hover(|s| s.bg(c(ACTIVE_ITEM_BG)))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if this.dragged {
+                        return;
+                    }
+                    if !this.view.expanded.remove(&open_id) {
+                        this.view.expanded.insert(open_id.clone());
+                    }
+                    cx.notify();
+                }))
+        });
         div()
             .id(("graph-node", i))
             .absolute()
@@ -258,6 +288,7 @@ impl GraphPanel {
                             .child(name),
                     ),
             )
+            .children(toggle)
             .into_any_element()
     }
 }
@@ -280,7 +311,15 @@ impl Render for GraphPanel {
         let store = state.store.clone();
         let info = state.clusters.iter().find(|c| c.id == self.key.cluster);
         let served = |k: Kind| info.and_then(|c| c.serves(k)) != Some(false);
-        let built = graph::build(&store, &self.key, &self.view.expanded, &served);
+        let built = graph::build(
+            &store,
+            &self.key,
+            &graph::Options {
+                expanded: &self.view.expanded,
+                expand_all: false,
+                served: &served,
+            },
+        );
         let Some(g) = built else {
             return div()
                 .size_full()
@@ -300,7 +339,7 @@ impl Render for GraphPanel {
         let pan = self.view.pan;
 
         // Edges: parent's right edge to child's left edge, problem paths in red.
-        let edges: Vec<(Point<f32>, Point<f32>, bool)> = g
+        let edges: Vec<(Point<f32>, Point<f32>, bool, bool)> = g
             .nodes
             .iter()
             .filter_map(|n| {
@@ -311,6 +350,7 @@ impl Render for GraphPanel {
                     point(px_ + NODE_W, py + NODE_H / 2.),
                     point(cx_, cy + NODE_H / 2.),
                     n.problem_below,
+                    n.selected,
                 ))
             })
             .collect();
@@ -332,7 +372,7 @@ impl Render for GraphPanel {
                 };
                 // Healthy edges first so problem edges draw on top.
                 for problem in [false, true] {
-                    for (from, to, bad) in &edges {
+                    for (from, to, bad, selected) in &edges {
                         if *bad != problem {
                             continue;
                         }
@@ -342,7 +382,12 @@ impl Render for GraphPanel {
                         path.move_to(at(*from));
                         path.cubic_bezier_to(at(*to), at(point(mid, from.y)), at(point(mid, to.y)));
                         if let Ok(path) = path.build() {
-                            window.paint_path(path, c(if problem { DANGER } else { EDGE }));
+                            let color = match (problem, selected) {
+                                (true, _) => DANGER,
+                                (false, true) => SELECT_EDGE,
+                                (false, false) => EDGE,
+                            };
+                            window.paint_path(path, c(color));
                         }
                     }
                 }
@@ -490,7 +535,10 @@ impl Render for GraphPanel {
                     .bg(c(TABLE))
                     .text_size(px(11.5))
                     .text_color(c(FAINT))
-                    .child("Drag to pan · Ctrl + scroll to zoom · click a node to open it"),
+                    .child(
+                        "Drag to pan · Ctrl + scroll to zoom · click a node to open it, \
+                         + to open a nested one · blue lines: pods a Service selects",
+                    ),
             )
             .into_any_element()
     }

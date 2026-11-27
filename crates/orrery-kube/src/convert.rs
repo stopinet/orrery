@@ -583,6 +583,10 @@ pub fn service(cluster: &ClusterId, s: &Service) -> Object {
         cluster_ip: spec.and_then(|s| s.cluster_ip.clone()),
         external,
         ports,
+        selector: spec
+            .and_then(|s| s.selector.as_ref())
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default(),
     };
     base(
         cluster,
@@ -829,6 +833,34 @@ mod tests {
         };
         assert_eq!(&*pod(&cid(), &mk(true)).pod().unwrap().status, "Running");
         assert_eq!(&*pod(&cid(), &mk(false)).pod().unwrap().status, "Init:0/1");
+    }
+
+    #[test]
+    fn service_selector() {
+        let s: Service = serde_json::from_value(json!({
+            "metadata": {"name": "web", "namespace": "default"},
+            "spec": {"selector": {"tier": "front", "app": "web"}, "ports": [{"port": 80}]}
+        }))
+        .unwrap();
+        let ObjectData::Service(info) = service(&cid(), &s).data else {
+            panic!("not a service");
+        };
+        assert_eq!(
+            info.selector,
+            [
+                ("app".into(), "web".into()),
+                ("tier".into(), "front".into())
+            ]
+        );
+        let s: Service = serde_json::from_value(json!({
+            "metadata": {"name": "ext", "namespace": "default"},
+            "spec": {"type": "ExternalName", "externalName": "example.com"}
+        }))
+        .unwrap();
+        let ObjectData::Service(info) = service(&cid(), &s).data else {
+            panic!("not a service");
+        };
+        assert!(info.selector.is_empty());
     }
 
     #[test]

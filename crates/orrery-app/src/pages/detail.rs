@@ -116,10 +116,11 @@ impl DetailPage {
                     .watch(std::slice::from_ref(&self.key.cluster), &kinds);
             }
         }
-        if self.tab == Tab::Graph
-            && let Some(g) = &self.graph
+        // The graph and the "why it is not ready" card follow everything below.
+        if matches!(self.key.kind, Kind::Kustomization | Kind::HelmRelease)
+            && let Some(o) = s.store.get(&self.key)
         {
-            let kinds = g.read(cx).watch_kinds(cx);
+            let kinds = orrery_core::graph::watch_kinds(&s.store, &o);
             s.manager
                 .watch(std::slice::from_ref(&self.key.cluster), &kinds);
         }
@@ -556,6 +557,141 @@ impl DetailPage {
             info = info.child(kv("Conditions", rows));
         }
         info
+    }
+
+    /// For a Kustomization or HelmRelease: what is actually broken below it,
+    /// each with the way down to it and its latest warning event.
+    fn render_causes(&self, cx: &mut Context<Self>) -> Option<Div> {
+        use orrery_core::graph::{self, NodeState};
+        const LIMIT: usize = 6;
+        if !matches!(self.key.kind, Kind::Kustomization | Kind::HelmRelease) {
+            return None;
+        }
+        let (g, causes, warnings) = {
+            let state = self.state.read(cx);
+            let store = state.store.clone();
+            let info = state.clusters.iter().find(|c| c.id == self.key.cluster);
+            let served = |k: Kind| info.and_then(|c| c.serves(k)) != Some(false);
+            let expanded = std::collections::HashSet::new();
+            let g = graph::build(
+                &store,
+                &self.key,
+                &graph::Options {
+                    expanded: &expanded,
+                    expand_all: true,
+                    served: &served,
+                },
+            )?;
+            let causes = graph::causes(&g);
+            let warnings: Vec<Option<Arc<Object>>> = causes
+                .iter()
+                .take(LIMIT)
+                .map(|c| {
+                    g.nodes[c.node]
+                        .key
+                        .as_ref()
+                        .and_then(|k| graph::latest_warning(&store, k))
+                })
+                .collect();
+            (g, causes, warnings)
+        };
+        if causes.is_empty() {
+            return None;
+        }
+        let now = now_unix();
+        let title = if g.nodes[g.root].problem {
+            "Why it's not ready"
+        } else {
+            "Needs attention"
+        };
+        let header = h_flex()
+            .gap(px(8.))
+            .items_center()
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(tone_pill(
+                if causes.len() == 1 {
+                    "1 cause".to_string()
+                } else {
+                    format!("{} causes", causes.len())
+                },
+                Tone::Danger,
+            ))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("causes-graph")
+                    .text_size(px(12.5))
+                    .text_color(c(LINK))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(c(0xB2C8E3)))
+                    .child("Show in graph")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.set_tab(Tab::Graph, window, cx)),
+                    ),
+            );
+        let mut list = v_flex().gap(px(12.));
+        for (i, (cause, warning)) in causes.iter().zip(&warnings).enumerate() {
+            let culprit = &g.nodes[cause.node];
+            // The way down: Deployment web › ReplicaSet web-7f… › Pod web-7f…-x.
+            let mut trail = h_flex().flex_wrap().gap(px(6.)).items_center();
+            if cause.path.is_empty() {
+                trail = trail.child(
+                    div()
+                        .text_color(c(TEXT_SOFT))
+                        .child(format!("This {}", culprit.kind)),
+                );
+            }
+            for (j, &n) in cause.path.iter().enumerate() {
+                let node = &g.nodes[n];
+                if j > 0 {
+                    trail = trail.child(div().text_color(c(FAINT)).child("›"));
+                }
+                let label = format!("{} {}", node.kind, node.name);
+                let last = j + 1 == cause.path.len();
+                let el = match (&node.key, &node.state) {
+                    (Some(key), NodeState::Found(_)) => {
+                        self.link(format!("cause-{i}-{j}"), label, key.clone(), cx)
+                    }
+                    _ => div().child(label).into_any_element(),
+                };
+                trail = trail.child(
+                    div()
+                        .font_family(MONO_FONT)
+                        .text_size(px(12.))
+                        .when(last, |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .child(el),
+                );
+            }
+            let mut row = v_flex().gap(px(3.)).child(trail).child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(c(DANGER_TEXT))
+                    .child(cause.detail.clone()),
+            );
+            if let Some(ev) = warning.as_ref().and_then(|w| w.event().cloned()) {
+                row = row.child(div().text_size(px(12.)).text_color(c(MUTED)).child(format!(
+                    "{} · {}: {}",
+                    ev.reason,
+                    ago(ev.last_seen, now),
+                    ev.message
+                )));
+            }
+            list = list.child(row);
+        }
+        if causes.len() > LIMIT {
+            list = list.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(c(MUTED))
+                    .child(format!("… and {} more (see Graph)", causes.len() - LIMIT)),
+            );
+        }
+        Some(card().border_color(c(DANGER_BG)).child(header).child(list))
     }
 
     /// The objects a Kustomization applied, unhealthy and missing ones first.
@@ -1057,6 +1193,9 @@ impl DetailPage {
                 }
                 if let Some(managed) = self.flux_manager_link(o, cx) {
                     info = info.child(kv("Managed by", managed));
+                }
+                if !compact && let Some(causes) = self.render_causes(cx) {
+                    col = col.child(causes);
                 }
                 col = col.child(info);
                 if let ObjectData::Flux(f) = &o.data
