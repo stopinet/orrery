@@ -33,7 +33,7 @@ containerdConfigPatches:
 
 create() {
   local name=$1
-  if kind get clusters 2>/dev/null | grep -qx "$name"; then
+  if kind get clusters 2>/dev/null | grep -x "$name" >/dev/null; then
     echo "cluster $name exists"
   else
     echo "$KIND_CONFIG" | kind create cluster --name "$name" --image "$NODE_IMAGE" --config - --wait 120s
@@ -44,7 +44,9 @@ create() {
 # work without pulling from Docker Hub (rate limits) or behind restrictive proxies.
 sample_image() {
   docker exec "$1-control-plane" crictl images 2>/dev/null \
-    | awk '/local-path-helper/ {print $1":"$2; exit}'
+    | awk '/local-path-helper/ && !found {print $1":"$2; found=1}'
+  # awk reads to the end: exiting early would kill crictl with SIGPIPE, which
+  # pipefail turns into a script failure (exit code 141).
 }
 
 apply_manifest() {
