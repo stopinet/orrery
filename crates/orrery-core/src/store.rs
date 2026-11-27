@@ -505,6 +505,47 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_writes_get_distinct_revisions() {
+        // Two writers used to read the same "next" revision before either
+        // bumped the counter, so a bucket could keep its revision across a write.
+        let store = Arc::new(Store::new());
+        let revs: Vec<u64> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| s.spawn(|| (0..2000).map(|_| store.next_rev()).collect::<Vec<_>>()))
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        });
+        let unique: std::collections::HashSet<u64> = revs.iter().copied().collect();
+        assert_eq!(unique.len(), revs.len());
+    }
+
+    #[test]
+    fn every_write_changes_the_fingerprint_and_publishes_the_latest_revision() {
+        let store = Arc::new(Store::new());
+        let a = ClusterId::new("a");
+        let rx = store.subscribe();
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let (store, a) = (&store, &a);
+                s.spawn(move || {
+                    for i in 0..500 {
+                        let before = store.fingerprint(std::slice::from_ref(a), Kind::Pod, false);
+                        store.upsert(pod("a", "ns", &format!("p{t}-{i}"), "Running"));
+                        let after = store.fingerprint(std::slice::from_ref(a), Kind::Pod, false);
+                        assert_ne!(before, after);
+                    }
+                });
+            }
+        });
+        assert_eq!(store.count(&a, Kind::Pod), 2000);
+        // Out-of-order publishes never move the channel backwards.
+        assert_eq!(*rx.borrow(), store.revision());
+    }
+
+    #[test]
     fn upsert_replaces_same_key() {
         let store = Store::new();
         store.upsert(pod("a", "ns", "p", "Pending"));

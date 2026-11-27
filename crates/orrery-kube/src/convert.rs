@@ -716,7 +716,16 @@ pub fn flux(cluster: &ClusterId, kind: Kind, o: &DynamicObject) -> Object {
         reference,
         inventory: at(&["status", "inventory", "entries"])
             .and_then(|e| e.as_array())
-            .map(Vec::len),
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|e| {
+                        let id = e.get("id")?.as_str()?;
+                        let v = e.get("v").and_then(|v| v.as_str()).unwrap_or("");
+                        orrery_core::object::InventoryEntry::parse(id, v)
+                    })
+                    .collect()
+            }),
         chart_version: at(&["status", "history"])
             .and_then(|h| h.as_array())
             .and_then(|h| h.first())
@@ -876,7 +885,7 @@ mod tests {
                      "sourceRef": {"kind": "GitRepository", "name": "fleet"},
                      "dependsOn": [{"name": "infra"}]},
             "status": {"lastAppliedRevision": "main@sha1:abc", "lastAttemptedRevision": "main@sha1:def",
-                       "inventory": {"entries": [{"id": "a"}, {"id": "b"}]},
+                       "inventory": {"entries": [{"id": "payments_web_apps_Deployment", "v": "v1"}, {"id": "_viewer_rbac.authorization.k8s.io_ClusterRole", "v": "v1"}, {"id": "bogus"}]},
                        "conditions": [{"type": "Ready", "status": "True", "reason": "ReconciliationSucceeded",
                                        "lastTransitionTime": "2026-01-01T00:00:00Z"}]}
         }))
@@ -895,7 +904,11 @@ mod tests {
         );
         assert_eq!(f.depends_on[0].kind, "Kustomization");
         assert_eq!(f.path.as_deref(), Some("./apps/prod"));
-        assert_eq!(f.inventory, Some(2));
+        let inv = f.inventory.as_ref().unwrap();
+        assert_eq!(inv.len(), 2);
+        assert_eq!(inv[0].orrery_kind(), Some(Kind::Deployment));
+        assert_eq!(inv[1].namespace, None);
+        assert_eq!(inv[1].orrery_kind(), Some(Kind::ClusterRole));
         assert_eq!(f.attempted_revision.as_deref(), Some("main@sha1:def"));
         assert_eq!(f.conditions[0].since, Some(1_767_225_600));
 

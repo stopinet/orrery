@@ -9,6 +9,7 @@ pub mod custom;
 pub mod gauge;
 pub mod generic;
 pub mod health;
+pub mod inventory;
 pub mod jsonpath;
 pub mod kind;
 pub mod logs;

@@ -651,6 +651,21 @@ impl Kind {
         }
     }
 
+    /// The kind serving `group`/`kind` objects: built-in kinds first, then
+    /// registered custom resources. Helm releases are Secrets, so a Secret
+    /// reference resolves to [`Kind::Secret`].
+    pub fn from_group_kind(group: &str, kind: &str) -> Option<Kind> {
+        Kind::ALL
+            .iter()
+            .copied()
+            .filter(|k| *k != Kind::HelmChartRelease)
+            .find(|k| {
+                let m = k.meta();
+                m.group == group && m.kind == kind
+            })
+            .or_else(|| crate::custom::lookup(group, kind))
+    }
+
     /// API group and the Kubernetes kind name.
     pub fn group_kind(self) -> (&'static str, &'static str) {
         let m = self.meta();

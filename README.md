@@ -45,8 +45,10 @@ view across clusters.
   *Custom Resources*; a group opens a table per kind with the CRD's printer columns
   (`additionalPrinterColumns`, JSONPath subset) and a status from the `Ready` condition.
 - **Flux detail views**: source (linked), path or chart, interval, applied and last
-  attempted revision, applied object count, dependencies and every condition; objects
-  applied by Flux link back to their Kustomization or HelmRelease (*Managed by*).
+  attempted revision, dependencies and every condition. A Kustomization lists the
+  objects it applied with their live status (unhealthy and missing ones first, each
+  linked to its detail page); objects applied by Flux link back to their
+  Kustomization or HelmRelease (*Managed by*).
 - **CPU and memory bars** from metrics.k8s.io (polled every 15 s while pods or nodes
   are visible): usage with a request tick and a limit tick; blue, yellow above the
   request or at 80 % of the limit, red at 90 % of the limit; exact numbers on hover;

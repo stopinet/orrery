@@ -231,6 +231,52 @@ pub struct FluxRef {
     pub name: String,
 }
 
+/// One object in a Kustomization's inventory.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct InventoryEntry {
+    /// `None` for cluster-scoped objects.
+    pub namespace: Option<String>,
+    pub name: String,
+    /// API group (empty for the core group).
+    pub group: String,
+    pub kind: String,
+    pub version: String,
+}
+
+impl InventoryEntry {
+    /// Parses an inventory id, `<namespace>_<name>_<group>_<kind>` (Flux's
+    /// object-metadata id; namespace and group may be empty).
+    pub fn parse(id: &str, version: &str) -> Option<InventoryEntry> {
+        let (namespace, rest) = id.split_once('_')?;
+        let (rest, kind) = rest.rsplit_once('_')?;
+        let (name, group) = rest.rsplit_once('_')?;
+        if name.is_empty() || kind.is_empty() {
+            return None;
+        }
+        Some(InventoryEntry {
+            namespace: (!namespace.is_empty()).then(|| namespace.to_string()),
+            name: name.to_string(),
+            group: group.to_string(),
+            kind: kind.to_string(),
+            version: version.to_string(),
+        })
+    }
+
+    /// The Orrery kind of this entry, when it is one Orrery knows.
+    pub fn orrery_kind(&self) -> Option<Kind> {
+        Kind::from_group_kind(&self.group, &self.kind)
+    }
+
+    /// `apps/Deployment`, or `Service` for the core group.
+    pub fn group_kind(&self) -> String {
+        if self.group.is_empty() {
+            self.kind.clone()
+        } else {
+            format!("{}/{}", self.group, self.kind)
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct FluxInfo {
     pub ready: Option<bool>,
@@ -253,8 +299,8 @@ pub struct FluxInfo {
     pub url: Option<String>,
     /// Git branch / tag / semver, OCI tag.
     pub reference: Option<String>,
-    /// Number of objects a Kustomization applied.
-    pub inventory: Option<usize>,
+    /// Objects a Kustomization applied (`status.inventory`).
+    pub inventory: Option<Vec<InventoryEntry>>,
     /// HelmRelease: installed chart version and its Helm release revision.
     pub chart_version: Option<String>,
 }

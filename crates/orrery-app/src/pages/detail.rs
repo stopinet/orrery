@@ -97,6 +97,17 @@ impl DetailPage {
             s.manager
                 .watch(std::slice::from_ref(&self.key.cluster), &[Kind::Pod]);
         }
+        // A Kustomization shows the status of everything it applied.
+        if let Some(o) = s.store.get(&self.key)
+            && let ObjectData::Flux(f) = &o.data
+            && let Some(inv) = &f.inventory
+        {
+            let kinds = orrery_core::inventory::kinds(inv);
+            if !kinds.is_empty() {
+                s.manager
+                    .watch(std::slice::from_ref(&self.key.cluster), &kinds);
+            }
+        }
     }
 
     fn ensure_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -464,12 +475,6 @@ impl DetailPage {
                 mono_v(r.clone()).text_color(c(WARNING)).into_any_element(),
             );
         }
-        if let Some(n) = f.inventory {
-            field(
-                "Applied objects",
-                div().child(n.to_string()).into_any_element(),
-            );
-        }
         info = info.child(h_flex().flex_wrap().gap(px(12.)).children(fields));
         if !f.depends_on.is_empty() {
             let mut deps = h_flex().flex_wrap().gap(px(12.));
@@ -528,6 +533,154 @@ impl DetailPage {
             info = info.child(kv("Conditions", rows));
         }
         info
+    }
+
+    /// The objects a Kustomization applied, unhealthy and missing ones first.
+    fn render_inventory(
+        &self,
+        o: &Object,
+        inv: &[orrery_core::object::InventoryEntry],
+        cx: &mut Context<Self>,
+    ) -> Div {
+        use orrery_core::inventory::EntryState;
+        const LIMIT: usize = 100;
+        let store = self.state.read(cx).store.clone();
+        let rows = orrery_core::inventory::rows(&store, &o.key.cluster, inv);
+        let unhealthy = rows.iter().filter(|r| r.unhealthy()).count();
+        let header = h_flex()
+            .gap(px(8.))
+            .items_center()
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Applied objects"),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(c(MUTED))
+                    .child(format!("{}", rows.len())),
+            )
+            .when(unhealthy > 0, |d| {
+                d.child(tone_pill(
+                    format!("{unhealthy} need attention"),
+                    Tone::Danger,
+                ))
+            });
+        let cell = |w: f32| div().w(px(w)).flex_none().min_w_0();
+        let mut table = v_flex().child(
+            h_flex()
+                .py(px(6.))
+                .gap(px(12.))
+                .border_b_1()
+                .border_color(c(BORDER))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c(LABEL))
+                .child(cell(190.).child("Kind"))
+                .child(div().flex_1().min_w_0().child("Name"))
+                .child(cell(190.).child("Status")),
+        );
+        if rows.is_empty() {
+            table = table.child(
+                div()
+                    .py(px(8.))
+                    .text_size(px(12.5))
+                    .text_color(c(MUTED))
+                    .child("Nothing applied yet."),
+            );
+        }
+        for (i, r) in rows.iter().take(LIMIT).enumerate() {
+            let e = &r.entry;
+            let label = match &e.namespace {
+                Some(ns) => format!("{ns}/{}", e.name),
+                None => e.name.clone(),
+            };
+            let name: AnyElement = match (&r.key, &r.state) {
+                (Some(key), EntryState::Found(_)) => {
+                    self.link(format!("inv-{i}"), label, key.clone(), cx)
+                }
+                _ => div().child(label).into_any_element(),
+            };
+            let status: AnyElement = match &r.state {
+                EntryState::Found(obj) => {
+                    let text = obj.status_text();
+                    // Services report their type, not a health state.
+                    let tone = if obj.key.kind == Kind::Service {
+                        Tone::Neutral
+                    } else {
+                        class_tone(obj.status_class())
+                    };
+                    if text.is_empty() {
+                        tone_pill("Present", Tone::Neutral).into_any_element()
+                    } else {
+                        tone_pill(text, tone).into_any_element()
+                    }
+                }
+                EntryState::Missing => tone_pill("Missing", Tone::Danger).into_any_element(),
+                EntryState::Loading => div()
+                    .text_color(c(MUTED))
+                    .child("Loading…")
+                    .into_any_element(),
+                EntryState::NotWatched => div()
+                    .text_color(c(MUTED))
+                    .child("Not watched")
+                    .into_any_element(),
+            };
+            table = table.child(
+                h_flex()
+                    .py(px(6.))
+                    .gap(px(12.))
+                    .items_center()
+                    .border_b_1()
+                    .border_color(c(ROW_BORDER))
+                    .text_size(px(12.5))
+                    .child(
+                        h_flex()
+                            .w(px(190.))
+                            .flex_none()
+                            .min_w_0()
+                            .gap(px(6.))
+                            .items_baseline()
+                            .overflow_hidden()
+                            .child(div().flex_none().child(e.kind.clone()))
+                            .when(!e.group.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .text_size(px(11.5))
+                                        .text_color(c(MUTED))
+                                        .child(e.group.clone()),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(MONO_FONT)
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .child(name),
+                    )
+                    .child(cell(190.).child(h_flex().child(status))),
+            );
+        }
+        if rows.len() > LIMIT {
+            table = table.child(
+                div()
+                    .pt(px(8.))
+                    .text_size(px(12.))
+                    .text_color(c(MUTED))
+                    .child(format!("… {} more (see YAML)", rows.len() - LIMIT)),
+            );
+        }
+        card().child(header).child(table)
     }
 
     /// Fields, detail lines and (for Helm releases) the revision history.
@@ -883,6 +1036,11 @@ impl DetailPage {
                     info = info.child(kv("Managed by", managed));
                 }
                 col = col.child(info);
+                if let ObjectData::Flux(f) = &o.data
+                    && let Some(inv) = &f.inventory
+                {
+                    col = col.child(self.render_inventory(o, inv, cx));
+                }
             }
         }
         col.child(self.render_events_card(&events, if compact { 3 } else { 8 }, now))
