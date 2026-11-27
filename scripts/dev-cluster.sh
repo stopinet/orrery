@@ -108,6 +108,9 @@ workloads() {
     >/dev/null 2>&1 || true
   kubectl --context kind-orrery-dev -n payments label deployment web --overwrite \
     kustomize.toolkit.fluxcd.io/name=apps kustomize.toolkit.fluxcd.io/namespace=flux-system >/dev/null 2>&1 || true
+  # The redis HelmRelease's graph finds what it installed by helm-controller's labels.
+  kubectl --context kind-orrery-dev -n payments label deployment cache --overwrite \
+    helm.toolkit.fluxcd.io/name=redis helm.toolkit.fluxcd.io/namespace=data >/dev/null 2>&1 || true
   kubectl --context kind-orrery-dev -n payments patch issuer letsencrypt --subresource=status --type=merge -p \
     '{"status":{"conditions":[{"type":"Ready","status":"True","reason":"ACMEAccountRegistered","message":"The ACME account was registered","lastTransitionTime":"2026-01-01T00:00:00Z"}]}}' \
     >/dev/null 2>&1 || true

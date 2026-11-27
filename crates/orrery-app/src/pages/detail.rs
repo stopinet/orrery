@@ -13,6 +13,7 @@ use orrery_core::view::{Tone, class_tone};
 use orrery_core::{Kind, Object, ObjectKey};
 
 use crate::nav::Page;
+use crate::pages::graph::GraphPanel;
 use crate::pages::logs::LogsPanel;
 use crate::state::{AppState, StoreTick};
 use crate::theme::*;
@@ -22,6 +23,7 @@ use crate::widgets::*;
 enum Tab {
     Summary,
     Logs,
+    Graph,
     Yaml,
     Events,
 }
@@ -38,6 +40,7 @@ pub struct DetailPage {
     state: Entity<AppState>,
     tab: Tab,
     logs: Option<Entity<LogsPanel>>,
+    graph: Option<Entity<GraphPanel>>,
     yaml: YamlState,
     show_managed: bool,
     editor: Entity<EditorState>,
@@ -74,6 +77,7 @@ impl DetailPage {
             state,
             tab: if is_pod { Tab::Logs } else { Tab::Summary },
             logs: None,
+            graph: None,
             yaml: YamlState::Idle,
             show_managed: false,
             editor,
@@ -108,6 +112,13 @@ impl DetailPage {
                     .watch(std::slice::from_ref(&self.key.cluster), &kinds);
             }
         }
+        if self.tab == Tab::Graph
+            && let Some(g) = &self.graph
+        {
+            let kinds = g.read(cx).watch_kinds(cx);
+            s.manager
+                .watch(std::slice::from_ref(&self.key.cluster), &kinds);
+        }
     }
 
     fn ensure_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -122,6 +133,13 @@ impl DetailPage {
         self.tab = tab;
         match tab {
             Tab::Logs => self.ensure_logs(window, cx),
+            Tab::Graph => {
+                if self.graph.is_none() {
+                    let (key, state) = (self.key.clone(), self.state.clone());
+                    self.graph = Some(cx.new(|cx| GraphPanel::new(key, state, cx)));
+                }
+                self.touch(cx);
+            }
             Tab::Yaml if matches!(self.yaml, YamlState::Idle | YamlState::Failed(_)) => {
                 self.fetch_yaml(window, cx)
             }
@@ -1207,6 +1225,9 @@ impl Render for DetailPage {
         if is_pod {
             tab_list.push((Tab::Logs, "Logs"));
         }
+        if matches!(self.key.kind, Kind::Kustomization | Kind::HelmRelease) {
+            tab_list.push((Tab::Graph, "Graph"));
+        }
         tab_list.push((Tab::Yaml, "YAML"));
         tab_list.push((Tab::Events, "Events"));
         for (tab, label) in tab_list {
@@ -1262,6 +1283,10 @@ impl Render for DetailPage {
                         .h_full()
                         .children(self.logs.clone()),
                 )
+                .into_any_element(),
+            Tab::Graph => div()
+                .size_full()
+                .children(self.graph.clone())
                 .into_any_element(),
             Tab::Yaml => self.render_yaml_tab(cx),
             Tab::Events => self.render_events_tab(cx).into_any_element(),

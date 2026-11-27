@@ -8,6 +8,7 @@ pub mod cluster;
 pub mod custom;
 pub mod gauge;
 pub mod generic;
+pub mod graph;
 pub mod health;
 pub mod inventory;
 pub mod jsonpath;

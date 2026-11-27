@@ -15,6 +15,8 @@ view across clusters.
 | ![Pod summary](docs/screenshots/pod-summary.png) | ![Read-only YAML](docs/screenshots/yaml.png) |
 | ![Custom resources with CRD printer columns](docs/screenshots/custom-resources.png) | ![Flux Kustomization detail](docs/screenshots/flux-detail.png) |
 
+![Flux resource graph](docs/screenshots/flux-graph.png)
+
 ## What's in v0.1
 
 - **Cluster hub**: one card per kubeconfig context with its colour, distribution,
@@ -49,6 +51,12 @@ view across clusters.
   objects it applied with their live status (unhealthy and missing ones first, each
   linked to its detail page); objects applied by Flux link back to their
   Kustomization or HelmRelease (*Managed by*).
+- **Flux graph**: a *Graph* tab on Kustomizations and HelmReleases draws the source,
+  the object, what it applied (inventory, or helm-controller's labels for a
+  HelmRelease) and what those own (ReplicaSets, Jobs, Pods) as a left-to-right tree.
+  Live status on every node, red edges along the path to anything unhealthy, long
+  runs of one kind collapsed into a "N more" node; drag to pan, Ctrl/⌘ + scroll or
+  pinch to zoom, click a node to open it.
 - **CPU and memory bars** from metrics.k8s.io (polled every 15 s while pods or nodes
   are visible): usage with a request tick and a limit tick; blue, yellow above the
   request or at 80 % of the limit, red at 90 % of the limit; exact numbers on hover;
