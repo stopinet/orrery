@@ -90,16 +90,19 @@ fn combined_pod_watch_shows_problem_pods() {
     let in_prod = pods.iter().filter(|p| p.key.cluster == prod()).count();
     assert!(in_dev > 0 && in_prod > 0, "both clusters contribute rows");
 
-    let crash = pods
+    // The crash-looping pods run for a few seconds between crashes; right after
+    // the clusters are created they may not have crashed yet. Wait for it.
+    let crash_key = pods
         .iter()
         .find(|p| p.key.cluster == dev() && p.label("app") == Some("payment-api"))
-        .expect("crash-looping payment-api pod");
-    assert_eq!(
-        crash.status_class(),
-        orrery_core::object::StatusClass::Problem,
-        "{}",
-        crash.status_text()
-    );
+        .expect("crash-looping payment-api pod")
+        .key
+        .clone();
+    wait_for("payment-api to crash", Duration::from_secs(120), || {
+        store
+            .get(&crash_key)
+            .is_some_and(|p| p.status_class() == orrery_core::object::StatusClass::Problem)
+    });
 
     let pending = pods
         .iter()
@@ -107,13 +110,22 @@ fn combined_pod_watch_shows_problem_pods() {
         .expect("pending pod");
     assert_eq!(pending.status_text(), "Pending");
 
-    // Filtering and tabs through the core view model.
+    // Filtering and tabs through the core view model: a crash-looping pod in
+    // each cluster (again allowing for pods that are between crashes).
     let mut q = orrery_core::view::TableQuery::new(Kind::Pod, vec![dev(), prod()]);
     q.namespace = Some("payments".into());
     q.tab = orrery_core::view::StatusTab::Problems;
-    let view = orrery_core::view::query_store(&store, &q, orrery_core::time::now_unix());
-    assert!(view.rows.iter().all(|r| r.namespace() == "payments"));
-    assert!(view.rows.len() >= 2, "a crash-looping pod in each cluster");
+    wait_for(
+        "a problem pod in each cluster",
+        Duration::from_secs(120),
+        || {
+            let view = orrery_core::view::query_store(&store, &q, orrery_core::time::now_unix());
+            assert!(view.rows.iter().all(|r| r.namespace() == "payments"));
+            [dev(), prod()]
+                .iter()
+                .all(|c| view.rows.iter().any(|r| r.key.cluster == *c))
+        },
+    );
 }
 
 #[test]
