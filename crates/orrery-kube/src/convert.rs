@@ -14,7 +14,7 @@ use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
 use kube::core::DynamicObject;
 use orrery_core::object::{
     Condition, ContainerInfo, ContainerState, EventInfo, FluxInfo, FluxRef, IngressInfo, NodeInfo,
-    OwnerRef, PodInfo, PodPhase, Resources, ServiceInfo, WorkloadInfo,
+    OwnerRef, PodInfo, PodPhase, PodRefs, Resources, ServiceInfo, WorkloadInfo,
 };
 use orrery_core::quantity::{parse_cpu_milli, parse_mem_bytes};
 use orrery_core::{ClusterId, Kind, Object, ObjectData, ObjectKey};
@@ -287,6 +287,70 @@ fn images(spec: Option<&k8s_openapi::api::core::v1::PodTemplateSpec>) -> Vec<Str
         .unwrap_or_default()
 }
 
+/// The ConfigMaps, Secrets and claims a pod template refers to, and its labels.
+pub fn pod_refs(t: Option<&k8s_openapi::api::core::v1::PodTemplateSpec>) -> PodRefs {
+    let mut r = PodRefs::default();
+    let Some(t) = t else {
+        return r;
+    };
+    r.labels = t
+        .metadata
+        .as_ref()
+        .and_then(|m| m.labels.as_ref())
+        .map(|l| l.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    let Some(spec) = t.spec.as_ref() else {
+        return r;
+    };
+    let opt = |o: Option<bool>| o.unwrap_or(false);
+    for v in spec.volumes.iter().flatten() {
+        if let Some(c) = &v.config_map {
+            r.add_config_map(&c.name, opt(c.optional));
+        }
+        if let Some(s) = &v.secret
+            && let Some(name) = &s.secret_name
+        {
+            r.add_secret(name, opt(s.optional));
+        }
+        if let Some(c) = &v.persistent_volume_claim {
+            r.add_claim(&c.claim_name);
+        }
+        for p in v.projected.iter().flat_map(|p| p.sources.iter().flatten()) {
+            if let Some(c) = &p.config_map {
+                r.add_config_map(&c.name, opt(c.optional));
+            }
+            if let Some(s) = &p.secret {
+                r.add_secret(&s.name, opt(s.optional));
+            }
+        }
+    }
+    for c in spec
+        .init_containers
+        .iter()
+        .flatten()
+        .chain(&spec.containers)
+    {
+        for e in c.env_from.iter().flatten() {
+            if let Some(c) = &e.config_map_ref {
+                r.add_config_map(&c.name, opt(c.optional));
+            }
+            if let Some(s) = &e.secret_ref {
+                r.add_secret(&s.name, opt(s.optional));
+            }
+        }
+        for e in c.env.iter().flatten() {
+            let Some(from) = &e.value_from else { continue };
+            if let Some(c) = &from.config_map_key_ref {
+                r.add_config_map(&c.name, opt(c.optional));
+            }
+            if let Some(s) = &from.secret_key_ref {
+                r.add_secret(&s.name, opt(s.optional));
+            }
+        }
+    }
+    r
+}
+
 fn u(v: Option<i32>) -> u32 {
     v.unwrap_or(0).max(0) as u32
 }
@@ -305,6 +369,7 @@ pub fn deployment(cluster: &ClusterId, d: &Deployment) -> Object {
         up_to_date: u(s.and_then(|s| s.updated_replicas)),
         available: u(s.and_then(|s| s.available_replicas)),
         images: images(d.spec.as_ref().map(|s| &s.template)),
+        refs: pod_refs(d.spec.as_ref().map(|s| &s.template)),
         ..Default::default()
     };
     base(
@@ -352,6 +417,7 @@ pub fn daemonset(cluster: &ClusterId, d: &DaemonSet) -> Object {
         up_to_date: u(s.and_then(|s| s.updated_number_scheduled)),
         available: u(s.and_then(|s| s.number_available)),
         images: images(d.spec.as_ref().map(|s| &s.template)),
+        refs: pod_refs(d.spec.as_ref().map(|s| &s.template)),
         ..Default::default()
     };
     base(
@@ -376,6 +442,15 @@ pub fn statefulset(cluster: &ClusterId, d: &StatefulSet) -> Object {
         up_to_date: u(s.and_then(|s| s.updated_replicas)),
         available: u(s.and_then(|s| s.available_replicas)),
         images: images(d.spec.as_ref().map(|s| &s.template)),
+        refs: PodRefs {
+            claim_templates: d
+                .spec
+                .as_ref()
+                .and_then(|s| s.volume_claim_templates.as_ref())
+                .map(|t| t.iter().filter_map(|c| c.metadata.name.clone()).collect())
+                .unwrap_or_default(),
+            ..pod_refs(d.spec.as_ref().map(|s| &s.template))
+        },
         ..Default::default()
     };
     base(
@@ -412,6 +487,7 @@ pub fn job(cluster: &ClusterId, j: &Job) -> Object {
         complete: cond("Complete"),
         job_failed: cond("Failed"),
         images: images(j.spec.as_ref().map(|s| &s.template)),
+        refs: pod_refs(j.spec.as_ref().map(|s| &s.template)),
         ..Default::default()
     };
     base(cluster, Kind::Job, &j.metadata, ObjectData::Workload(w))
@@ -427,6 +503,12 @@ pub fn cronjob(cluster: &ClusterId, c: &CronJob) -> Object {
             .map(|a| a.len() as u32)
             .unwrap_or(0),
         last_schedule: s.and_then(|s| ts(&s.last_schedule_time)),
+        refs: pod_refs(
+            c.spec
+                .as_ref()
+                .and_then(|s| s.job_template.spec.as_ref())
+                .map(|s| &s.template),
+        ),
         ..Default::default()
     };
     base(cluster, Kind::CronJob, &c.metadata, ObjectData::Workload(w))
@@ -616,6 +698,7 @@ pub fn ingress(cluster: &ClusterId, i: &Ingress) -> Object {
                     .join(",")
             })
             .filter(|s| !s.is_empty()),
+        backends: ingress_backends(spec),
     };
     base(
         cluster,
@@ -623,6 +706,27 @@ pub fn ingress(cluster: &ClusterId, i: &Ingress) -> Object {
         &i.metadata,
         ObjectData::Ingress(info),
     )
+}
+
+fn ingress_backends(spec: Option<&k8s_openapi::api::networking::v1::IngressSpec>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let Some(spec) = spec else {
+        return out;
+    };
+    let paths = spec
+        .rules
+        .iter()
+        .flatten()
+        .filter_map(|r| r.http.as_ref())
+        .flat_map(|h| h.paths.iter().map(|p| &p.backend));
+    for b in spec.default_backend.iter().chain(paths) {
+        if let Some(svc) = &b.service
+            && !out.contains(&svc.name)
+        {
+            out.push(svc.name.clone());
+        }
+    }
+    out
 }
 
 pub fn meta_only(cluster: &ClusterId, kind: Kind, meta: &ObjectMeta) -> Object {
@@ -957,5 +1061,82 @@ mod tests {
         };
         assert_eq!(f.reference.as_deref(), Some("branch: main"));
         assert_eq!(f.revision.as_deref(), Some("main@sha1:abc"));
+    }
+
+    #[test]
+    fn pod_template_references() {
+        let d: StatefulSet = serde_json::from_value(json!({
+            "metadata": {"name": "db", "namespace": "default"},
+            "spec": {
+                "selector": {"matchLabels": {"app": "db"}},
+                "serviceName": "db",
+                "volumeClaimTemplates": [{"metadata": {"name": "data"}}],
+                "template": {
+                    "metadata": {"labels": {"app": "db"}},
+                    "spec": {
+                        "volumes": [
+                            {"name": "a", "configMap": {"name": "conf"}},
+                            {"name": "b", "secret": {"secretName": "tls", "optional": true}},
+                            {"name": "c", "persistentVolumeClaim": {"claimName": "shared"}},
+                            {"name": "d", "projected": {"sources": [{"configMap": {"name": "extra", "optional": true}}]}}
+                        ],
+                        "initContainers": [{"name": "init", "envFrom": [{"secretRef": {"name": "creds"}}]}],
+                        "containers": [{
+                            "name": "db",
+                            "env": [
+                                {"name": "X", "valueFrom": {"secretKeyRef": {"name": "tls", "key": "k"}}},
+                                {"name": "Y", "valueFrom": {"configMapKeyRef": {"name": "conf", "key": "k", "optional": true}}}
+                            ]
+                        }]
+                    }
+                }
+            }
+        }))
+        .unwrap();
+        let ObjectData::Workload(w) = statefulset(&cid(), &d).data else {
+            panic!("not a workload");
+        };
+        let r = w.refs;
+        let refs = |v: &[orrery_core::object::Ref]| {
+            v.iter()
+                .map(|r| (r.name.clone(), r.optional))
+                .collect::<Vec<_>>()
+        };
+        // Required once is required: `conf` and `tls` are used both ways.
+        assert_eq!(
+            refs(&r.config_maps),
+            [("conf".into(), false), ("extra".into(), true)]
+        );
+        assert_eq!(
+            refs(&r.secrets),
+            [("tls".into(), false), ("creds".into(), false)]
+        );
+        assert_eq!(r.claims, ["shared"]);
+        assert_eq!(r.claim_templates, ["data"]);
+        assert_eq!(r.labels, [("app".into(), "db".into())]);
+    }
+
+    #[test]
+    fn ingress_backends_are_listed_once() {
+        let i: Ingress = serde_json::from_value(json!({
+            "metadata": {"name": "web", "namespace": "default"},
+            "spec": {
+                "defaultBackend": {"service": {"name": "fallback", "port": {"number": 80}}},
+                "rules": [
+                    {"host": "a.example", "http": {"paths": [
+                        {"path": "/", "pathType": "Prefix", "backend": {"service": {"name": "web", "port": {"number": 80}}}},
+                        {"path": "/api", "pathType": "Prefix", "backend": {"service": {"name": "api", "port": {"number": 80}}}}
+                    ]}},
+                    {"host": "b.example", "http": {"paths": [
+                        {"path": "/", "pathType": "Prefix", "backend": {"service": {"name": "web", "port": {"number": 80}}}}
+                    ]}}
+                ]
+            }
+        }))
+        .unwrap();
+        let ObjectData::Ingress(info) = ingress(&cid(), &i).data else {
+            panic!("not an ingress");
+        };
+        assert_eq!(info.backends, ["fallback", "web", "api"]);
     }
 }

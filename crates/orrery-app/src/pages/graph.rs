@@ -1,5 +1,5 @@
-//! The resource graph of a Flux object: source → Kustomization / HelmRelease →
-//! applied objects → what they own. Drag or scroll to pan, Ctrl/⌘ + scroll or
+//! The resource graph of a Flux object (source → Kustomization / HelmRelease →
+//! applied objects → what they own), a workload, a Service or an Ingress. Drag or scroll to pan, Ctrl/⌘ + scroll or
 //! pinch to zoom, click a node to open it and a "N more" node to expand it.
 
 use std::cell::Cell;
@@ -32,7 +32,7 @@ const BOTTOM_CLEAR: f32 = 36.;
 const MAX_ZOOM: f32 = 2.;
 /// Healthy edges.
 const EDGE: u32 = 0x3A4452;
-/// Service → selected pod edges.
+/// Selector, route and reference edges (a Service's pods, a workload's ConfigMaps).
 const SELECT_EDGE: u32 = 0x3E5F86;
 
 /// Pan, zoom and expanded groups, remembered per object so that going back
@@ -713,8 +713,13 @@ impl Render for GraphPanel {
                     .text_size(px(11.5))
                     .text_color(c(FAINT))
                     .child(
-                        "Drag to pan · Ctrl + scroll to zoom · click a node to open it, \
-                         + to open a nested one · blue lines: pods a Service selects",
+                        if matches!(self.key.kind, Kind::Kustomization | Kind::HelmRelease) {
+                            "Drag to pan · Ctrl + scroll to zoom · click a node to open it, \
+                         + to open a nested one · blue lines: pods a Service selects"
+                        } else {
+                            "Drag to pan · Ctrl + scroll to zoom · click a node to open it · \
+                         blue lines: selected, routed to or referenced, not owned"
+                        },
                     ),
             )
             .into_any_element()

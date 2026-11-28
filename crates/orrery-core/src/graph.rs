@@ -2,6 +2,11 @@
 //! applied, what those created (owner references), the pods each Service selects,
 //! and nested Kustomizations / HelmReleases that open in place.
 //!
+//! Workloads, Services and Ingresses have one too: a workload's ReplicaSets and
+//! pods, the ConfigMaps, Secrets and claims its pods use and the Services (and
+//! Ingresses) in front of it; a Service's pods and the Ingresses routing to it;
+//! an Ingress's Services and their pods.
+//!
 //! [`build`] produces nodes in pre-order with a layered left-to-right layout: a
 //! node's column is its depth and its row is the middle of its children's rows.
 //! [`causes`] walks the red paths down to what is actually broken.
@@ -13,7 +18,7 @@ use std::sync::Arc;
 use crate::cluster::ClusterId;
 use crate::inventory::{self, EntryState, Listing};
 use crate::kind::Kind;
-use crate::object::{ContainerState, Object, ObjectData, ObjectKey, StatusClass};
+use crate::object::{ContainerState, Object, ObjectData, ObjectKey, PodRefs, StatusClass};
 use crate::store::Store;
 
 /// Children of one kind shown before the rest collapse into a group node.
@@ -29,6 +34,32 @@ pub const OPEN_PREFIX: &str = "open:";
 
 /// Kinds followed through owner references.
 pub const OWNED_KINDS: [Kind; 3] = [Kind::ReplicaSet, Kind::Job, Kind::Pod];
+
+/// Workload kinds with a graph of their own.
+pub const WORKLOAD_KINDS: [Kind; 5] = [
+    Kind::Deployment,
+    Kind::StatefulSet,
+    Kind::DaemonSet,
+    Kind::Job,
+    Kind::CronJob,
+];
+
+/// Kinds a workload's graph looks up besides [`OWNED_KINDS`].
+const WORKLOAD_LINKED: [Kind; 5] = [
+    Kind::Service,
+    Kind::Ingress,
+    Kind::ConfigMap,
+    Kind::Secret,
+    Kind::PersistentVolumeClaim,
+];
+
+/// Whether objects of `kind` have a graph.
+pub fn has_graph(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Kustomization | Kind::HelmRelease | Kind::Service | Kind::Ingress
+    ) || WORKLOAD_KINDS.contains(&kind)
+}
 
 /// Kinds searched for objects a HelmRelease installed (by helm-controller's labels).
 pub const HELM_KINDS: [Kind; 12] = [
@@ -112,7 +143,8 @@ pub struct Node {
     pub note: Option<String>,
     /// Worth a look without being broken (shown in the warning colour).
     pub warning: bool,
-    /// Reached through a Service's selector rather than ownership.
+    /// Linked by a selector, a route or a reference rather than ownership
+    /// (a Service's pods, the Services in front of a workload, its ConfigMaps).
     pub selected: bool,
     /// Set for nested Kustomizations and HelmReleases.
     pub nested: Option<Nested>,
@@ -247,6 +279,11 @@ pub fn watch_kinds(store: &Store, root: &Object) -> Vec<Kind> {
 fn needed_kinds(store: &Store, root: Arc<Object>) -> Vec<Kind> {
     let mut kinds: Vec<Kind> = OWNED_KINDS.to_vec();
     kinds.push(Kind::Service);
+    match root.key.kind {
+        k if WORKLOAD_KINDS.contains(&k) => kinds.extend(WORKLOAD_LINKED),
+        Kind::Service | Kind::Ingress => kinds.push(Kind::Ingress),
+        _ => {}
+    }
     let mut seen: HashSet<ObjectKey> = HashSet::new();
     let mut todo: Vec<Arc<Object>> = vec![root];
     while let Some(o) = todo.pop() {
@@ -605,6 +642,161 @@ impl Builder<'_> {
         tops.iter().map(|o| self.found(o, &mut seen)).collect()
     }
 
+    /// Below a workload: what it created, what its pods use, and the Services
+    /// that select its pods with the Ingresses routing to them.
+    fn workload_children(&self, o: &Arc<Object>) -> Vec<Pending> {
+        let mut seen = HashSet::from([o.uid.clone()]);
+        let mut out = self.owned_children(o, 0, &mut seen);
+        if let Some(w) = o.workload() {
+            out.extend(self.used(o, &w.refs));
+            out.extend(self.services_in_front(o, &w.refs.labels));
+        }
+        out
+    }
+
+    /// The ConfigMaps, Secrets and claims a workload's pods use.
+    fn used(&self, o: &Object, refs: &PodRefs) -> Vec<Pending> {
+        let ns = o.key.namespace.as_deref();
+        let mut out: Vec<Pending> = Vec::new();
+        for r in &refs.config_maps {
+            out.push(self.referenced(Kind::ConfigMap, ns, &r.name, r.optional));
+        }
+        for r in &refs.secrets {
+            out.push(self.referenced(Kind::Secret, ns, &r.name, r.optional));
+        }
+        for c in &refs.claims {
+            out.push(self.referenced(Kind::PersistentVolumeClaim, ns, c, false));
+        }
+        // Claims a StatefulSet's templates made: `<template>-<set>-<ordinal>`.
+        if !refs.claim_templates.is_empty() {
+            let prefixes: Vec<String> = refs
+                .claim_templates
+                .iter()
+                .map(|t| format!("{t}-{}-", o.name()))
+                .collect();
+            let clusters = std::slice::from_ref(&self.cluster);
+            for pvc in self.store.list(clusters, Kind::PersistentVolumeClaim) {
+                let made = pvc.key.namespace.as_deref() == ns
+                    && prefixes.iter().any(|p| {
+                        pvc.name().strip_prefix(p.as_str()).is_some_and(|rest| {
+                            !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                        })
+                    });
+                if made && !out.iter().any(|p| p.node.key.as_ref() == Some(&pvc.key)) {
+                    let mut n = self.object_node(&pvc);
+                    n.selected = true;
+                    out.push(Pending::leaf(n));
+                }
+            }
+        }
+        out
+    }
+
+    /// An object referred to by name: found, or why not.
+    fn referenced(&self, kind: Kind, ns: Option<&str>, name: &str, optional: bool) -> Pending {
+        let key = ObjectKey::new(self.cluster.clone(), kind, ns, name);
+        let mut n = match self.store.get(&key) {
+            Some(o) => self.object_node(&o),
+            None => {
+                let state = NodeState::absent(inventory::absent(
+                    self.store,
+                    &self.cluster,
+                    kind,
+                    self.opts.served,
+                ));
+                let (group, kind_name) = kind.group_kind();
+                let mut n = Node::new(
+                    id_of(kind_name, ns, name),
+                    kind_name.to_string(),
+                    group.to_string(),
+                    name.to_string(),
+                    state,
+                );
+                n.namespace = ns.map(str::to_string);
+                if matches!(n.state, NodeState::Missing) {
+                    if optional {
+                        n.note = Some("Missing (optional)".into());
+                        n.warning = true;
+                    } else {
+                        n.problem = true;
+                        n.problem_below = true;
+                    }
+                }
+                n
+            }
+        };
+        n.selected = true;
+        Pending::leaf(n)
+    }
+
+    /// Services in `o`'s namespace that select pods with `labels`, each with
+    /// the Ingresses routing to it.
+    fn services_in_front(&self, o: &Object, labels: &[(String, String)]) -> Vec<Pending> {
+        if labels.is_empty() {
+            return Vec::new();
+        }
+        let clusters = std::slice::from_ref(&self.cluster);
+        let ns = o.key.namespace.as_deref();
+        self.store
+            .list(clusters, Kind::Service)
+            .into_iter()
+            .filter(|svc| {
+                svc.key.namespace.as_deref() == ns
+                    && matches!(&svc.data, ObjectData::Service(s)
+                        if !s.selector.is_empty()
+                            && s.selector.iter().all(|sel| labels.contains(sel)))
+            })
+            .map(|svc| {
+                let mut node = self.object_node(&svc);
+                node.selected = true;
+                Pending {
+                    node,
+                    children: self.ingresses_to(&svc),
+                    arranged: false,
+                    hidden: HashSet::new(),
+                }
+            })
+            .collect()
+    }
+
+    /// Ingresses that route to `svc`.
+    fn ingresses_to(&self, svc: &Object) -> Vec<Pending> {
+        let clusters = std::slice::from_ref(&self.cluster);
+        self.store
+            .list(clusters, Kind::Ingress)
+            .into_iter()
+            .filter(|i| {
+                i.key.namespace == svc.key.namespace
+                    && matches!(&i.data, ObjectData::Ingress(info)
+                        if info.backends.iter().any(|b| b == svc.name()))
+            })
+            .map(|i| {
+                let mut n = self.object_node(&i);
+                n.selected = true;
+                Pending::leaf(n)
+            })
+            .collect()
+    }
+
+    /// Below an Ingress: the Services it routes to and the pods they select.
+    fn ingress_children(&self, o: &Object) -> Vec<Pending> {
+        let ObjectData::Ingress(info) = &o.data else {
+            return Vec::new();
+        };
+        let ns = o.key.namespace.as_deref();
+        info.backends
+            .iter()
+            .map(|name| {
+                let mut p = self.referenced(Kind::Service, ns, name, false);
+                if let NodeState::Found(svc) = &p.node.state {
+                    let svc = svc.clone();
+                    p.children = self.selected_pods(&svc, &mut p.node);
+                }
+                p
+            })
+            .collect()
+    }
+
     /// Sorts children (problems first, then kind and name) and collapses long
     /// runs of one kind into a group node.
     fn arrange(&self, parent_id: &str, mut kids: Vec<Pending>) -> Vec<Pending> {
@@ -719,7 +911,8 @@ fn place(
     row
 }
 
-/// The graph of the Flux object at `root`, or `None` when it is not in the store.
+/// The graph of the object at `root` (see [`has_graph`]), or `None` when it is
+/// not in the store.
 pub fn build(store: &Store, root: &ObjectKey, opts: &Options) -> Option<Graph> {
     build_with(store, &Index::new(store, &root.cluster), root, opts)
 }
@@ -738,7 +931,13 @@ pub fn build_with(store: &Store, index: &Index, root: &ObjectKey, opts: &Options
     };
     let mut root_node = b.object_node(&obj);
     let children = match obj.key.kind {
-        Kind::Service => b.selected_pods(&obj, &mut root_node),
+        Kind::Service => {
+            let mut kids = b.selected_pods(&obj, &mut root_node);
+            kids.extend(b.ingresses_to(&obj));
+            kids
+        }
+        Kind::Ingress => b.ingress_children(&obj),
+        k if WORKLOAD_KINDS.contains(&k) => b.workload_children(&obj),
         _ => b.flux_children(&obj),
     };
     let children = b.arrange(&root_node.id, children);
@@ -876,6 +1075,7 @@ pub fn causes(g: &Graph) -> Vec<Cause> {
 fn detail(n: &Node) -> String {
     let NodeState::Found(o) = &n.state else {
         return match n.state {
+            NodeState::Missing if n.selected => "Referenced, but not found in the cluster".into(),
             NodeState::Missing => "Applied, but not found in the cluster".into(),
             _ => "Needs attention".into(),
         };
@@ -1359,6 +1559,208 @@ pub(crate) mod tests {
         // The Service leads to the crashing pod.
         assert!(g.nodes[2].problem_below);
         assert_eq!(g.problems(), 1);
+    }
+
+    fn shape(g: &Graph) -> Vec<(usize, String, bool)> {
+        g.nodes
+            .iter()
+            .map(|n| (n.depth, format!("{} {}", n.kind, n.name), n.selected))
+            .collect()
+    }
+
+    fn ingress(c: &ClusterId, name: &str, backends: &[&str]) -> Object {
+        obj(
+            c,
+            Kind::Ingress,
+            "ns",
+            name,
+            ObjectData::Ingress(crate::object::IngressInfo {
+                backends: backends.iter().map(|b| b.to_string()).collect(),
+                ..Default::default()
+            }),
+        )
+    }
+
+    #[test]
+    fn workload_graph_shows_what_it_made_uses_and_sits_behind() {
+        let store = Store::new();
+        let c = ClusterId::new("a");
+        web(&store, &c);
+        // The Deployment's pods read a ConfigMap and a Secret, maybe a second ConfigMap.
+        let mut refs = PodRefs {
+            labels: vec![("app".into(), "web".into())],
+            ..Default::default()
+        };
+        refs.add_config_map("app-config", false);
+        refs.add_config_map("flags", true);
+        refs.add_secret("db-creds", false);
+        let mut d = obj(&c, Kind::Deployment, "ns", "web", workload(2, 1));
+        if let ObjectData::Workload(w) = &mut d.data {
+            w.refs = refs;
+        }
+        store.replace_all(&c, Kind::Deployment, vec![d.clone()]);
+        store.replace_all(
+            &c,
+            Kind::ConfigMap,
+            vec![obj(
+                &c,
+                Kind::ConfigMap,
+                "ns",
+                "app-config",
+                ObjectData::Meta,
+            )],
+        );
+        store.replace_all(&c, Kind::Secret, vec![]);
+        store.replace_all(
+            &c,
+            Kind::Service,
+            vec![
+                service(&c, "web", &[("app", "web")]),
+                service(&c, "api", &[("app", "api")]),
+            ],
+        );
+        store.replace_all(
+            &c,
+            Kind::Ingress,
+            vec![
+                ingress(&c, "site", &["web"]),
+                ingress(&c, "other", &["api"]),
+            ],
+        );
+        let g = build(&store, &d.key, &opts(&HashSet::new(), &|_| true)).unwrap();
+        assert_eq!(g.root, 0);
+        let s = |d: usize, n: &str, sel: bool| (d, n.to_string(), sel);
+        assert_eq!(
+            shape(&g),
+            [
+                s(0, "Deployment web", false),
+                s(1, "ReplicaSet web-new", false),
+                s(2, "Pod web-new-b", false),
+                s(2, "Pod web-new-a", false),
+                s(1, "Secret db-creds", true),
+                // Missing first, even when optional.
+                s(1, "ConfigMap flags", true),
+                s(1, "ConfigMap app-config", true),
+                s(1, "Service web", true),
+                s(2, "Ingress site", true),
+            ]
+        );
+        let flags = g.nodes.iter().find(|n| n.name == "flags").unwrap();
+        assert!(matches!(flags.state, NodeState::Missing));
+        assert!(flags.warning && !flags.problem);
+        assert_eq!(flags.note.as_deref(), Some("Missing (optional)"));
+        // The crashing pod and the missing Secret; not the Deployment itself.
+        let causes: Vec<(String, String)> = causes(&g)
+            .iter()
+            .map(|c| (g.nodes[c.node].name.clone(), c.detail.clone()))
+            .collect();
+        assert_eq!(causes.len(), 2);
+        assert_eq!(causes[0].0, "web-new-b");
+        assert_eq!(
+            causes[1],
+            (
+                "db-creds".into(),
+                "Referenced, but not found in the cluster".into()
+            )
+        );
+        // Claims were never listed; Secrets were (and are empty).
+        assert!(g.listing.contains(&Kind::PersistentVolumeClaim));
+        assert!(!g.listing.contains(&Kind::Secret));
+        let kinds = watch_kinds(&store, &d);
+        for k in [Kind::Pod, Kind::ConfigMap, Kind::Secret, Kind::Ingress] {
+            assert!(kinds.contains(&k), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn statefulset_claims_come_from_its_templates() {
+        let store = Store::new();
+        let c = ClusterId::new("a");
+        let mut set = obj(&c, Kind::StatefulSet, "ns", "db", workload(2, 2));
+        if let ObjectData::Workload(w) = &mut set.data {
+            w.refs.claim_templates = vec!["data".into()];
+        }
+        store.replace_all(&c, Kind::StatefulSet, vec![set.clone()]);
+        let pvc =
+            |ns: &str, name: &str| obj(&c, Kind::PersistentVolumeClaim, ns, name, ObjectData::Meta);
+        store.replace_all(
+            &c,
+            Kind::PersistentVolumeClaim,
+            vec![
+                pvc("ns", "data-db-0"),
+                pvc("ns", "data-db-1"),
+                // Another set's, a non-ordinal suffix, another namespace.
+                pvc("ns", "data-db-cache-0"),
+                pvc("ns", "data-db-x"),
+                pvc("other", "data-db-0"),
+            ],
+        );
+        let g = build(&store, &set.key, &opts(&HashSet::new(), &|_| true)).unwrap();
+        let names: Vec<&str> = g.nodes.iter().skip(1).map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["data-db-0", "data-db-1"]);
+        assert!(g.nodes[1].namespace.as_deref() == Some("ns"));
+    }
+
+    #[test]
+    fn ingress_graph_follows_its_services_to_their_pods() {
+        let store = Store::new();
+        let c = ClusterId::new("a");
+        web(&store, &c);
+        store.replace_all(
+            &c,
+            Kind::Service,
+            vec![service(&c, "web", &[("app", "web")])],
+        );
+        let ing = ingress(&c, "site", &["web", "gone"]);
+        store.replace_all(&c, Kind::Ingress, vec![ing.clone()]);
+        let g = build(&store, &ing.key, &opts(&HashSet::new(), &|_| true)).unwrap();
+        let s = |d: usize, n: &str, sel: bool| (d, n.to_string(), sel);
+        assert_eq!(
+            shape(&g),
+            [
+                s(0, "Ingress site", false),
+                s(1, "Service gone", true),
+                s(1, "Service web", true),
+                s(2, "Pod web-new-b", true),
+                s(2, "Pod web-new-a", true),
+            ]
+        );
+        let gone = g.nodes.iter().find(|n| n.name == "gone").unwrap();
+        assert!(gone.problem && matches!(gone.state, NodeState::Missing));
+        assert_eq!(g.problems(), 2);
+
+        // A Service's graph: its pods and the Ingresses routing to it.
+        let svc = ObjectKey::new(c.clone(), Kind::Service, Some("ns"), "web");
+        let g = build(&store, &svc, &opts(&HashSet::new(), &|_| true)).unwrap();
+        assert_eq!(
+            shape(&g),
+            [
+                s(0, "Service web", false),
+                s(1, "Pod web-new-b", true),
+                s(1, "Pod web-new-a", true),
+                s(1, "Ingress site", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn only_flux_objects_workloads_services_and_ingresses_have_graphs() {
+        for k in [
+            Kind::Kustomization,
+            Kind::HelmRelease,
+            Kind::Deployment,
+            Kind::StatefulSet,
+            Kind::DaemonSet,
+            Kind::Job,
+            Kind::CronJob,
+            Kind::Service,
+            Kind::Ingress,
+        ] {
+            assert!(has_graph(k), "{k:?}");
+        }
+        for k in [Kind::Pod, Kind::ReplicaSet, Kind::ConfigMap, Kind::Node] {
+            assert!(!has_graph(k), "{k:?}");
+        }
     }
 
     #[test]

@@ -132,7 +132,7 @@ impl DetailPage {
             }
         }
         // The graph and the "why it is not ready" card follow everything below.
-        if matches!(self.key.kind, Kind::Kustomization | Kind::HelmRelease)
+        if orrery_core::graph::has_graph(self.key.kind)
             && let Some(o) = s.store.get(&self.key)
         {
             let kinds = orrery_core::graph::watch_kinds(&s.store, &o);
@@ -626,12 +626,12 @@ impl DetailPage {
             .get(&signature, rev, Instant::now(), build)
     }
 
-    /// For a Kustomization or HelmRelease: what is actually broken below it,
-    /// each with the way down to it and its latest warning event.
+    /// For an object with a graph: what is actually broken below it, each with
+    /// the way down to it and its latest warning event.
     fn render_causes(&self, cx: &mut Context<Self>) -> Option<Div> {
         use orrery_core::graph::NodeState;
         const LIMIT: usize = 6;
-        if !matches!(self.key.kind, Kind::Kustomization | Kind::HelmRelease) {
+        if !orrery_core::graph::has_graph(self.key.kind) {
             return None;
         }
         let data = self.causes_data(LIMIT, cx)?;
@@ -1434,7 +1434,7 @@ impl Render for DetailPage {
         if is_pod {
             tab_list.push((Tab::Logs, "Logs"));
         }
-        if matches!(self.key.kind, Kind::Kustomization | Kind::HelmRelease) {
+        if orrery_core::graph::has_graph(self.key.kind) {
             tab_list.push((Tab::Graph, "Graph"));
         }
         tab_list.push((Tab::Yaml, "YAML"));

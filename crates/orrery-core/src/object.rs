@@ -168,6 +168,59 @@ pub struct WorkloadInfo {
     pub last_schedule: Option<i64>,
     /// Pod template requests summed per pod (for capacity views).
     pub selector: Vec<(String, String)>,
+    /// What the pod template refers to (for the workload graph).
+    pub refs: PodRefs,
+}
+
+/// A ConfigMap or Secret a pod template uses.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Ref {
+    pub name: String,
+    /// Every use is marked optional: pods start without it.
+    pub optional: bool,
+}
+
+/// What a pod template refers to by name.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct PodRefs {
+    pub config_maps: Vec<Ref>,
+    pub secrets: Vec<Ref>,
+    /// PersistentVolumeClaims mounted by name.
+    pub claims: Vec<String>,
+    /// StatefulSet volume claim templates: claims named `<template>-<set>-<ordinal>`.
+    pub claim_templates: Vec<String>,
+    /// Labels the template gives its pods (what Services select).
+    pub labels: Vec<(String, String)>,
+}
+
+impl PodRefs {
+    pub fn add_config_map(&mut self, name: &str, optional: bool) {
+        add_ref(&mut self.config_maps, name, optional);
+    }
+
+    pub fn add_secret(&mut self, name: &str, optional: bool) {
+        add_ref(&mut self.secrets, name, optional);
+    }
+
+    pub fn add_claim(&mut self, name: &str) {
+        if !name.is_empty() && !self.claims.iter().any(|c| c == name) {
+            self.claims.push(name.to_string());
+        }
+    }
+}
+
+/// Adds a use of `name`; it stays optional only while every use is.
+fn add_ref(refs: &mut Vec<Ref>, name: &str, optional: bool) {
+    if name.is_empty() {
+        return;
+    }
+    match refs.iter_mut().find(|r| r.name == name) {
+        Some(r) => r.optional &= optional,
+        None => refs.push(Ref {
+            name: name.to_string(),
+            optional,
+        }),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -214,6 +267,8 @@ pub struct IngressInfo {
     pub class: Option<String>,
     pub hosts: Vec<String>,
     pub address: Option<String>,
+    /// Services it routes to (the default backend and every path), each once.
+    pub backends: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
