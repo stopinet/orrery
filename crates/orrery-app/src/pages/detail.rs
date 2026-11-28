@@ -659,6 +659,14 @@ impl DetailPage {
                 },
                 Tone::Danger,
             ))
+            .when(g.loading, |d| {
+                d.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(c(MUTED))
+                        .child("Still loading, more may appear"),
+                )
+            })
             .child(div().flex_1())
             .child(
                 div()

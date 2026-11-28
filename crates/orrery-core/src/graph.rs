@@ -163,6 +163,9 @@ pub struct Graph {
     /// Distinct objects that need attention, including those inside closed
     /// nested objects and groups.
     problem_ids: HashSet<String>,
+    /// Some kind the graph depends on is still loading, so objects (and
+    /// problems) may still appear.
+    pub loading: bool,
 }
 
 impl Graph {
@@ -185,6 +188,24 @@ impl Graph {
             }
         };
         Some((0..self.nodes.len()).filter(|&i| under(i)).collect())
+    }
+
+    /// Indices of the `kind` children of the node at `parent` with `parent_id`,
+    /// and everything below them: what expanding their "N more" group showed.
+    pub fn children_of_kind(&self, parent: usize, parent_id: &str, kind: &str) -> Vec<usize> {
+        let Some(p) = self
+            .subtree(parent, parent_id)
+            .and_then(|s| s.first().copied())
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (i, n) in self.nodes.iter().enumerate() {
+            if n.parent == Some(p) && n.kind == kind {
+                out.extend(self.subtree(i, &n.id.clone()).unwrap_or_default());
+            }
+        }
+        out
     }
 
     /// Distinct objects that need attention (a pod under both its ReplicaSet
@@ -726,9 +747,18 @@ pub fn build(store: &Store, root: &ObjectKey, opts: &Options) -> Option<Graph> {
     }
     let mut problem_ids_all = HashSet::new();
     problem_ids(std::slice::from_ref(&tree), &mut problem_ids_all);
+    // Still waiting for a first list (a kind that failed, or that synced and is
+    // reconnecting, has nothing more to bring).
+    let loading = watch_kinds(store, &obj).into_iter().any(|k| {
+        (opts.served)(k)
+            && store
+                .status(&cluster, k)
+                .is_none_or(|s| !s.synced && s.error.is_none())
+    });
     let mut g = Graph {
         root: root_index,
         problem_ids: problem_ids_all,
+        loading,
         ..Graph::default()
     };
     let mut next_row = 0;
@@ -1311,6 +1341,54 @@ mod tests {
         };
         let causes = causes(&build(&store, &k.key, &all).unwrap());
         assert_eq!(causes.len(), 1);
+    }
+
+    #[test]
+    fn loading_until_every_kind_it_needs_has_listed() {
+        let store = Store::new();
+        let c = ClusterId::new("a");
+        let k = kustomization(&c, &["ns_web_apps_Deployment"]);
+        store.replace_all(&c, Kind::Kustomization, vec![k.clone()]);
+        let g = || build(&store, &k.key, &opts(&HashSet::new(), &|_| true)).unwrap();
+        assert!(g().loading);
+        web(&store, &c);
+        for kind in [Kind::Service, Kind::Job, Kind::GitRepository] {
+            store.replace_all(&c, kind, vec![]);
+        }
+        assert!(!g().loading);
+        // A kind that fails or reconnects brings nothing more: not loading.
+        store.set_error(&c, Kind::Service, Some("connection reset".into()));
+        assert!(!g().loading);
+        // Kinds the cluster does not serve are not waited for.
+        let k2 = kustomization(&c, &["ns_x_source.toolkit.fluxcd.io_HelmRepository"]);
+        let g2 = |served: &dyn Fn(Kind) -> bool| {
+            store.replace_all(&c, Kind::Kustomization, vec![k2.clone()]);
+            build(&store, &k2.key, &opts(&HashSet::new(), served)).unwrap()
+        };
+        assert!(g2(&|_| true).loading);
+        assert!(!g2(&|k| k != Kind::HelmRepository).loading);
+    }
+
+    #[test]
+    fn children_of_kind_cover_an_expanded_group() {
+        let store = Store::new();
+        let c = ClusterId::new("a");
+        let ids: Vec<String> = (0..8).map(|i| format!("ns_cm{i}__ConfigMap")).collect();
+        let mut ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        ids.push("ns_web_apps_Deployment");
+        let k = kustomization(&c, &ids);
+        store.replace_all(&c, Kind::Kustomization, vec![k.clone()]);
+        web(&store, &c);
+        let group = format!(
+            "{}#ConfigMap",
+            id_of("Kustomization", Some("flux-system"), "apps")
+        );
+        let expanded = HashSet::from([group]);
+        let g = build(&store, &k.key, &opts(&expanded, &|_| true)).unwrap();
+        let shown = g.children_of_kind(g.root, &g.nodes[g.root].id, "ConfigMap");
+        assert_eq!(shown.len(), 8);
+        assert!(shown.iter().all(|&i| g.nodes[i].kind == "ConfigMap"));
+        assert!(g.children_of_kind(g.root, "nope", "ConfigMap").is_empty());
     }
 
     #[test]

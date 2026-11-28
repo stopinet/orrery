@@ -26,6 +26,9 @@ const GAP_X: f32 = 72.;
 const GAP_Y: f32 = 14.;
 const PAD: f32 = 24.;
 const MIN_ZOOM: f32 = 0.25;
+/// Space kept clear above and below revealed nodes: the toolbar and the hint.
+const TOP_CLEAR: f32 = 52.;
+const BOTTOM_CLEAR: f32 = 36.;
 const MAX_ZOOM: f32 = 2.;
 /// Healthy edges.
 const EDGE: u32 = 0x3A4452;
@@ -54,6 +57,19 @@ impl Default for GraphView {
     }
 }
 
+/// What an open added to the graph. Node indices pick the occurrence (one
+/// object can appear more than once); ids are checked against them.
+enum Reveal {
+    /// A nested Kustomization or HelmRelease: its node and everything below.
+    Nested { index: usize, id: String },
+    /// An "N more" group: its parent's children of that kind.
+    Group {
+        parent: usize,
+        parent_id: String,
+        kind: String,
+    },
+}
+
 pub struct GraphPanel {
     key: ObjectKey,
     state: Entity<AppState>,
@@ -66,9 +82,9 @@ pub struct GraphPanel {
     viewport: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The laid-out graph, keyed by the open nodes.
     graph: Throttled<HashSet<String>, Option<Rc<Graph>>>,
-    /// A nested object was just opened (its node index and id): bring what it
-    /// added into view on the next paint that knows the viewport.
-    reveal: Option<(usize, String)>,
+    /// Something was just opened: bring what it added into view on the next
+    /// paint that knows the viewport.
+    reveal: Option<Reveal>,
     _subs: Vec<Subscription>,
 }
 
@@ -185,7 +201,18 @@ impl GraphPanel {
         };
         let clickable = (n.key.is_some() && !is_root) || is_group;
         let key = n.key.clone();
-        let group_id = is_group.then(|| n.id.clone());
+        // A group's id is its parent's id, `#` and the kind.
+        let group = is_group
+            .then(|| {
+                let (parent_id, kind) = n.id.rsplit_once('#')?;
+                Some((
+                    n.id.clone(),
+                    n.parent?,
+                    parent_id.to_string(),
+                    kind.to_string(),
+                ))
+            })
+            .flatten();
         // Nested Kustomizations / HelmReleases open in place from a strip on the right.
         let toggle = n.nested.filter(|n| n.objects > 0).map(|nested| {
             let open_id = format!("{}{}", graph::OPEN_PREFIX, n.id);
@@ -219,7 +246,10 @@ impl GraphPanel {
                     }
                     if !this.view.expanded.remove(&open_id) {
                         this.view.expanded.insert(open_id.clone());
-                        this.reveal = Some((i, node_id.clone()));
+                        this.reveal = Some(Reveal::Nested {
+                            index: i,
+                            id: node_id.clone(),
+                        });
                     }
                     cx.notify();
                 }))
@@ -250,8 +280,13 @@ impl GraphPanel {
                         if this.dragged {
                             return;
                         }
-                        if let Some(id) = &group_id {
+                        if let Some((id, parent, parent_id, kind)) = &group {
                             this.view.expanded.insert(id.clone());
+                            this.reveal = Some(Reveal::Group {
+                                parent: *parent,
+                                parent_id: parent_id.clone(),
+                                kind: kind.clone(),
+                            });
                             cx.notify();
                         } else if let Some(key) = key.clone() {
                             this.state
@@ -325,10 +360,19 @@ fn extent(g: &Graph) -> (f32, f32) {
     (w.max(1.), h.max(1.))
 }
 
-/// The area (x, y, width, height at zoom 1) of the node at `index` with `id`
-/// and everything below it.
-fn subtree_area(g: &Graph, index: usize, id: &str) -> Option<(f32, f32, f32, f32)> {
-    let nodes = g.subtree(index, id)?;
+/// The area (x, y, width, height at zoom 1) of what `r` added, if it is there.
+fn revealed_area(g: &Graph, r: &Reveal) -> Option<(f32, f32, f32, f32)> {
+    let nodes = match r {
+        Reveal::Nested { index, id } => g.subtree(*index, id)?,
+        Reveal::Group {
+            parent,
+            parent_id,
+            kind,
+        } => g.children_of_kind(*parent, parent_id, kind),
+    };
+    if nodes.is_empty() {
+        return None;
+    }
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     for n in nodes.into_iter().map(|i| &g.nodes[i]) {
         let (x, y) = position(n);
@@ -351,23 +395,23 @@ fn reveal(
     area: (f32, f32, f32, f32),
 ) -> Option<((f32, f32), f32)> {
     let (ax, ay, aw, ah) = area;
-    let fit = ((size.0 - 2. * PAD) / aw).min((size.1 - 2. * PAD) / ah);
+    let fit = ((size.0 - 2. * PAD) / aw).min((size.1 - TOP_CLEAR - BOTTOM_CLEAR) / ah);
     let z = fit.min(zoom).max(MIN_ZOOM.min(zoom));
     // Keep the area's top-left corner where it is on screen while zooming.
     let mut x = ax * zoom + pan.0 - ax * z;
     let mut y = ay * zoom + pan.1 - ay * z;
-    let shift = |start: f32, len: f32, view: f32| {
-        let (lo, hi) = (start, start + len);
-        if lo < PAD {
-            PAD - lo
-        } else if hi > view - PAD {
-            (view - PAD - hi).max(PAD - lo)
+    // How far to move [start, start + len] into [min, max], the start winning.
+    let shift = |start: f32, len: f32, min: f32, max: f32| {
+        if start < min {
+            min - start
+        } else if start + len > max {
+            (max - start - len).max(min - start)
         } else {
             0.
         }
     };
-    x += shift(ax * z + x, aw * z, size.0);
-    y += shift(ay * z + y, ah * z, size.1);
+    x += shift(ax * z + x, aw * z, PAD, size.0 - PAD);
+    y += shift(ay * z + y, ah * z, TOP_CLEAR, size.1 - BOTTOM_CLEAR);
     let moved = (x - pan.0).abs() > 0.5 || (y - pan.1).abs() > 0.5 || z != zoom;
     moved.then_some(((x, y), z))
 }
@@ -420,8 +464,8 @@ impl Render for GraphPanel {
         }
         // Kept until the viewport is known; dropped if the node is gone.
         if let Some(view) = self.viewport.get()
-            && let Some((index, id)) = self.reveal.take()
-            && let Some(area) = subtree_area(&g, index, &id)
+            && let Some(r) = self.reveal.take()
+            && let Some(area) = revealed_area(&g, &r)
         {
             let size = (f32::from(view.size.width), f32::from(view.size.height));
             let pan = (f32::from(self.view.pan.x), f32::from(self.view.pan.y));
@@ -514,7 +558,18 @@ impl Render for GraphPanel {
             .bg(c(TABLE))
             .gap(px(6.))
             .items_center()
-            .when(problems > 0, |d| {
+            // Objects (and problems) may still appear while kinds load, so no
+            // count that would change under the user.
+            .when(g.loading, |d| {
+                d.child(
+                    div()
+                        .px(px(6.))
+                        .text_size(px(12.))
+                        .text_color(c(MUTED))
+                        .child("Loading…"),
+                )
+            })
+            .when(!g.loading && problems > 0, |d| {
                 d.child(tone_pill(
                     format!("{problems} need attention"),
                     Tone::Danger,
@@ -644,13 +699,13 @@ impl Render for GraphPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{PAD, reveal};
+    use super::{BOTTOM_CLEAR, PAD, TOP_CLEAR, reveal};
 
     const VIEW: (f32, f32) = (800., 600.);
 
     #[test]
     fn reveal_leaves_visible_areas_alone() {
-        assert_eq!(reveal(VIEW, (24., 24.), 1., (0., 0., 300., 200.)), None);
+        assert_eq!(reveal(VIEW, (24., 60.), 1., (0., 0., 300., 200.)), None);
     }
 
     #[test]
@@ -658,7 +713,7 @@ mod tests {
         // Below the bottom edge: scrolled up just enough, zoom kept.
         let ((x, y), z) = reveal(VIEW, (0., 0.), 1., (100., 500., 200., 200.)).unwrap();
         assert_eq!((x, z), (0., 1.));
-        assert_eq!(500. + y + 200., VIEW.1 - PAD);
+        assert_eq!(500. + y + 200., VIEW.1 - BOTTOM_CLEAR);
     }
 
     #[test]
@@ -667,11 +722,14 @@ mod tests {
         let ((x, y), z) = reveal(VIEW, (0., 0.), 1., (200., 100., 1500., 100.)).unwrap();
         assert!((z - (VIEW.0 - 2. * PAD) / 1500.).abs() < 1e-4);
         assert!((200. * z + x - PAD).abs() < 0.01);
-        assert!(100. * z + y >= PAD);
+        assert!(100. * z + y >= TOP_CLEAR);
         // Too big even at the minimum zoom: its top-left corner is shown.
         let ((x, y), z) = reveal(VIEW, (0., 0.), 1., (200., 300., 9000., 9000.)).unwrap();
         assert_eq!(z, super::MIN_ZOOM);
-        assert!((200. * z + x - PAD).abs() < 0.01 && (300. * z + y - PAD).abs() < 0.01);
+        assert!((200. * z + x - PAD).abs() < 0.01 && (300. * z + y - TOP_CLEAR).abs() < 0.01);
+        // Kept clear of the toolbar: an area just under it moves down.
+        let ((_, y), _) = reveal(VIEW, (0., 0.), 1., (0., 10., 100., 100.)).unwrap();
+        assert_eq!(10. + y, TOP_CLEAR);
         // Never zooms in, even when the area is small.
         let (_, z) = reveal(VIEW, (0., 0.), 0.5, (2000., 0., 100., 100.)).unwrap();
         assert_eq!(z, 0.5);
