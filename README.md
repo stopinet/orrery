@@ -94,8 +94,11 @@ view across clusters.
   codes, node, IP, owner, QoS, image, age, recent events), Events and a read-only,
   tree-sitter highlighted YAML view (`managedFields` hidden by default, Secret
   values never shown).
-- **Logs**: follow, container picker, previous instance, all replicas merged and
-  colour-coded per pod, search, wrap, error lines highlighted.
+- **Logs**: follow, container picker (or all containers), previous instance, all
+  replicas merged and colour-coded per pod, search, wrap, error lines highlighted.
+  Deployments, StatefulSets, DaemonSets, ReplicaSets, Jobs, CronJobs and Services have
+  a *Logs* tab too: all their pods (up to 20) merged, with new pods picked up while
+  following and deleted ones marked *gone*; a chip per pod hides or shows its lines.
 - **Health**: per-cluster pod status, nodes ready, warning events (1 h), CPU/memory
   used vs allocatable with a requested marker; pod status by namespace (by cluster or
   combined); a "Needs attention" list ranked by severity.
@@ -209,7 +212,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 Unit tests cover the store, filtering and sorting, status tabs, gauge colour rules,
-quantities, health ranking, the log buffer, fuzzy search, YAML output, kubeconfig and
+quantities, health ranking, the log buffer and which pods a page's logs show, fuzzy search, YAML output, kubeconfig and
 context parsing (multiple files, merge order), object conversion (including the
 generic kinds, Helm releases and CRD printer columns), the JSONPath subset, the custom
 kind registry and navigation, and the resource graphs: the Flux tree and layout,

@@ -32,34 +32,38 @@ pub struct LogRequest {
     pub tail_lines: i64,
 }
 
-/// A running log session. Dropping it stops the streams.
+/// A running log session. Dropping it stops the streams. Sources can be added
+/// and stopped while it runs (pods coming and going); a source's index (the
+/// lines' `source`) never changes.
 pub struct LogSession {
     pub buffer: Arc<LogBuffer>,
     pub sources: Vec<LogSource>,
-    tasks: Vec<JoinHandle<()>>,
+    /// One per source; `None` once stopped (or never started).
+    tasks: Vec<Option<JoinHandle<()>>>,
+    /// How to start more streams; `None` for a failed session.
+    spawner: Option<(Api<Pod>, Handle)>,
+    /// Options for every stream (its `sources` unused).
+    req: LogRequest,
 }
 
 impl LogSession {
     pub(crate) fn start(client: Client, handle: &Handle, req: LogRequest, capacity: usize) -> Self {
-        let buffer = Arc::new(LogBuffer::new(capacity));
         let api: Api<Pod> = Api::namespaced(client, &req.namespace);
-        let tasks = req
-            .sources
-            .iter()
-            .enumerate()
-            .map(|(ix, src)| {
-                let api = api.clone();
-                let buffer = buffer.clone();
-                let src = src.clone();
-                let req = req.clone();
-                handle.spawn(async move { stream_one(api, buffer, ix as u16, src, req).await })
-            })
-            .collect();
-        Self {
-            buffer,
-            sources: req.sources,
-            tasks,
+        let sources = req.sources.clone();
+        let mut session = Self {
+            buffer: Arc::new(LogBuffer::new(capacity)),
+            sources: Vec::new(),
+            tasks: Vec::new(),
+            spawner: Some((api, handle.clone())),
+            req: LogRequest {
+                sources: Vec::new(),
+                ..req
+            },
+        };
+        for src in sources {
+            session.add(src);
         }
+        session
     }
 
     /// A session that only carries an error message.
@@ -70,13 +74,50 @@ impl LogSession {
             buffer,
             sources: Vec::new(),
             tasks: Vec::new(),
+            spawner: None,
+            req: LogRequest {
+                namespace: String::new(),
+                sources: Vec::new(),
+                follow: false,
+                previous: false,
+                tail_lines: 0,
+            },
         }
+    }
+
+    /// Starts streaming `src`; returns its index.
+    pub fn add(&mut self, src: LogSource) -> usize {
+        let ix = self.sources.len();
+        let task = self.spawner.as_ref().map(|(api, handle)| {
+            let (api, buffer) = (api.clone(), self.buffer.clone());
+            let (src, req) = (src.clone(), self.req.clone());
+            handle.spawn(async move { stream_one(api, buffer, ix as u16, src, req).await })
+        });
+        self.sources.push(src);
+        self.tasks.push(task);
+        ix
+    }
+
+    /// Stops streaming source `ix` (its lines stay).
+    pub fn stop(&mut self, ix: usize) {
+        if let Some(t) = self.tasks.get_mut(ix).and_then(Option::take) {
+            t.abort();
+        }
+    }
+
+    /// Whether source `ix` is still streaming (a stream that ended on its own,
+    /// e.g. without follow, counts as stopped).
+    pub fn is_running(&self, ix: usize) -> bool {
+        self.tasks
+            .get(ix)
+            .and_then(Option::as_ref)
+            .is_some_and(|t| !t.is_finished())
     }
 }
 
 impl Drop for LogSession {
     fn drop(&mut self) {
-        for t in &self.tasks {
+        for t in self.tasks.iter().flatten() {
             t.abort();
         }
     }

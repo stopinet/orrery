@@ -3,10 +3,71 @@
 //! Stream tasks push lines in batches under a short mutex; the UI reads only the
 //! visible range. A monotonically increasing sequence number lets the UI detect new
 //! lines and keep stable positions while old lines are evicted.
+//!
+//! [`pods_of`] picks the pods whose logs a workload's or a Service's page shows.
 
-use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use crate::kind::Kind;
+use crate::object::{Object, ObjectData};
+use crate::store::Store;
+
+/// Kinds whose pods' logs show together on their page (besides a Pod's own).
+pub fn has_pod_logs(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Deployment
+            | Kind::StatefulSet
+            | Kind::DaemonSet
+            | Kind::ReplicaSet
+            | Kind::Job
+            | Kind::CronJob
+            | Kind::Service
+    )
+}
+
+/// The pods of `o`, sorted by name: what a workload created (through its
+/// ReplicaSets or Jobs) or what a Service selects.
+pub fn pods_of(store: &Store, o: &Object) -> Vec<Arc<Object>> {
+    let clusters = std::slice::from_ref(&o.key.cluster);
+    let same_ns = |p: &Object| p.key.namespace == o.key.namespace;
+    let mut pods: Vec<Arc<Object>> = match &o.data {
+        ObjectData::Service(s) => {
+            if s.selector.is_empty() {
+                return Vec::new();
+            }
+            store
+                .list(clusters, Kind::Pod)
+                .into_iter()
+                .filter(|p| {
+                    same_ns(p)
+                        && s.selector
+                            .iter()
+                            .all(|(k, v)| p.label(k) == Some(v.as_str()))
+                })
+                .collect()
+        }
+        _ => {
+            // Owners: the object, then what it owns among ReplicaSets and Jobs.
+            let mut owners: HashSet<&str> = HashSet::from([o.uid.as_str()]);
+            let middle: Vec<Arc<Object>> = [Kind::ReplicaSet, Kind::Job]
+                .into_iter()
+                .flat_map(|k| store.list(clusters, k))
+                .filter(|m| same_ns(m) && m.owners.iter().any(|r| r.uid == o.uid))
+                .collect();
+            owners.extend(middle.iter().map(|m| m.uid.as_str()));
+            store
+                .list(clusters, Kind::Pod)
+                .into_iter()
+                .filter(|p| same_ns(p) && p.owners.iter().any(|r| owners.contains(r.uid.as_str())))
+                .collect()
+        }
+    };
+    pods.sort_by(|a, b| a.key.name.cmp(&b.key.name));
+    pods
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogLevel {
@@ -290,6 +351,84 @@ impl LogBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cluster::ClusterId;
+    use crate::graph::tests::{obj, owned_by, pod_of, web, workload};
+    use crate::object::{ObjectKey, ServiceInfo};
+
+    #[test]
+    fn pods_of_workloads_and_services() {
+        let store = Store::new();
+        let c = ClusterId::new("a");
+        web(&store, &c);
+        let get = |kind, name| {
+            store
+                .get(&ObjectKey::new(c.clone(), kind, Some("ns"), name))
+                .unwrap()
+        };
+        let names = |pods: Vec<Arc<Object>>| {
+            pods.iter()
+                .map(|p| p.name().to_string())
+                .collect::<Vec<_>>()
+        };
+        // Through the ReplicaSet, and from the ReplicaSet itself.
+        let both = ["web-new-a", "web-new-b"];
+        assert_eq!(names(pods_of(&store, &get(Kind::Deployment, "web"))), both);
+        assert_eq!(
+            names(pods_of(&store, &get(Kind::ReplicaSet, "web-new"))),
+            both
+        );
+        // A CronJob's pods belong to its Jobs.
+        store.replace_all(
+            &c,
+            Kind::CronJob,
+            vec![obj(&c, Kind::CronJob, "ns", "nightly", workload(0, 0))],
+        );
+        store.replace_all(
+            &c,
+            Kind::Job,
+            vec![owned_by(
+                obj(&c, Kind::Job, "ns", "nightly-1", workload(1, 0)),
+                "CronJob",
+                "nightly",
+            )],
+        );
+        let mut pods = store.list(std::slice::from_ref(&c), Kind::Pod);
+        let run = owned_by(
+            crate::object::testutil::pod(c.as_str(), "ns", "nightly-1-x", "Running"),
+            "Job",
+            "nightly-1",
+        );
+        pods.push(Arc::new(run));
+        // Same owner name in another namespace does not count.
+        let mut stray = pod_of(&c, "elsewhere", "Running", "web-new");
+        stray.key.namespace = Some("other".into());
+        pods.push(Arc::new(stray));
+        store.replace_all(&c, Kind::Pod, pods.iter().map(|p| (**p).clone()).collect());
+        assert_eq!(
+            names(pods_of(&store, &get(Kind::CronJob, "nightly"))),
+            ["nightly-1-x"]
+        );
+        assert_eq!(names(pods_of(&store, &get(Kind::Deployment, "web"))), both);
+        // A Service: the pods it selects; none without a selector.
+        let svc = |name: &str, sel: &[(&str, &str)]| {
+            obj(
+                &c,
+                Kind::Service,
+                "ns",
+                name,
+                ObjectData::Service(ServiceInfo {
+                    selector: sel
+                        .iter()
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .collect(),
+                    ..Default::default()
+                }),
+            )
+        };
+        assert_eq!(names(pods_of(&store, &svc("web", &[("app", "web")]))), both);
+        assert!(pods_of(&store, &svc("ext", &[])).is_empty());
+        assert!(has_pod_logs(Kind::CronJob) && !has_pod_logs(Kind::Pod));
+    }
 
     #[test]
     fn ring_evicts_and_keeps_seq() {

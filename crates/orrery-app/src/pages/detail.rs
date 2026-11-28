@@ -1431,7 +1431,7 @@ impl Render for DetailPage {
             .border_b_1()
             .border_color(c(BORDER_SOFT));
         let mut tab_list = vec![(Tab::Summary, "Summary")];
-        if is_pod {
+        if is_pod || orrery_core::logs::has_pod_logs(self.key.kind) {
             tab_list.push((Tab::Logs, "Logs"));
         }
         if orrery_core::graph::has_graph(self.key.kind) {

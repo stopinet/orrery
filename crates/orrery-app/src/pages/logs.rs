@@ -1,12 +1,15 @@
-//! Log viewer: follow, container picker, previous instance, all replicas (merged,
-//! colour-coded per pod), search, wrap, error highlighting.
+//! Log viewer: follow, container picker (or all containers), previous instance,
+//! all replicas (merged, colour-coded per pod), search, wrap, error highlighting.
+//! On a workload's or a Service's page it streams all their pods, picks up new
+//! ones and stops those that are gone; chips per pod filter the lines.
 //!
 //! Lines live in a `LogBuffer` filled by tokio tasks; a 50 ms poll on the GPUI
 //! executor picks up new lines and splices them into a virtualized `list`, so the
 //! cost per frame is bounded by the visible rows, not the line rate.
 
+use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -26,13 +29,30 @@ use crate::widgets::*;
 
 /// Distinct, muted colours for merged replica streams.
 const SOURCE_COLORS: [u32; 6] = [0xDB9A94, 0x8DAFD8, 0xB3A5D2, 0x93C29C, 0xD6BD80, 0x7FC4C4];
+/// Pods streamed at once on a workload's page.
+const MAX_PODS: usize = 20;
+/// How often the pods of a workload are checked for new and gone ones.
+const SYNC_EVERY: Duration = Duration::from_secs(1);
 
 pub struct LogsPanel {
     state: Entity<AppState>,
-    pod: ObjectKey,
+    /// A pod, or a workload / Service whose pods are shown.
+    target: ObjectKey,
     containers: Vec<String>,
     container: String,
+    /// Every container of every pod (one stream each).
+    all_containers: bool,
+    /// For a pod: its controller's other pods too.
     all_replicas: bool,
+    /// Pods streamed, in the order they were added (their colour).
+    pods: Vec<String>,
+    /// Streamed pods no longer in the store (their streams stopped).
+    gone: HashSet<String>,
+    /// Pods the target has (more than `pods` when capped).
+    total_pods: usize,
+    /// Pods whose lines are filtered out.
+    hidden: HashSet<String>,
+    synced: Instant,
     previous: bool,
     follow: bool,
     wrap: bool,
@@ -43,7 +63,7 @@ pub struct LogsPanel {
     buffer: Option<Arc<LogBuffer>>,
     /// Sequence number of item 0 in the list (unfiltered mode).
     base_seq: u64,
-    /// Matching sequence numbers when searching.
+    /// Matching sequence numbers when searching or filtering pods.
     matches: Vec<u64>,
     scanned_to: u64,
     shown: usize,
@@ -79,6 +99,33 @@ pub fn replica_pods(pods: &[Arc<Object>], pod: &Object) -> Vec<Arc<Object>> {
     out
 }
 
+/// Whether a stream from `pod` is wanted for `container`. A pod's own page
+/// streams the chosen container whatever happens; a workload's pods are
+/// skipped when they do not have it (mid-rollout to a renamed container).
+fn sources_for(pod: &Object, container: &str, all: bool, strict: bool) -> Vec<LogSource> {
+    let names: Vec<&str> = pod
+        .pod()
+        .map(|p| {
+            p.containers
+                .iter()
+                .filter(|c| !c.init)
+                .map(|c| c.name.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    let source = |c: &str| LogSource {
+        pod: pod.name().to_string(),
+        container: c.to_string(),
+    };
+    if all {
+        names.into_iter().map(source).collect()
+    } else if !strict || names.contains(&container) {
+        vec![source(container)]
+    } else {
+        Vec::new()
+    }
+}
+
 /// Short pod label for merged logs: the last name segment (`x2k4q`).
 pub fn short_pod(name: &str) -> &str {
     name.rsplit('-')
@@ -90,7 +137,7 @@ pub fn short_pod(name: &str) -> &str {
 impl LogsPanel {
     pub fn new(
         state: Entity<AppState>,
-        pod: ObjectKey,
+        target: ObjectKey,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -117,10 +164,16 @@ impl LogsPanel {
         ];
         let mut this = Self {
             state,
-            pod,
+            target,
             containers: Vec::new(),
             container: String::new(),
+            all_containers: false,
             all_replicas: false,
+            pods: Vec::new(),
+            gone: HashSet::new(),
+            total_pods: 0,
+            hidden: HashSet::new(),
+            synced: Instant::now(),
             previous: false,
             follow: true,
             wrap: false,
@@ -144,53 +197,78 @@ impl LogsPanel {
         this
     }
 
-    fn pod_object(&self, cx: &App) -> Option<Arc<Object>> {
-        self.state.read(cx).store.get(&self.pod)
+    fn target_object(&self, cx: &App) -> Option<Arc<Object>> {
+        self.state.read(cx).store.get(&self.target)
+    }
+
+    fn is_pod(&self) -> bool {
+        self.target.kind == Kind::Pod
+    }
+
+    /// The pods to stream for the current options, or `None` while the target is
+    /// not in the store.
+    fn wanted_pods(&self, cx: &App) -> Option<Vec<Arc<Object>>> {
+        let o = self.target_object(cx)?;
+        let store = &self.state.read(cx).store;
+        Some(if !self.is_pod() {
+            orrery_core::logs::pods_of(store, &o)
+        } else if self.all_replicas {
+            replica_pods(
+                &store.list(std::slice::from_ref(&o.key.cluster), Kind::Pod),
+                &o,
+            )
+        } else {
+            vec![o]
+        })
     }
 
     /// (Re)opens the log streams for the current options.
     fn restart(&mut self, cx: &mut Context<Self>) {
         self.session = None;
-        let Some(pod) = self.pod_object(cx) else {
-            // Pod not in the store yet (watch syncing): try again on the next poll.
+        let Some(wanted) = self.wanted_pods(cx) else {
+            // Not in the store yet (watch syncing): try again on the next poll.
             return;
         };
-        if let Some(p) = pod.pod() {
-            self.containers = p
-                .containers
-                .iter()
-                .filter(|c| !c.init)
-                .map(|c| c.name.clone())
-                .collect();
-            if self.container.is_empty() || !p.containers.iter().any(|c| c.name == self.container) {
-                self.container = self.containers.first().cloned().unwrap_or_default();
+        // Container names across the pods, in their order.
+        self.containers.clear();
+        for p in wanted.iter().filter_map(|p| p.pod()) {
+            for c in p.containers.iter().filter(|c| !c.init) {
+                if !self.containers.contains(&c.name) {
+                    self.containers.push(c.name.clone());
+                }
             }
         }
-        let pods = if self.all_replicas {
-            let all = self
-                .state
-                .read(cx)
-                .store
-                .list(std::slice::from_ref(&pod.key.cluster), Kind::Pod);
-            replica_pods(&all, &pod)
-        } else {
-            vec![pod.clone()]
-        };
-        let sources: Vec<LogSource> = pods
+        if !self.containers.contains(&self.container) {
+            self.container = self.containers.first().cloned().unwrap_or_default();
+        }
+        self.all_containers &= self.containers.len() > 1;
+        self.total_pods = wanted.len();
+        let streamed = &wanted[..wanted.len().min(MAX_PODS)];
+        let strict = !self.is_pod();
+        let sources: Vec<LogSource> = streamed
             .iter()
-            .map(|p| LogSource {
-                pod: p.name().to_string(),
-                container: self.container.clone(),
-            })
+            .flat_map(|p| sources_for(p, &self.container, self.all_containers, strict))
             .collect();
+        self.pods = streamed.iter().map(|p| p.name().to_string()).collect();
+        self.gone.clear();
+        self.hidden.retain(|h| self.pods.contains(h));
+        self.synced = Instant::now();
         let req = LogRequest {
-            namespace: pod.namespace().to_string(),
+            namespace: self.target.namespace().to_string(),
+            tail_lines: if sources.len() > 1 || !self.is_pod() {
+                300
+            } else {
+                1000
+            },
             sources,
             follow: self.follow,
             previous: self.previous,
-            tail_lines: if self.all_replicas { 300 } else { 1000 },
         };
-        let session = self.state.read(cx).manager.open_logs(&pod.key.cluster, req);
+        let session = self
+            .state
+            .read(cx)
+            .manager
+            .open_logs(&self.target.cluster, req);
         self.buffer = Some(session.buffer.clone());
         self.session = Some(session);
         self.base_seq = 0;
@@ -204,6 +282,55 @@ impl LogsPanel {
             self.list.set_follow_mode(FollowMode::Tail);
         }
         cx.notify();
+    }
+
+    /// Streams pods that appeared and stops those that are gone (a rollout,
+    /// scaling). Only while following: a finished read is a snapshot.
+    fn sync_pods(&mut self, cx: &mut Context<Self>) {
+        if self.synced.elapsed() < SYNC_EVERY
+            || !self.follow
+            || self.previous
+            || (self.is_pod() && !self.all_replicas)
+        {
+            return;
+        }
+        self.synced = Instant::now();
+        let Some(wanted) = self.wanted_pods(cx) else {
+            return;
+        };
+        let strict = !self.is_pod();
+        let Some(session) = self.session.as_mut() else {
+            return;
+        };
+        self.total_pods = wanted.len();
+        let names: HashSet<&str> = wanted.iter().map(|p| p.name()).collect();
+        for pod in &self.pods {
+            if !names.contains(pod.as_str()) && self.gone.insert(pod.clone()) {
+                for ix in 0..session.sources.len() {
+                    if session.sources[ix].pod == *pod {
+                        session.stop(ix);
+                    }
+                }
+            }
+        }
+        for p in &wanted {
+            if self.pods.len() - self.gone.len() >= MAX_PODS {
+                break;
+            }
+            if self.pods.iter().any(|n| n == p.name()) {
+                continue;
+            }
+            self.pods.push(p.name().to_string());
+            for src in sources_for(p, &self.container, self.all_containers, strict) {
+                session.add(src);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Lines are narrowed down (search or hidden pods): the list shows `matches`.
+    fn filtering(&self) -> bool {
+        !self.query.is_empty() || !self.hidden.is_empty()
     }
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
@@ -235,11 +362,12 @@ impl LogsPanel {
 
     fn poll_inner(&mut self, cx: &mut Context<Self>) {
         if self.session.is_none() {
-            if self.pod_object(cx).is_some() {
+            if self.target_object(cx).is_some() {
                 self.restart(cx);
             }
             return;
         }
+        self.sync_pods(cx);
         let Some(buf) = self.buffer.clone() else {
             return;
         };
@@ -253,7 +381,7 @@ impl LogsPanel {
             return;
         }
         let pushed = buf.pushed();
-        if self.query.is_empty() {
+        if !self.filtering() {
             // Drop evicted lines from the front, append new ones at the end.
             let first = buf.first_seq();
             if first > self.base_seq {
@@ -275,7 +403,20 @@ impl LogsPanel {
                 return;
             }
             let needle = self.query.to_lowercase();
-            let new = buf.scan_since(self.scanned_to, |l| l.text.to_lowercase().contains(&needle));
+            let hidden: Vec<bool> = self
+                .session
+                .as_ref()
+                .map(|s| {
+                    s.sources
+                        .iter()
+                        .map(|src| self.hidden.contains(&src.pod))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let new = buf.scan_since(self.scanned_to, |l| {
+                !hidden.get(l.source as usize).copied().unwrap_or(false)
+                    && (needle.is_empty() || l.text.to_lowercase().contains(&needle))
+            });
             self.scanned_to = pushed;
             if !new.is_empty() {
                 let n = new.len();
@@ -289,7 +430,7 @@ impl LogsPanel {
 
     fn line_at(&self, ix: usize) -> Option<LogLine> {
         let buf = self.buffer.as_ref()?;
-        if self.query.is_empty() {
+        if !self.filtering() {
             let seq = self.base_seq + ix as u64;
             buf.range(seq..seq + 1).into_iter().next()
         } else {
@@ -302,11 +443,22 @@ impl LogsPanel {
         let Some(line) = self.line_at(ix) else {
             return div().h(px(21.)).into_any_element();
         };
-        let multi = self.session.as_ref().is_some_and(|s| s.sources.len() > 1);
+        let multi = self.pods.len() > 1 || self.all_containers;
         let source = self
             .session
             .as_ref()
             .and_then(|s| s.sources.get(line.source as usize));
+        let pod_ix = source
+            .and_then(|s| self.pods.iter().position(|p| *p == s.pod))
+            .unwrap_or(0);
+        let label = source.map(|s| {
+            if self.all_containers {
+                format!("{}/{}", short_pod(&s.pod), s.container)
+            } else {
+                short_pod(&s.pod).to_string()
+            }
+        });
+        let label_w = if self.all_containers { 132. } else { 54. };
         let lvl_color = match line.level {
             LogLevel::Error => DANGER_TEXT,
             LogLevel::Warn => WARNING,
@@ -331,14 +483,15 @@ impl LogsPanel {
                     .text_color(c(FAINT))
                     .child(line.short_time().to_string()),
             )
-            .when_some(source.filter(|_| multi), |d, s| {
+            .when_some(label.filter(|_| multi), |d, label| {
                 d.child(
                     div()
                         .flex_none()
-                        .w(px(54.))
+                        .w(px(label_w))
                         .overflow_hidden()
-                        .text_color(c(SOURCE_COLORS[line.source as usize % SOURCE_COLORS.len()]))
-                        .child(short_pod(&s.pod).to_string()),
+                        .whitespace_nowrap()
+                        .text_color(c(SOURCE_COLORS[pod_ix % SOURCE_COLORS.len()]))
+                        .child(label),
                 )
             })
             .child(
@@ -368,17 +521,20 @@ impl LogsPanel {
     }
 
     fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let replicas = self
-            .pod_object(cx)
-            .map(|p| {
-                let all = self
-                    .state
-                    .read(cx)
-                    .store
-                    .list(std::slice::from_ref(&p.key.cluster), Kind::Pod);
-                replica_pods(&all, &p).len()
-            })
-            .unwrap_or(1);
+        let replicas = if self.is_pod() {
+            self.target_object(cx)
+                .map(|p| {
+                    let all = self
+                        .state
+                        .read(cx)
+                        .store
+                        .list(std::slice::from_ref(&p.key.cluster), Kind::Pod);
+                    replica_pods(&all, &p).len()
+                })
+                .unwrap_or(1)
+        } else {
+            0
+        };
         let containers = self.containers.clone();
         let this = cx.entity();
         let picker = Popover::new("container-picker")
@@ -394,7 +550,9 @@ impl LogsPanel {
                     .text_size(px(13.))
                     .label(format!(
                         "{} ▾",
-                        if self.container.is_empty() {
+                        if self.all_containers {
+                            "All containers"
+                        } else if self.container.is_empty() {
                             "container"
                         } else {
                             &self.container
@@ -410,9 +568,13 @@ impl LogsPanel {
             .w(px(220.))
             .content(move |_, _, _| {
                 let mut list = v_flex().gap(px(1.));
-                for name in &containers {
+                let entries = containers
+                    .iter()
+                    .map(|n| Some(n.clone()))
+                    .chain((containers.len() > 1).then_some(None));
+                for entry in entries {
                     let page = this.clone();
-                    let n = name.clone();
+                    let name = entry.clone().unwrap_or_else(|| "All containers".into());
                     list = list.child(
                         div()
                             .id(SharedString::from(format!("ctr-{name}")))
@@ -425,10 +587,17 @@ impl LogsPanel {
                             .text_size(px(12.5))
                             .cursor_pointer()
                             .hover(|s| s.bg(c(SELECTED_BG)))
+                            .when(entry.is_none(), |d| d.font_family(UI_FONT))
                             .child(name.clone())
                             .on_click(move |_, _, cx| {
                                 page.update(cx, |p, cx| {
-                                    p.container = n.clone();
+                                    match &entry {
+                                        Some(n) => {
+                                            p.container = n.clone();
+                                            p.all_containers = false;
+                                        }
+                                        None => p.all_containers = true,
+                                    }
                                     p.container_open = false;
                                     p.restart(cx);
                                 })
@@ -445,17 +614,19 @@ impl LogsPanel {
             .border_b_1()
             .border_color(c(ROW_BORDER))
             .child(picker)
-            .child(
-                Self::toggle_btn(
-                    "all-replicas",
-                    format!("All {replicas} replicas"),
-                    self.all_replicas,
+            .when(self.is_pod(), |d| {
+                d.child(
+                    Self::toggle_btn(
+                        "all-replicas",
+                        format!("All {replicas} replicas"),
+                        self.all_replicas,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.all_replicas = !this.all_replicas;
+                        this.restart(cx);
+                    })),
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.all_replicas = !this.all_replicas;
-                    this.restart(cx);
-                })),
-            )
+            })
             .child(
                 Self::toggle_btn("previous", "Previous instance", self.previous).on_click(
                     cx.listener(|this, _, _, cx| {
@@ -530,12 +701,92 @@ impl LogsPanel {
     }
 }
 
+impl LogsPanel {
+    /// One chip per streamed pod in its colour: click to hide or show its lines.
+    fn render_pods(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut row = h_flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .px(px(12.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(c(ROW_BORDER))
+            .text_size(px(12.));
+        for (i, pod) in self.pods.iter().enumerate() {
+            let hidden = self.hidden.contains(pod);
+            let gone = self.gone.contains(pod);
+            let color = SOURCE_COLORS[i % SOURCE_COLORS.len()];
+            let name = pod.clone();
+            row = row.child(
+                h_flex()
+                    .id(SharedString::from(format!("logpod-{pod}")))
+                    .gap(px(6.))
+                    .h(px(24.))
+                    .px(px(8.))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(c(if hidden { ROW_BORDER } else { CONTROL_BORDER }))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(SELECTED_BG)))
+                    .when(hidden, |d| d.opacity(0.45))
+                    .child(div().size(px(8.)).rounded_full().bg(c(color)))
+                    .child(
+                        div()
+                            .font_family(MONO_FONT)
+                            .text_color(c(if gone { FAINT } else { TEXT_SOFT }))
+                            .child(short_pod(pod).to_string()),
+                    )
+                    .when(gone, |d| d.child(div().text_color(c(FAINT)).child("gone")))
+                    .tooltip({
+                        let tip = format!(
+                            "{pod}{} · click to {}",
+                            if gone { " (deleted)" } else { "" },
+                            if hidden { "show" } else { "hide" }
+                        );
+                        move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                .build(window, cx)
+                        }
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.hidden.remove(&name) {
+                            this.hidden.insert(name.clone());
+                        }
+                        this.rebuild(cx);
+                    })),
+            );
+        }
+        if !self.hidden.is_empty() {
+            row = row.child(
+                div()
+                    .id("logpods-all")
+                    .px(px(4.))
+                    .text_color(c(LINK))
+                    .cursor_pointer()
+                    .child("Show all")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.hidden.clear();
+                        this.rebuild(cx);
+                    })),
+            );
+        }
+        if self.total_pods > self.pods.len() - self.gone.len() {
+            row = row.child(div().text_color(c(LABEL)).child(format!(
+                "Streaming {} of {} pods",
+                self.pods.len() - self.gone.len(),
+                self.total_pods
+            )));
+        }
+        row
+    }
+}
+
 impl Render for LogsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         let sources = self.session.as_ref().map(|s| s.sources.len()).unwrap_or(0);
         let retained = self.buffer.as_ref().map(|b| b.len()).unwrap_or(0);
-        let errors_note = if self.query.is_empty() {
+        let errors_note = if !self.filtering() {
             format!(
                 "{sources} {} · {} lines",
                 if sources == 1 { "stream" } else { "streams" },
@@ -543,7 +794,7 @@ impl Render for LogsPanel {
             )
         } else {
             format!(
-                "{} matches of {} lines",
+                "{} of {} lines",
                 crate::pages::hub::fmt_count(self.matches.len()),
                 crate::pages::hub::fmt_count(retained)
             )
@@ -557,6 +808,19 @@ impl Render for LogsPanel {
             .bg(c(CODE))
             .overflow_hidden()
             .child(self.render_toolbar(cx))
+            .when(self.pods.len() > 1, |d| d.child(self.render_pods(cx)))
+            .when(
+                self.session.is_some() && self.pods.is_empty() && !self.is_pod(),
+                |d| {
+                    d.child(
+                        div()
+                            .p(px(16.))
+                            .text_size(px(12.5))
+                            .text_color(c(MUTED))
+                            .child("No pods yet. Their logs show here as they start."),
+                    )
+                },
+            )
             .child(
                 div().flex_1().min_h_0().py(px(8.)).child(
                     list(self.list.clone(), move |ix, _, cx| {
@@ -589,7 +853,7 @@ impl Render for LogsPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{replica_pods, short_pod};
+    use super::{replica_pods, short_pod, sources_for};
     use orrery_core::object::OwnerRef;
     use orrery_core::{Kind, Object, ObjectKey};
     use std::sync::Arc;
@@ -656,5 +920,43 @@ mod tests {
             vec!["web-1", "web-2"]
         );
         assert_eq!(replica_pods(&all, &all[3]).len(), 1);
+    }
+
+    #[test]
+    fn sources_follow_the_container_choice() {
+        use orrery_core::object::{ContainerInfo, ContainerState, ObjectData, Resources};
+        let mut p = pod("web-1", Some("rs-a"));
+        if let ObjectData::Pod(info) = &mut p.data {
+            for (name, init) in [("setup", true), ("web", false), ("proxy", false)] {
+                info.containers.push(ContainerInfo {
+                    name: name.into(),
+                    image: String::new(),
+                    init,
+                    ready: true,
+                    restarts: 0,
+                    state: ContainerState::Unknown,
+                    last_terminated: None,
+                    requests: Resources::default(),
+                    limits: Resources::default(),
+                });
+            }
+        }
+        let names = |v: Vec<orrery_kube::LogSource>| {
+            v.into_iter()
+                .map(|s| format!("{}/{}", s.pod, s.container))
+                .collect::<Vec<_>>()
+        };
+        // Every container but init ones.
+        assert_eq!(
+            names(sources_for(&p, "web", true, true)),
+            ["web-1/web", "web-1/proxy"]
+        );
+        assert_eq!(
+            names(sources_for(&p, "proxy", false, true)),
+            ["web-1/proxy"]
+        );
+        // A workload's pod without the container is skipped; a pod's own page asks anyway.
+        assert!(sources_for(&p, "old", false, true).is_empty());
+        assert_eq!(names(sources_for(&p, "old", false, false)), ["web-1/old"]);
     }
 }
