@@ -62,11 +62,12 @@ impl Default for GraphView {
 enum Reveal {
     /// A nested Kustomization or HelmRelease: its node and everything below.
     Nested { index: usize, id: String },
-    /// An "N more" group: its parent's children of that kind.
+    /// An "N more" group: the members it hid.
     Group {
         parent: usize,
         parent_id: String,
         kind: String,
+        group: String,
     },
 }
 
@@ -201,15 +202,16 @@ impl GraphPanel {
         };
         let clickable = (n.key.is_some() && !is_root) || is_group;
         let key = n.key.clone();
-        // A group's id is its parent's id, `#` and the kind.
+        // A group's id starts with its parent's id, before the last `#`.
         let group = is_group
             .then(|| {
-                let (parent_id, kind) = n.id.rsplit_once('#')?;
+                let (parent_id, _) = n.id.rsplit_once('#')?;
                 Some((
                     n.id.clone(),
                     n.parent?,
                     parent_id.to_string(),
-                    kind.to_string(),
+                    n.kind.clone(),
+                    n.group.clone(),
                 ))
             })
             .flatten();
@@ -280,12 +282,13 @@ impl GraphPanel {
                         if this.dragged {
                             return;
                         }
-                        if let Some((id, parent, parent_id, kind)) = &group {
+                        if let Some((id, parent, parent_id, kind, api_group)) = &group {
                             this.view.expanded.insert(id.clone());
                             this.reveal = Some(Reveal::Group {
                                 parent: *parent,
                                 parent_id: parent_id.clone(),
                                 kind: kind.clone(),
+                                group: api_group.clone(),
                             });
                             cx.notify();
                         } else if let Some(key) = key.clone() {
@@ -360,6 +363,17 @@ fn extent(g: &Graph) -> (f32, f32) {
     (w.max(1.), h.max(1.))
 }
 
+/// Whether objects may still appear in `g`: a kind it needs is on its first
+/// list and actually being watched (an unreachable or signed-out cluster never
+/// lists, so it is not "loading" forever).
+pub fn loading(
+    manager: &orrery_kube::ClusterManager,
+    cluster: &orrery_core::ClusterId,
+    g: &Graph,
+) -> bool {
+    g.listing.iter().any(|&k| manager.is_watching(cluster, k))
+}
+
 /// The area (x, y, width, height at zoom 1) of what `r` added, if it is there.
 fn revealed_area(g: &Graph, r: &Reveal) -> Option<(f32, f32, f32, f32)> {
     let nodes = match r {
@@ -368,7 +382,8 @@ fn revealed_area(g: &Graph, r: &Reveal) -> Option<(f32, f32, f32, f32)> {
             parent,
             parent_id,
             kind,
-        } => g.children_of_kind(*parent, parent_id, kind),
+            group,
+        } => g.group_members(*parent, parent_id, kind, group),
     };
     if nodes.is_empty() {
         return None;
@@ -539,6 +554,7 @@ impl Render for GraphPanel {
         .size_full();
 
         let problems = g.problems();
+        let loading = loading(&self.state.read(cx).manager, &self.key.cluster, &g);
         let nodes: Vec<AnyElement> = g
             .nodes
             .iter()
@@ -558,9 +574,18 @@ impl Render for GraphPanel {
             .bg(c(TABLE))
             .gap(px(6.))
             .items_center()
-            // Objects (and problems) may still appear while kinds load, so no
-            // count that would change under the user.
-            .when(g.loading, |d| {
+            // Objects (and problems) may still appear while kinds load: say so
+            // rather than show the count as final.
+            .when(problems > 0, |d| {
+                d.child(tone_pill(
+                    format!(
+                        "{problems}{} need attention",
+                        if loading { "+" } else { "" }
+                    ),
+                    Tone::Danger,
+                ))
+            })
+            .when(loading, |d| {
                 d.child(
                     div()
                         .px(px(6.))
@@ -568,12 +593,6 @@ impl Render for GraphPanel {
                         .text_color(c(MUTED))
                         .child("Loading…"),
                 )
-            })
-            .when(!g.loading && problems > 0, |d| {
-                d.child(tone_pill(
-                    format!("{problems} need attention"),
-                    Tone::Danger,
-                ))
             })
             .when(!self.view.expanded.is_empty(), |d| {
                 d.child(zoom_btn("graph-collapse", "Collapse").on_click(cx.listener(

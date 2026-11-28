@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::cluster::ClusterId;
-use crate::inventory::{self, EntryState};
+use crate::inventory::{self, EntryState, Listing};
 use crate::kind::Kind;
 use crate::object::{ContainerState, Object, ObjectData, ObjectKey, StatusClass};
 use crate::store::Store;
@@ -163,9 +163,11 @@ pub struct Graph {
     /// Distinct objects that need attention, including those inside closed
     /// nested objects and groups.
     problem_ids: HashSet<String>,
-    /// Some kind the graph depends on is still loading, so objects (and
-    /// problems) may still appear.
-    pub loading: bool,
+    /// Kinds the graph depends on whose first list has not completed: objects
+    /// (and problems) may still appear. Whether they will depends on the kind
+    /// being watched at all (the cluster may be unreachable), which the caller
+    /// knows.
+    pub listing: Vec<Kind>,
 }
 
 impl Graph {
@@ -174,38 +176,44 @@ impl Graph {
     /// under its ReplicaSet and a Service), so `index` picks the occurrence;
     /// `id` is looked up only if a rebuild moved it.
     pub fn subtree(&self, index: usize, id: &str) -> Option<Vec<usize>> {
-        let root = match self.nodes.get(index) {
-            Some(n) if n.id == id => index,
-            _ => self.nodes.iter().position(|n| n.id == id)?,
-        };
-        let under = |mut i: usize| loop {
-            if i == root {
-                return true;
-            }
-            match self.nodes[i].parent {
-                Some(p) => i = p,
-                None => return false,
-            }
-        };
-        Some((0..self.nodes.len()).filter(|&i| under(i)).collect())
+        let root = self.find(index, id)?;
+        // Nodes are in pre-order: what is below a node directly follows it.
+        let depth = self.nodes[root].depth;
+        let end = (root + 1..self.nodes.len())
+            .find(|&i| self.nodes[i].depth <= depth)
+            .unwrap_or(self.nodes.len());
+        Some((root..end).collect())
     }
 
-    /// Indices of the `kind` children of the node at `parent` with `parent_id`,
-    /// and everything below them: what expanding their "N more" group showed.
-    pub fn children_of_kind(&self, parent: usize, parent_id: &str, kind: &str) -> Vec<usize> {
-        let Some(p) = self
-            .subtree(parent, parent_id)
-            .and_then(|s| s.first().copied())
-        else {
+    /// The members of the expanded "N more" group of `kind` (in API `group`)
+    /// under the node at `parent` with `parent_id` that the group used to hide.
+    pub fn group_members(
+        &self,
+        parent: usize,
+        parent_id: &str,
+        kind: &str,
+        group: &str,
+    ) -> Vec<usize> {
+        let Some(below) = self.subtree(parent, parent_id) else {
             return Vec::new();
         };
-        let mut out = Vec::new();
-        for (i, n) in self.nodes.iter().enumerate() {
-            if n.parent == Some(p) && n.kind == kind {
-                out.extend(self.subtree(i, &n.id.clone()).unwrap_or_default());
-            }
+        let depth = self.nodes[below[0]].depth + 1;
+        below
+            .into_iter()
+            .filter(|&i| {
+                let n = &self.nodes[i];
+                n.depth == depth && n.kind == kind && n.group == group
+            })
+            .skip(SHOWN_WHEN_GROUPED)
+            .collect()
+    }
+
+    /// The node at `index` if it has `id`, else the first node with `id`.
+    fn find(&self, index: usize, id: &str) -> Option<usize> {
+        match self.nodes.get(index) {
+            Some(n) if n.id == id => Some(index),
+            _ => self.nodes.iter().position(|n| n.id == id),
         }
-        out
     }
 
     /// Distinct objects that need attention (a pod under both its ReplicaSet
@@ -233,10 +241,14 @@ pub struct Options<'a> {
 /// Kinds the graph of `root` needs watched, following nested Kustomizations and
 /// HelmReleases already in the store.
 pub fn watch_kinds(store: &Store, root: &Object) -> Vec<Kind> {
+    needed_kinds(store, Arc::new(root.clone()))
+}
+
+fn needed_kinds(store: &Store, root: Arc<Object>) -> Vec<Kind> {
     let mut kinds: Vec<Kind> = OWNED_KINDS.to_vec();
     kinds.push(Kind::Service);
     let mut seen: HashSet<ObjectKey> = HashSet::new();
-    let mut todo: Vec<Arc<Object>> = vec![Arc::new(root.clone())];
+    let mut todo: Vec<Arc<Object>> = vec![root];
     while let Some(o) = todo.pop() {
         if !seen.insert(o.key.clone()) || seen.len() > 200 {
             continue;
@@ -315,6 +327,16 @@ struct Builder<'a> {
     pods_loaded: bool,
     /// Flux objects on the current path (cycle guard: `flux-system` lists itself).
     flux_path: RefCell<Vec<ObjectKey>>,
+}
+
+/// The id of the "N more" group of `kind` (in API `group`) under `parent_id`;
+/// the parent's id comes first, before the last `#`.
+pub fn group_id(parent_id: &str, kind: &str, group: &str) -> String {
+    if group.is_empty() {
+        format!("{parent_id}#{kind}")
+    } else {
+        format!("{parent_id}#{kind}.{group}")
+    }
 }
 
 fn id_of(kind: &str, ns: Option<&str>, name: &str) -> String {
@@ -579,7 +601,7 @@ impl Builder<'_> {
             {
                 run.push(iter.next().unwrap());
             }
-            let group_id = format!("{parent_id}#{}", run[0].node.kind);
+            let group_id = group_id(parent_id, &run[0].node.kind, &run[0].node.group);
             if run.len() <= GROUP_AFTER
                 || self.opts.expand_all
                 || self.opts.expanded.contains(&group_id)
@@ -747,18 +769,14 @@ pub fn build(store: &Store, root: &ObjectKey, opts: &Options) -> Option<Graph> {
     }
     let mut problem_ids_all = HashSet::new();
     problem_ids(std::slice::from_ref(&tree), &mut problem_ids_all);
-    // Still waiting for a first list (a kind that failed, or that synced and is
-    // reconnecting, has nothing more to bring).
-    let loading = watch_kinds(store, &obj).into_iter().any(|k| {
-        (opts.served)(k)
-            && store
-                .status(&cluster, k)
-                .is_none_or(|s| !s.synced && s.error.is_none())
-    });
+    let listing = needed_kinds(store, obj.clone())
+        .into_iter()
+        .filter(|&k| inventory::listing(store, &cluster, k, opts.served) == Listing::Listing)
+        .collect();
     let mut g = Graph {
         root: root_index,
         problem_ids: problem_ids_all,
-        loading,
+        listing,
         ..Graph::default()
     };
     let mut next_row = 0;
@@ -1344,33 +1362,34 @@ mod tests {
     }
 
     #[test]
-    fn loading_until_every_kind_it_needs_has_listed() {
+    fn lists_the_kinds_it_still_waits_for() {
         let store = Store::new();
         let c = ClusterId::new("a");
         let k = kustomization(&c, &["ns_web_apps_Deployment"]);
         store.replace_all(&c, Kind::Kustomization, vec![k.clone()]);
         let g = || build(&store, &k.key, &opts(&HashSet::new(), &|_| true)).unwrap();
-        assert!(g().loading);
+        assert!(g().listing.contains(&Kind::Pod));
         web(&store, &c);
         for kind in [Kind::Service, Kind::Job, Kind::GitRepository] {
             store.replace_all(&c, kind, vec![]);
         }
-        assert!(!g().loading);
-        // A kind that fails or reconnects brings nothing more: not loading.
+        assert_eq!(g().listing, []);
+        // A kind that failed, or that listed and is reconnecting, brings
+        // nothing more.
         store.set_error(&c, Kind::Service, Some("connection reset".into()));
-        assert!(!g().loading);
+        assert_eq!(g().listing, []);
         // Kinds the cluster does not serve are not waited for.
         let k2 = kustomization(&c, &["ns_x_source.toolkit.fluxcd.io_HelmRepository"]);
         let g2 = |served: &dyn Fn(Kind) -> bool| {
             store.replace_all(&c, Kind::Kustomization, vec![k2.clone()]);
             build(&store, &k2.key, &opts(&HashSet::new(), served)).unwrap()
         };
-        assert!(g2(&|_| true).loading);
-        assert!(!g2(&|k| k != Kind::HelmRepository).loading);
+        assert_eq!(g2(&|_| true).listing, [Kind::HelmRepository]);
+        assert_eq!(g2(&|k| k != Kind::HelmRepository).listing, []);
     }
 
     #[test]
-    fn children_of_kind_cover_an_expanded_group() {
+    fn group_members_are_what_the_group_hid() {
         let store = Store::new();
         let c = ClusterId::new("a");
         let ids: Vec<String> = (0..8).map(|i| format!("ns_cm{i}__ConfigMap")).collect();
@@ -1378,17 +1397,28 @@ mod tests {
         ids.push("ns_web_apps_Deployment");
         let k = kustomization(&c, &ids);
         store.replace_all(&c, Kind::Kustomization, vec![k.clone()]);
+        store.replace_all(&c, Kind::ConfigMap, vec![]);
         web(&store, &c);
-        let group = format!(
-            "{}#ConfigMap",
-            id_of("Kustomization", Some("flux-system"), "apps")
-        );
-        let expanded = HashSet::from([group]);
+        let root_id = id_of("Kustomization", Some("flux-system"), "apps");
+        let closed = build(&store, &k.key, &opts(&HashSet::new(), &|_| true)).unwrap();
+        let group = closed.nodes.iter().find(|n| n.name == "4 more").unwrap();
+        assert_eq!(group.id, group_id(&root_id, "ConfigMap", ""));
+        let expanded = HashSet::from([group.id.clone()]);
         let g = build(&store, &k.key, &opts(&expanded, &|_| true)).unwrap();
-        let shown = g.children_of_kind(g.root, &g.nodes[g.root].id, "ConfigMap");
-        assert_eq!(shown.len(), 8);
-        assert!(shown.iter().all(|&i| g.nodes[i].kind == "ConfigMap"));
-        assert!(g.children_of_kind(g.root, "nope", "ConfigMap").is_empty());
+        let members = g.group_members(g.root, &root_id, "ConfigMap", "");
+        // The 4 it hid, not the 4 shown before, nor the Deployment's subtree.
+        let names: Vec<&str> = members.iter().map(|&i| g.nodes[i].name.as_str()).collect();
+        assert_eq!(names, ["cm4", "cm5", "cm6", "cm7"]);
+        // The API group is part of what a group is.
+        assert!(
+            g.group_members(g.root, &root_id, "ConfigMap", "x.io")
+                .is_empty()
+        );
+        assert!(g.group_members(g.root, "nope", "ConfigMap", "").is_empty());
+        assert_ne!(
+            group_id("p", "Kustomization", "a.io"),
+            group_id("p", "Kustomization", "b.io")
+        );
     }
 
     #[test]

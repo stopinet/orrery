@@ -65,25 +65,51 @@ pub fn kinds(entries: &[InventoryEntry]) -> Vec<Kind> {
     out
 }
 
-/// Why an object of `kind` is not in the store: the cluster does not serve the
-/// kind, its list failed before it ever completed (e.g. forbidden), it is still
-/// loading, or it is loaded and the object does not exist. An error on a kind
-/// that already synced is a watch reconnecting, so it counts as loading.
+/// Where the store is with one kind of one cluster. Everything that asks
+/// whether a kind is loaded (inventory rows, graph nodes, whether a graph is
+/// still loading) goes through this, so they agree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Listing {
+    /// The cluster does not serve the kind.
+    NotServed,
+    /// Its first list has not completed (or has not started).
+    Listing,
+    /// Its first list failed (e.g. forbidden); the error. A watch retrying
+    /// after a timeout lands here too until it lists.
+    Failed(String),
+    /// It has listed. An error after that is a watch reconnecting: the last
+    /// list stands.
+    Listed,
+}
+
+pub fn listing(
+    store: &Store,
+    cluster: &ClusterId,
+    kind: Kind,
+    served: &dyn Fn(Kind) -> bool,
+) -> Listing {
+    if !served(kind) {
+        return Listing::NotServed;
+    }
+    match store.status(cluster, kind) {
+        Some(s) if s.synced => Listing::Listed,
+        Some(s) if s.error.is_some() => Listing::Failed(s.error.unwrap_or_default()),
+        _ => Listing::Listing,
+    }
+}
+
+/// Why an object of `kind` is not in the store (see [`Listing`]).
 pub fn absent(
     store: &Store,
     cluster: &ClusterId,
     kind: Kind,
     served: &dyn Fn(Kind) -> bool,
 ) -> EntryState {
-    if !served(kind) {
-        return EntryState::NotWatched;
-    }
-    match store.status(cluster, kind) {
-        Some(s) if s.synced && s.error.is_none() => EntryState::Missing,
-        Some(s) if !s.synced && s.error.is_some() => {
-            EntryState::Failed(s.error.unwrap_or_default())
-        }
-        _ => EntryState::Loading,
+    match listing(store, cluster, kind, served) {
+        Listing::NotServed => EntryState::NotWatched,
+        Listing::Listing => EntryState::Loading,
+        Listing::Failed(e) => EntryState::Failed(e),
+        Listing::Listed => EntryState::Missing,
     }
 }
 
@@ -216,12 +242,13 @@ mod tests {
         assert!(matches!(state("creds"), EntryState::Failed(e) if e.contains("forbidden")));
         assert!(matches!(state("web"), EntryState::Loading));
 
-        // An error on a kind that already synced is a watch reconnecting.
+        // An error on a kind that already listed is a watch reconnecting: the
+        // last list stands, so the object is missing, not "Couldn't load".
         store.replace_all(&c, Kind::Deployment, vec![]);
         store.set_error(&c, Kind::Deployment, Some("connection reset".into()));
         assert!(matches!(
             absent(&store, &c, Kind::Deployment, &served),
-            EntryState::Loading
+            EntryState::Missing
         ));
     }
 }

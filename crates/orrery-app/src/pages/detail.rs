@@ -637,6 +637,8 @@ impl DetailPage {
             return None;
         }
         let now = now_unix();
+        let loading =
+            crate::pages::graph::loading(&self.state.read(cx).manager, &self.key.cluster, g);
         let title = if g.nodes[g.root].problem {
             "Why it's not ready"
         } else {
@@ -659,7 +661,7 @@ impl DetailPage {
                 },
                 Tone::Danger,
             ))
-            .when(g.loading, |d| {
+            .when(loading, |d| {
                 d.child(
                     div()
                         .text_size(px(12.))
