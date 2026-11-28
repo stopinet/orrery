@@ -16,6 +16,7 @@ use orrery_core::{Kind, ObjectKey};
 use crate::nav::Page;
 use crate::state::{AppState, StoreTick};
 use crate::theme::*;
+use crate::throttle::{REBUILD_EVERY, Throttled};
 use crate::widgets::*;
 
 /// Node size and gaps at zoom 1.
@@ -63,6 +64,8 @@ pub struct GraphPanel {
     dragged: bool,
     /// Viewport bounds in window coordinates, recorded while painting.
     viewport: Rc<Cell<Option<Bounds<Pixels>>>>,
+    /// The laid-out graph, keyed by the open nodes.
+    graph: Throttled<HashSet<String>, Option<Rc<Graph>>>,
     _subs: Vec<Subscription>,
 }
 
@@ -78,6 +81,7 @@ impl GraphPanel {
             drag: None,
             dragged: false,
             viewport: Rc::new(Cell::new(None)),
+            graph: Throttled::new(REBUILD_EVERY),
             _subs: subs,
         }
     }
@@ -311,13 +315,32 @@ impl Render for GraphPanel {
         let store = state.store.clone();
         let info = state.clusters.iter().find(|c| c.id == self.key.cluster);
         let served = |k: Kind| info.and_then(|c| c.serves(k)) != Some(false);
-        let built = graph::build(
-            &store,
-            &self.key,
-            &graph::Options {
-                expanded: &self.view.expanded,
-                expand_all: false,
-                served: &served,
+        // Rebuilt at once when nodes open or close, at most once a second when
+        // only the store changed, and never for a pan or zoom.
+        let key = &self.key;
+        let expanded = &self.view.expanded;
+        let built = self.graph.get(
+            &self.view.expanded,
+            store.revision(),
+            std::time::Instant::now(),
+            || {
+                let started = std::time::Instant::now();
+                let g = graph::build(
+                    &store,
+                    key,
+                    &graph::Options {
+                        expanded,
+                        expand_all: false,
+                        served: &served,
+                    },
+                );
+                tracing::debug!(
+                    target: "orrery::perf",
+                    us = started.elapsed().as_micros() as u64,
+                    nodes = g.as_ref().map_or(0, |g| g.nodes.len()),
+                    "graph built"
+                );
+                g.map(Rc::new)
             },
         );
         let Some(g) = built else {

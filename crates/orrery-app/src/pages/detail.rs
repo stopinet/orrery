@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::{h_flex, v_flex};
@@ -20,6 +20,7 @@ use crate::pages::graph::GraphPanel;
 use crate::pages::logs::LogsPanel;
 use crate::state::{AppState, StoreTick};
 use crate::theme::*;
+use crate::throttle::{REBUILD_EVERY, Throttled};
 use crate::widgets::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,20 +39,11 @@ enum YamlState {
     Failed(String),
 }
 
-/// How often the "why it's not ready" card may be rebuilt while the store changes.
-const CAUSES_EVERY: Duration = Duration::from_secs(1);
-
 struct CausesData {
     graph: orrery_core::graph::Graph,
     causes: Vec<orrery_core::graph::Cause>,
     /// Latest warning event of each shown cause.
     warnings: Vec<Option<Arc<Object>>>,
-}
-
-struct CausesCache {
-    rev: u64,
-    at: Instant,
-    data: Option<Rc<CausesData>>,
 }
 
 pub struct DetailPage {
@@ -63,7 +55,7 @@ pub struct DetailPage {
     yaml: YamlState,
     show_managed: bool,
     editor: Entity<EditorState>,
-    causes: RefCell<Option<CausesCache>>,
+    causes: RefCell<Throttled<(), Option<Rc<CausesData>>>>,
     _subs: Vec<Subscription>,
     _fetch: Option<Task<()>>,
 }
@@ -101,7 +93,7 @@ impl DetailPage {
             yaml: YamlState::Idle,
             show_managed: false,
             editor,
-            causes: RefCell::new(None),
+            causes: RefCell::new(Throttled::new(REBUILD_EVERY)),
             _subs: subs,
             _fetch: None,
         };
@@ -587,54 +579,48 @@ impl DetailPage {
         use orrery_core::graph;
         let state = self.state.read(cx);
         let rev = state.store.revision();
-        if let Some(cached) = self.causes.borrow().as_ref()
-            && (cached.rev == rev || cached.at.elapsed() < CAUSES_EVERY)
-        {
-            return cached.data.clone();
-        }
-        let info = state.clusters.iter().find(|c| c.id == self.key.cluster);
-        let served = |k: Kind| info.and_then(|c| c.serves(k)) != Some(false);
-        let expanded = std::collections::HashSet::new();
-        let data = graph::build(
-            &state.store,
-            &self.key,
-            &graph::Options {
-                expanded: &expanded,
-                expand_all: true,
-                served: &served,
-            },
-        )
-        .map(|g| {
-            let causes = graph::causes(&g);
-            let keys: Vec<ObjectKey> = causes
-                .iter()
-                .take(limit)
-                .filter_map(|c| g.nodes[c.node].key.clone())
-                .collect();
-            let mut found = graph::latest_warnings(&state.store, &keys).into_iter();
-            // Causes without an object (missing ones) have no events.
-            let warnings = causes
-                .iter()
-                .take(limit)
-                .map(|c| {
-                    g.nodes[c.node]
-                        .key
-                        .as_ref()
-                        .and_then(|_| found.next().flatten())
+        let build = || {
+            let info = state.clusters.iter().find(|c| c.id == self.key.cluster);
+            let served = |k: Kind| info.and_then(|c| c.serves(k)) != Some(false);
+            let expanded = std::collections::HashSet::new();
+            graph::build(
+                &state.store,
+                &self.key,
+                &graph::Options {
+                    expanded: &expanded,
+                    expand_all: true,
+                    served: &served,
+                },
+            )
+            .map(|g| {
+                let causes = graph::causes(&g);
+                let keys: Vec<ObjectKey> = causes
+                    .iter()
+                    .take(limit)
+                    .filter_map(|c| g.nodes[c.node].key.clone())
+                    .collect();
+                let mut found = graph::latest_warnings(&state.store, &keys).into_iter();
+                // Causes without an object (missing ones) have no events.
+                let warnings = causes
+                    .iter()
+                    .take(limit)
+                    .map(|c| {
+                        g.nodes[c.node]
+                            .key
+                            .as_ref()
+                            .and_then(|_| found.next().flatten())
+                    })
+                    .collect();
+                Rc::new(CausesData {
+                    graph: g,
+                    causes,
+                    warnings,
                 })
-                .collect();
-            Rc::new(CausesData {
-                graph: g,
-                causes,
-                warnings,
             })
-        });
-        *self.causes.borrow_mut() = Some(CausesCache {
-            rev,
-            at: Instant::now(),
-            data: data.clone(),
-        });
-        data
+        };
+        self.causes
+            .borrow_mut()
+            .get(&(), rev, Instant::now(), build)
     }
 
     /// For a Kustomization or HelmRelease: what is actually broken below it,

@@ -8,6 +8,7 @@ mod palette;
 mod sidebar;
 mod state;
 mod theme;
+mod throttle;
 mod widgets;
 
 use gpui_kit::*;
