@@ -110,7 +110,9 @@ view across clusters.
   replicas merged and colour-coded per pod, search, wrap, error lines highlighted.
   Search keeps lines that contain every word, in any order and ignoring case;
   `-word` drops lines that contain it, and `"quoted text"` (or `-"quoted text"`)
-  matches a phrase with spaces. Matches are highlighted in each line.
+  matches a phrase with spaces. A quote inside a word is literal (`level":"error`),
+  and a backslash makes the next character literal (`\-\-verbose`, `\"`). Matches
+  are highlighted in each line (the level column when the match is the level word).
   Deployments, StatefulSets, DaemonSets, ReplicaSets, Jobs, CronJobs and Services have
   a *Logs* tab too: all their pods (up to 20) merged, with new pods picked up while
   following and deleted ones marked *gone*; a chip per pod hides or shows its lines.

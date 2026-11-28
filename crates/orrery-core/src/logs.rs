@@ -360,39 +360,60 @@ impl LogBuffer {
 
 /// A log search: words that must all appear (in any order, ignoring case),
 /// `-word` for words that must not, and `"quoted phrases"` (also `-"..."`)
-/// for text with spaces.
+/// for text with spaces. A backslash makes the next character literal (`\"`,
+/// `\-x`, `\\`); a quote inside a word is literal already (`level":"error`).
+/// Spaces alone search for nothing; `"  "` searches for them.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LogQuery {
     include: Vec<String>,
     exclude: Vec<String>,
 }
 
+/// Lowercases one character at a time, the same way everywhere, so the
+/// highlights find exactly what the filter matched (`str::to_lowercase`
+/// treats a word-final Σ differently).
+fn fold(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
+}
+
 impl LogQuery {
     pub fn parse(query: &str) -> Self {
         let mut q = Self::default();
-        let mut rest = query.trim_start();
-        while !rest.is_empty() {
-            let (negated, body) = match rest.strip_prefix('-') {
-                // A lone `-` (or one before a space) is searched for as is.
-                Some(after) if !after.is_empty() && !after.starts_with(char::is_whitespace) => {
-                    (true, after)
+        let mut chars = query.chars().peekable();
+        loop {
+            while chars.next_if(|c| c.is_whitespace()).is_some() {}
+            let Some(&first) = chars.peek() else { break };
+            let mut negated = false;
+            if first == '-' {
+                chars.next();
+                // A lone `-` is searched for as is.
+                match chars.peek() {
+                    Some(c) if !c.is_whitespace() => negated = true,
+                    _ => {
+                        q.include.push("-".into());
+                        continue;
+                    }
                 }
-                _ => (false, rest),
-            };
-            let (term, after) = match body.strip_prefix('"') {
-                // An unclosed quote runs to the end.
-                Some(inner) => inner.split_once('"').unwrap_or((inner, "")),
-                None => body.split_once(char::is_whitespace).unwrap_or((body, "")),
-            };
+            }
+            let phrase = chars.next_if_eq(&'"').is_some();
+            let mut term = String::new();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' => term.extend(chars.next()),
+                    // An unclosed quote runs to the end.
+                    '"' if phrase => break,
+                    c if c.is_whitespace() && !phrase => break,
+                    c => term.push(c),
+                }
+            }
             if !term.is_empty() {
-                let term = term.to_lowercase();
+                let term = fold(&term);
                 if negated {
                     q.exclude.push(term);
                 } else {
                     q.include.push(term);
                 }
             }
-            rest = after.trim_start();
         }
         q
     }
@@ -406,7 +427,7 @@ impl LogQuery {
         if self.is_empty() {
             return true;
         }
-        let lower = text.to_lowercase();
+        let lower = fold(text);
         self.include.iter().all(|t| lower.contains(t.as_str()))
             && !self.exclude.iter().any(|t| lower.contains(t.as_str()))
     }
@@ -448,6 +469,23 @@ impl LogQuery {
             }
         }
         merged
+    }
+
+    /// The highlights of a log line as shown: whether any falls in the level
+    /// prefix the message drops (the level column is marked instead), and
+    /// the ranges within [`LogLine::message`].
+    pub fn line_highlights(&self, line: &LogLine) -> (bool, Vec<std::ops::Range<usize>>) {
+        let skip = line.text.len() - line.message().len();
+        let mut in_prefix = false;
+        let ranges = self
+            .highlights(&line.text)
+            .into_iter()
+            .filter_map(|r| {
+                in_prefix |= r.start < skip;
+                (r.end > skip).then(|| r.start.max(skip) - skip..r.end - skip)
+            })
+            .collect();
+        (in_prefix, ranges)
     }
 }
 
@@ -660,6 +698,18 @@ mod tests {
         assert!(!q.matches("ledger only"));
         assert!(!q.matches("ledger upstream timeout /healthz"));
         assert!(!q.matches("ledger upstream timeout get /ready"));
+        // Escapes and quotes inside words are literal: JSON and flags.
+        let q = LogQuery::parse(r#"level":"error \-\-verbose \"x\" a\ b"#);
+        assert_eq!(
+            q.include,
+            [r#"level":"error"#, "--verbose", r#""x""#, "a b"]
+        );
+        assert!(q.matches(r#"{"level":"error","msg":"x"} --verbose "x" a b"#));
+        let q = LogQuery::parse(r#""say \"hi\"" -"a\\b""#);
+        assert_eq!(q.include, [r#"say "hi""#]);
+        assert_eq!(q.exclude, [r"a\b"]);
+        // Spaces alone search for nothing; quoted, they are searched for.
+        assert_eq!(LogQuery::parse(r#""  ""#).include, ["  "]);
         // A lone dash is a word; an unclosed quote runs to the end.
         let q = LogQuery::parse("a - \"b c");
         assert_eq!(q.include, ["a", "-", "b c"]);
@@ -680,8 +730,35 @@ mod tests {
         // "İ" (2 bytes) lowercases to 3 bytes.
         let q = LogQuery::parse("i̇d");
         let text = "İD=7";
-        assert_eq!(q.highlights(text), vec![std::ops::Range { start: 0, end: 3 }]);
+        assert_eq!(
+            q.highlights(text),
+            vec![std::ops::Range { start: 0, end: 3 }]
+        );
         assert_eq!(&text[0..3], "İD");
         assert!(LogQuery::parse("-only").highlights("only").is_empty());
+        // The filter and the highlights lowercase alike (a final sigma).
+        let q = LogQuery::parse("ΟΔΟΣ");
+        assert!(q.matches("ΟΔΟΣ 1"));
+        assert_eq!(q.highlights("ΟΔΟΣ 1").len(), 1);
+        // A match in the level prefix marks the level; one running into the
+        // message is cut to the message.
+        let line = |text: &str| LogLine {
+            seq: 0,
+            source: 0,
+            timestamp: None,
+            text: text.into(),
+            level: LogLevel::Error,
+        };
+        let l = line("ERROR: disk full");
+        assert_eq!(l.message(), "disk full");
+        assert_eq!(LogQuery::parse("error").line_highlights(&l), (true, vec![]));
+        assert_eq!(
+            LogQuery::parse(r#""error: disk""#).line_highlights(&l),
+            (true, vec![std::ops::Range { start: 0, end: 4 }])
+        );
+        assert_eq!(
+            LogQuery::parse("full").line_highlights(&l),
+            (false, vec![std::ops::Range { start: 5, end: 9 }])
+        );
     }
 }

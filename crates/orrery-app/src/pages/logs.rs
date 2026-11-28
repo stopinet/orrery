@@ -201,8 +201,13 @@ impl LogsPanel {
         let subs = vec![
             cx.subscribe(&search, |this: &mut Self, s, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
-                    this.query = LogQuery::parse(&s.read(cx).value());
-                    this.rebuild(cx);
+                    // A space or an unfinished `-` or `"` changes nothing:
+                    // no rescan of the buffer.
+                    let query = LogQuery::parse(&s.read(cx).value());
+                    if query != this.query {
+                        this.query = query;
+                        this.rebuild(cx);
+                    }
                 }
             }),
         ];
@@ -570,6 +575,12 @@ impl LogsPanel {
             LogLevel::Debug | LogLevel::Other => FAINT,
         };
         let error = line.level == LogLevel::Error;
+        let (level_marked, marks) = self.query.line_highlights(&line);
+        let mark = HighlightStyle {
+            color: Some(c(TEXT)),
+            background_color: Some(c(WARNING).opacity(0.32)),
+            ..Default::default()
+        };
         h_flex()
             .id(("log", ix))
             .w_full()
@@ -603,7 +614,14 @@ impl LogsPanel {
                     .flex_none()
                     .w(px(42.))
                     .text_color(c(lvl_color))
-                    .child(line.level.label()),
+                    // The search matched the level word the message drops.
+                    .when(level_marked, |d| {
+                        d.child(
+                            StyledText::new(line.level.label())
+                                .with_highlights([(0..line.level.label().len(), mark)]),
+                        )
+                    })
+                    .when(!level_marked, |d| d.child(line.level.label())),
             )
             .child(
                 div()
@@ -613,21 +631,10 @@ impl LogsPanel {
                     .when(!self.wrap, |d| {
                         d.whitespace_nowrap().overflow_hidden().text_ellipsis()
                     })
-                    .child({
-                        let message = line.message();
-                        let mark = HighlightStyle {
-                            color: Some(c(TEXT)),
-                            background_color: Some(c(WARNING).opacity(0.32)),
-                            ..Default::default()
-                        };
-                        let marks: Vec<_> = self
-                            .query
-                            .highlights(message)
-                            .into_iter()
-                            .map(|r| (r, mark))
-                            .collect();
-                        StyledText::new(message.to_string()).with_highlights(marks)
-                    }),
+                    .child(
+                        StyledText::new(line.message().to_string())
+                            .with_highlights(marks.into_iter().map(|r| (r, mark))),
+                    ),
             )
             .into_any_element()
     }
