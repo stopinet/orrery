@@ -103,29 +103,31 @@ impl History {
         self.nodes.retain(|_, s| trim(s));
     }
 
-    pub fn pod(&self, namespace: &str, name: &str) -> Vec<Sample> {
+    /// A pod's readings within the window ending `now` (pruning happens only
+    /// when a poll is recorded, and polling stops while nothing is watched).
+    pub fn pod(&self, now: u32, namespace: &str, name: &str) -> Vec<Sample> {
         self.pods
             .get(&(Arc::from(namespace), Arc::from(name)))
-            .map(|p| p.samples.iter().copied().collect())
+            .map(|p| recent(&p.samples, now).collect())
             .unwrap_or_default()
     }
 
-    pub fn node(&self, name: &str) -> Vec<Sample> {
+    pub fn node(&self, now: u32, name: &str) -> Vec<Sample> {
         self.nodes
             .get(name)
-            .map(|s| s.iter().copied().collect())
+            .map(|s| recent(s, now).collect())
             .unwrap_or_default()
     }
 
     /// The summed readings of the pods in `namespace` owned by any of
     /// `owners`, including pods that have since been replaced.
-    pub fn owned(&self, namespace: &str, owners: &HashSet<&str>) -> Vec<Sample> {
+    pub fn owned(&self, now: u32, namespace: &str, owners: &HashSet<&str>) -> Vec<Sample> {
         let mut sums: BTreeMap<u32, Usage> = BTreeMap::new();
         for ((ns, _), p) in &self.pods {
             if &**ns != namespace || !p.owners.iter().any(|o| owners.contains(&**o)) {
                 continue;
             }
-            for s in &p.samples {
+            for s in recent(&p.samples, now) {
                 let u = sums.entry(s.at).or_default();
                 u.cpu_milli += s.usage.cpu_milli;
                 u.mem_bytes += s.usage.mem_bytes;
@@ -135,6 +137,24 @@ impl History {
             .map(|(at, usage)| Sample { at, usage })
             .collect()
     }
+}
+
+/// A workload's request or limit from its running pods': the sum, only when
+/// every pod sets it (one without a limit leaves the workload without one).
+pub fn summed(values: impl IntoIterator<Item = Option<u64>>) -> Option<u64> {
+    let mut any = false;
+    let mut total = 0u64;
+    for v in values {
+        total = total.saturating_add(v?);
+        any = true;
+    }
+    any.then_some(total)
+}
+
+/// The readings of `samples` within the window ending `now`.
+fn recent(samples: &VecDeque<Sample>, now: u32) -> impl Iterator<Item = Sample> + '_ {
+    let oldest = now.saturating_sub(WINDOW_SECS);
+    samples.iter().copied().filter(move |s| s.at >= oldest)
 }
 
 /// A sparkline of one quantity (CPU or memory) over the window, in fractions
@@ -217,13 +237,19 @@ mod tests {
         assert!(!h.record_pods(4, [reading("a", "rs1", u(99, 1))]));
         assert!(h.record_pods(15, [reading("a", "rs1", u(20, 1))]));
         assert_eq!(
-            h.pod("ns", "a").iter().map(|s| s.at).collect::<Vec<_>>(),
+            h.pod(15, "ns", "a")
+                .iter()
+                .map(|s| s.at)
+                .collect::<Vec<_>>(),
             [0, 15]
         );
+        // Without another poll, readings leave the window all the same.
+        assert_eq!(h.pod(WINDOW_SECS + 5, "ns", "a").len(), 1);
+        assert_eq!(h.owned(WINDOW_SECS + 16, "ns", &HashSet::from(["rs1"])), []);
         // Fifteen minutes later the first reading is gone.
         assert!(h.record_pods(WINDOW_SECS + 10, [reading("a", "rs1", u(30, 1))]));
         assert_eq!(
-            h.pod("ns", "a")
+            h.pod(WINDOW_SECS + 10, "ns", "a")
                 .iter()
                 .map(|s| s.usage.cpu_milli)
                 .collect::<Vec<_>>(),
@@ -231,13 +257,13 @@ mod tests {
         );
         // A pod not seen for the whole window is forgotten.
         assert!(h.record_pods(2 * WINDOW_SECS + 20, []));
-        assert!(h.pod("ns", "a").is_empty());
+        assert!(h.pod(2 * WINDOW_SECS + 20, "ns", "a").is_empty());
         assert!(h.pods.is_empty());
         // Nodes keep their own spacing.
         assert!(h.record_nodes(5, [("n1".into(), u(100, 5))]));
         assert!(!h.record_nodes(9, [("n1".into(), u(100, 5))]));
-        assert_eq!(h.node("n1").len(), 1);
-        assert!(h.node("n2").is_empty());
+        assert_eq!(h.node(9, "n1").len(), 1);
+        assert!(h.node(9, "n2").is_empty());
     }
 
     #[test]
@@ -261,7 +287,7 @@ mod tests {
         );
         let owners: HashSet<&str> = HashSet::from(["deploy", "rs-old", "rs-new"]);
         assert_eq!(
-            h.owned("ns", &owners),
+            h.owned(15, "ns", &owners),
             [
                 Sample {
                     at: 0,
@@ -274,7 +300,7 @@ mod tests {
             ]
         );
         // Another namespace's pods with the same owner uid do not count.
-        assert!(h.owned("other", &owners).is_empty());
+        assert!(h.owned(15, "other", &owners).is_empty());
     }
     #[test]
     fn a_line_scales_to_the_readings_and_breaks_at_gaps_in_polling() {
@@ -305,5 +331,12 @@ mod tests {
         assert!((l.request.unwrap() - 1.0 / 1.15).abs() < 1e-6);
         assert!(l.limit.is_some());
         assert_eq!(line(&[], now, |u| u.cpu_milli, None, None), Line::default());
+    }
+
+    #[test]
+    fn a_workload_bound_needs_every_pod_to_set_it() {
+        assert_eq!(summed([Some(100), Some(250)]), Some(350));
+        assert_eq!(summed([Some(500), None, None]), None);
+        assert_eq!(summed([]), None);
     }
 }

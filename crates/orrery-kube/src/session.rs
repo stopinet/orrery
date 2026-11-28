@@ -900,7 +900,15 @@ impl ClusterSession {
             &GroupVersionKind::gvk("metrics.k8s.io", "v1beta1", "NodeMetrics"),
             "nodes",
         );
+        // A wake (pods or nodes became visible) polls at once without moving
+        // the schedule, so history readings stay 15 s apart.
+        let mut schedule = tokio::time::interval(METRICS_INTERVAL);
+        schedule.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            tokio::select! {
+                _ = schedule.tick() => {}
+                _ = self.metrics_wake.notified() => {}
+            }
             if self.generation.load(Ordering::Acquire) != generation {
                 return;
             }
@@ -946,10 +954,6 @@ impl ClusterSession {
                         .collect();
                     self.shared.store.set_node_metrics(&self.id, map);
                 }
-            }
-            tokio::select! {
-                _ = tokio::time::sleep(METRICS_INTERVAL) => {}
-                _ = self.metrics_wake.notified() => {}
             }
         }
     }

@@ -96,10 +96,12 @@ view across clusters.
 - **Usage history**: pod, node and workload pages show CPU and memory over the last
   15 minutes as sparklines, with the current value, the peak, and the request and
   limit (a node's allocatable) as lines, so a brief spike reads differently from
-  steady pressure. A workload's history sums its pods, including those a rollout
-  has replaced. Readings are kept in memory only, from the polls above: history
-  starts when pods or nodes are first watched and is dropped when the cluster
-  disconnects.
+  steady pressure. A workload's history sums its running pods, including those a
+  rollout has replaced (even once their ReplicaSet is gone), against the summed
+  requests and limits of its running pods (shown only when every pod sets them).
+  Readings come from the polls above and are kept in memory only, for the app's
+  lifetime: pod readings are recorded while pods are watched, node readings while
+  pods or nodes are, and anything older than 15 minutes is not shown.
 - **Object detail**: breadcrumb, status, Summary (containers with state and exit
   codes, node, IP, owner, QoS, image, age, recent events), Events and a read-only,
   tree-sitter highlighted YAML view (`managedFields` hidden by default, Secret
@@ -235,7 +237,7 @@ groups, nested objects, causes, loading state and the Flux overview rows, and th
 workload, Service and Ingress graphs (references, StatefulSet claims, Services in
 front, Ingress backends, a pod's owners), when derived views rebuild in the background and when
 pages declare their watches again, and usage history (the window, polls too close
-together, a workload summing replaced pods, gaps in polling).
+together, a workload summing replaced pods and its bounds, gaps in polling).
 
 Integration tests run against the kind clusters (sessions and discovery, combined
 pod watch with problem pods, watch latency, log streaming across replicas, Secret

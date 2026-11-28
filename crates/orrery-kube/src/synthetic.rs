@@ -393,19 +393,21 @@ fn populate_apps(store: &Store, id: &ClusterId, now: i64) {
 pub fn poll_metrics(store: &Store, tick: u64) {
     let id = ClusterId::new(NAME);
     let mut usage: ContainerUsage = HashMap::new();
-    for (i, o) in store
-        .list(std::slice::from_ref(&id), Kind::Pod)
-        .iter()
-        .enumerate()
-    {
+    for o in store.list(std::slice::from_ref(&id), Kind::Pod) {
         let Some(p) = o.pod() else { continue };
+        // Each pod's own phase, the same from poll to poll.
+        let i = o
+            .name()
+            .bytes()
+            .fold(0u64, |h, b| h.wrapping_mul(31).wrapping_add(b as u64))
+            % 10_007;
         if p.phase != PodPhase::Running {
             continue;
         }
         let wave = |offset: f64| {
             let t = tick as f64 * 0.35 + i as f64 * 0.7 + offset;
             0.55 + 0.45 * t.sin()
-                + if (tick + i as u64).is_multiple_of(23) {
+                + if (tick + i).is_multiple_of(23) {
                     0.9
                 } else {
                     0.0
@@ -536,7 +538,7 @@ mod tests {
         let owners = orrery_core::logs::pod_owner_uids(&store, &deploy);
         let owners = owners.iter().map(String::as_str).collect();
         let t = std::time::Instant::now();
-        let summed = history.owned("team-03", &owners);
+        let summed = history.owned((polls - 1) * 15, "team-03", &owners);
         eprintln!(
             "history: a workload's {} readings: {:.2} ms",
             summed.len(),

@@ -387,39 +387,56 @@ impl Store {
                 (k.clone(), u)
             })
             .collect();
-        // Each reading remembers the pod's owners, so a workload's history
-        // keeps the pods a rollout has replaced.
-        let owners: HashMap<PodRef, Vec<Arc<str>>> = {
+        // Each reading remembers the pod's owners and theirs (a ReplicaSet's
+        // Deployment, a Job's CronJob), so a workload's history keeps the pods
+        // a rollout replaced, even once their ReplicaSet is gone. While pods
+        // are not loaded (only nodes are watched) no pod history is recorded:
+        // pods that came and went would be missing from their workload's sum.
+        let owners: Option<HashMap<PodRef, Vec<Arc<str>>>> = {
             let buckets = self.buckets.read().unwrap();
-            buckets
+            let pods = buckets
                 .get(&(cluster.clone(), Kind::Pod))
-                .map(|b| {
-                    b.objects
-                        .values()
-                        .filter(|o| !o.owners.is_empty())
-                        .map(|o| {
-                            let key = (
-                                o.key.namespace.clone().unwrap_or_else(|| "".into()),
-                                o.key.name.clone(),
-                            );
-                            (
-                                key,
-                                o.owners.iter().map(|r| Arc::from(r.uid.as_str())).collect(),
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
+                .filter(|b| b.synced);
+            pods.map(|b| {
+                let mut above: HashMap<&str, Vec<&str>> = HashMap::new();
+                for kind in [Kind::ReplicaSet, Kind::Job] {
+                    if let Some(middle) = buckets.get(&(cluster.clone(), kind)) {
+                        for o in middle.objects.values() {
+                            above.insert(&o.uid, o.owners.iter().map(|r| r.uid.as_str()).collect());
+                        }
+                    }
+                }
+                b.objects
+                    .values()
+                    .filter(|o| !o.owners.is_empty())
+                    .map(|o| {
+                        let key = (
+                            o.key.namespace.clone().unwrap_or_else(|| "".into()),
+                            o.key.name.clone(),
+                        );
+                        let mut uids: Vec<Arc<str>> = Vec::new();
+                        for r in &o.owners {
+                            uids.push(Arc::from(r.uid.as_str()));
+                            for up in above.get(r.uid.as_str()).into_iter().flatten() {
+                                uids.push(Arc::from(*up));
+                            }
+                        }
+                        (key, uids)
+                    })
+                    .collect()
+            })
         };
         let rev = self.next_rev();
         {
             let mut metrics = self.metrics.write().unwrap();
             let m = metrics.entry(cluster.clone()).or_default();
-            m.history.record_pods(
-                at,
-                pods.iter()
-                    .map(|(k, u)| (k.clone(), owners.get(k).cloned().unwrap_or_default(), *u)),
-            );
+            if let Some(owners) = owners {
+                m.history.record_pods(
+                    at,
+                    pods.iter()
+                        .map(|(k, u)| (k.clone(), owners.get(k).cloned().unwrap_or_default(), *u)),
+                );
+            }
             m.pods = pods;
             m.containers = containers;
             m.rev = rev;
@@ -453,7 +470,7 @@ impl Store {
         let metrics = self.metrics.read().unwrap();
         metrics
             .get(cluster)
-            .map(|m| m.history.pod(namespace, name))
+            .map(|m| m.history.pod(self.history_now(), namespace, name))
             .unwrap_or_default()
     }
 
@@ -461,7 +478,7 @@ impl Store {
         let metrics = self.metrics.read().unwrap();
         metrics
             .get(cluster)
-            .map(|m| m.history.node(name))
+            .map(|m| m.history.node(self.history_now(), name))
             .unwrap_or_default()
     }
 
@@ -475,7 +492,7 @@ impl Store {
         let metrics = self.metrics.read().unwrap();
         metrics
             .get(cluster)
-            .map(|m| m.history.owned(namespace, owners))
+            .map(|m| m.history.owned(self.history_now(), namespace, owners))
             .unwrap_or_default()
     }
 
@@ -739,18 +756,16 @@ mod tests {
 
     #[test]
     fn history_remembers_each_pods_owners_and_each_nodes_readings() {
-        use crate::object::OwnerRef;
+        use crate::object::{ObjectData, OwnerRef};
         let store = Store::new();
         let a = ClusterId::new("a");
-        let mut owned = pod("a", "ns", "web-1", "Running");
-        owned.owners = vec![OwnerRef {
+        let owner = |kind: &str, uid: &str| OwnerRef {
             group: "apps".into(),
-            kind: "ReplicaSet".into(),
-            name: "web-1a".into(),
-            uid: "rs-uid".into(),
+            kind: kind.into(),
+            name: format!("{kind}-name"),
+            uid: uid.into(),
             controller: true,
-        }];
-        store.upsert(owned);
+        };
         let usage = |cpu| Usage {
             cpu_milli: cpu,
             mem_bytes: 1,
@@ -761,17 +776,33 @@ mod tests {
                 vec![("app".to_string(), usage(cpu))],
             )])
         };
-        store.set_pod_metrics_at(&a, poll(10), 0);
-        // The pod is gone by the next poll; its readings stay with its owner.
-        store.remove(&ObjectKey::new(a.clone(), Kind::Pod, Some("ns"), "web-1"));
-        store.set_pod_metrics_at(&a, poll(20), 15);
-        let owners = HashSet::from(["deploy-uid", "rs-uid"]);
+        // Pods are not loaded (only nodes are watched), or still loading: no
+        // pod history, as the readings' owners are unknown.
+        store.set_pod_metrics_at(&a, poll(5), 0);
+        let mut web = pod("a", "ns", "web-1", "Running");
+        web.owners = vec![owner("ReplicaSet", "rs-uid")];
+        store.apply_batch(vec![web.clone()], vec![]);
+        store.set_pod_metrics_at(&a, poll(5), 0);
+        assert!(store.pod_history(&a, "ns", "web-1").is_empty());
+        assert_eq!(store.pod_usage(&a, "ns", "web-1"), Some(usage(5)));
+        store.replace_all(&a, Kind::Pod, vec![web]);
+        let mut rs = pod("a", "ns", "web-1a", "Running");
+        rs.key.kind = Kind::ReplicaSet;
+        rs.uid = "rs-uid".into();
+        rs.data = ObjectData::Meta;
+        rs.owners = vec![owner("Deployment", "deploy-uid")];
+        store.replace_all(&a, Kind::ReplicaSet, vec![rs]);
+        store.set_pod_metrics_at(&a, poll(10), 15);
+        // The pod and its ReplicaSet are gone by the next poll; the readings
+        // stay with the Deployment.
+        store.replace_all(&a, Kind::Pod, vec![]);
+        store.replace_all(&a, Kind::ReplicaSet, vec![]);
+        store.set_pod_metrics_at(&a, poll(20), 30);
         let cpu: Vec<u64> = store
-            .owned_history(&a, "ns", &owners)
+            .owned_history(&a, "ns", &HashSet::from(["deploy-uid"]))
             .iter()
             .map(|s| s.usage.cpu_milli)
             .collect();
-        // The second reading has no pod object: the owners seen before count.
         assert_eq!(cpu, [10, 20]);
         assert_eq!(store.pod_history(&a, "ns", "web-1").len(), 2);
         store.set_node_metrics_at(&a, HashMap::from([(Arc::from("n1"), usage(5))]), 0);

@@ -1076,31 +1076,43 @@ impl DetailPage {
         let ns = o.namespace();
         // The readings, and the request and limit (or allocatable) per quantity.
         type Bounds = (Option<u64>, Option<u64>);
-        let (samples, cpu, mem): (_, Bounds, Bounds) = match &o.data {
+        use orrery_core::object::{PodInfo, PodPhase};
+        // The readings, the bounds per quantity, and why no reading will come
+        // (`None` while one may).
+        let (samples, cpu, mem, idle): (_, Bounds, Bounds, Option<&str>) = match &o.data {
             ObjectData::Pod(p) => (
                 store.pod_history(cluster, ns, o.name()),
                 (p.requests.cpu_milli, p.limits.cpu_milli),
                 (p.requests.mem_bytes, p.limits.mem_bytes),
+                (p.phase != PodPhase::Running).then_some("No readings: the pod is not running."),
             ),
             ObjectData::Node(n) => (
                 store.node_history(cluster, o.name()),
                 (None, n.allocatable.cpu_milli),
                 (None, n.allocatable.mem_bytes),
+                None,
             ),
             ObjectData::Workload(_) => {
                 let owners = orrery_core::logs::pod_owner_uids(store, o);
                 let owners = owners.iter().map(String::as_str).collect();
-                // Requests and limits of the pods running now, where set.
+                // The bounds of the pods running now (the ones with readings),
+                // only when every one of them sets it.
                 let pods = orrery_core::logs::pods_of(store, o);
-                let sum = |f: &dyn Fn(&orrery_core::object::PodInfo) -> Option<u64>| {
-                    pods.iter()
-                        .filter_map(|p| p.pod().and_then(f))
-                        .reduce(|a, b| a + b)
+                let running: Vec<&PodInfo> = pods
+                    .iter()
+                    .filter_map(|p| p.pod())
+                    .filter(|p| p.phase == PodPhase::Running)
+                    .collect();
+                let sum = |f: fn(&PodInfo) -> Option<u64>| {
+                    orrery_core::history::summed(running.iter().map(|p| f(p)))
                 };
                 (
                     store.owned_history(cluster, ns, &owners),
-                    (sum(&|p| p.requests.cpu_milli), sum(&|p| p.limits.cpu_milli)),
-                    (sum(&|p| p.requests.mem_bytes), sum(&|p| p.limits.mem_bytes)),
+                    (sum(|p| p.requests.cpu_milli), sum(|p| p.limits.cpu_milli)),
+                    (sum(|p| p.requests.mem_bytes), sum(|p| p.limits.mem_bytes)),
+                    running
+                        .is_empty()
+                        .then_some("No readings: none of its pods is running."),
                 )
             }
             _ => return None,
@@ -1129,12 +1141,9 @@ impl DetailPage {
         }
         if samples.is_empty() {
             return Some(
-                card.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(c(MUTED))
-                        .child("Collecting readings: the first arrives within 15 seconds."),
-                ),
+                card.child(div().text_size(px(12.)).text_color(c(MUTED)).child(
+                    idle.unwrap_or("Collecting readings: the first arrives within 15 seconds."),
+                )),
             );
         }
         let now = store.history_now();
