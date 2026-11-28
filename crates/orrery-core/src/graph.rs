@@ -55,11 +55,26 @@ pub enum NodeState {
     Loading,
     /// Orrery does not watch this kind.
     NotWatched,
+    /// The kind's list failed before it ever completed (e.g. forbidden); the error.
+    Failed(String),
     /// Collapsed siblings of one kind.
     Group {
         hidden: usize,
         problems: usize,
     },
+}
+
+impl NodeState {
+    /// The node state of an object that is not in the store.
+    fn absent(state: EntryState) -> NodeState {
+        match state {
+            EntryState::Found(o) => NodeState::Found(o),
+            EntryState::Missing => NodeState::Missing,
+            EntryState::Loading => NodeState::Loading,
+            EntryState::Failed(e) => NodeState::Failed(e),
+            EntryState::NotWatched => NodeState::NotWatched,
+        }
+    }
 }
 
 /// A Kustomization or HelmRelease inside another one, which opens in place.
@@ -151,6 +166,27 @@ pub struct Graph {
 }
 
 impl Graph {
+    /// Indices of the node at `index` with `id` and everything below it. One
+    /// object can appear more than once (a Kustomization listing itself, a pod
+    /// under its ReplicaSet and a Service), so `index` picks the occurrence;
+    /// `id` is looked up only if a rebuild moved it.
+    pub fn subtree(&self, index: usize, id: &str) -> Option<Vec<usize>> {
+        let root = match self.nodes.get(index) {
+            Some(n) if n.id == id => index,
+            _ => self.nodes.iter().position(|n| n.id == id)?,
+        };
+        let under = |mut i: usize| loop {
+            if i == root {
+                return true;
+            }
+            match self.nodes[i].parent {
+                Some(p) => i = p,
+                None => return false,
+            }
+        };
+        Some((0..self.nodes.len()).filter(|&i| under(i)).collect())
+    }
+
     /// Distinct objects that need attention (a pod under both its ReplicaSet
     /// and a Service counts once).
     ///
@@ -447,11 +483,7 @@ impl Builder<'_> {
                 EntryState::Found(o) => self.found(&o, &mut seen),
                 state => {
                     let e = r.entry;
-                    let state = match state {
-                        EntryState::Missing => NodeState::Missing,
-                        EntryState::Loading => NodeState::Loading,
-                        _ => NodeState::NotWatched,
-                    };
+                    let state = NodeState::absent(state);
                     let missing = matches!(state, NodeState::Missing);
                     let mut n = Node::new(
                         id_of(&e.kind, e.namespace.as_deref(), &e.name),
@@ -666,11 +698,9 @@ pub fn build(store: &Store, root: &ObjectKey, opts: &Options) -> Option<Graph> {
             Some(o) => b.object_node(&o),
             None => {
                 let state = match key {
-                    Some(k) if !(opts.served)(k.kind) => NodeState::NotWatched,
-                    Some(k) => match store.status(&cluster, k.kind) {
-                        Some(s) if s.synced && s.error.is_none() => NodeState::Missing,
-                        _ => NodeState::Loading,
-                    },
+                    Some(k) => {
+                        NodeState::absent(inventory::absent(store, &cluster, k.kind, opts.served))
+                    }
                     None => NodeState::NotWatched,
                 };
                 let mut n = Node::new(
@@ -1087,6 +1117,25 @@ mod tests {
     }
 
     #[test]
+    fn kinds_that_failed_to_load_show_the_error() {
+        let store = Store::new();
+        let c = ClusterId::new("a");
+        let k = kustomization(&c, &["ns_creds__Secret"]);
+        store.replace_all(&c, Kind::Kustomization, vec![k.clone()]);
+        // Neither the source's kind nor the Secrets ever listed.
+        store.set_error(
+            &c,
+            Kind::GitRepository,
+            Some("gitrepositories is forbidden".into()),
+        );
+        store.set_error(&c, Kind::Secret, Some("secrets is forbidden".into()));
+        let g = build(&store, &k.key, &opts(&HashSet::new(), &|_| true)).unwrap();
+        assert!(matches!(&g.nodes[0].state, NodeState::Failed(e) if e.contains("gitrepositories")));
+        assert_eq!(g.nodes[2].name, "creds");
+        assert!(matches!(&g.nodes[2].state, NodeState::Failed(e) if e.contains("secrets")));
+    }
+
+    #[test]
     fn helm_release_finds_labelled_objects() {
         let store = Store::new();
         let c = ClusterId::new("a");
@@ -1262,6 +1311,30 @@ mod tests {
         };
         let causes = causes(&build(&store, &k.key, &all).unwrap());
         assert_eq!(causes.len(), 1);
+    }
+
+    #[test]
+    fn subtree_follows_the_occurrence_asked_for() {
+        let store = Store::new();
+        let c = ClusterId::new("a");
+        let root = ks(
+            &c,
+            "flux-system",
+            Some(true),
+            &["flux-system_flux-system_kustomize.toolkit.fluxcd.io_Kustomization"],
+        );
+        store.replace_all(&c, Kind::Kustomization, vec![root.clone()]);
+        let g = build(&store, &root.key, &opts(&HashSet::new(), &|_| true)).unwrap();
+        let id = &g.nodes[g.root].id;
+        let copy = (0..g.nodes.len())
+            .find(|&i| i != g.root && g.nodes[i].id == *id)
+            .expect("listed in its own inventory");
+        // The copy alone, not the whole graph under the root it shares an id with.
+        assert_eq!(g.subtree(copy, id), Some(vec![copy]));
+        assert_eq!(g.subtree(g.root, id).unwrap().len(), g.nodes.len() - g.root);
+        // A stale index falls back to the first node with the id.
+        assert_eq!(g.subtree(999, id).unwrap()[0], g.root);
+        assert_eq!(g.subtree(0, "nope"), None);
     }
 
     #[test]

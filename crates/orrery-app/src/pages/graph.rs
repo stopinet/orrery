@@ -66,8 +66,9 @@ pub struct GraphPanel {
     viewport: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The laid-out graph, keyed by the open nodes.
     graph: Throttled<HashSet<String>, Option<Rc<Graph>>>,
-    /// A nested object was just opened: bring what it added into view.
-    reveal: Option<String>,
+    /// A nested object was just opened (its node index and id): bring what it
+    /// added into view on the next paint that knows the viewport.
+    reveal: Option<(usize, String)>,
     _subs: Vec<Subscription>,
 }
 
@@ -148,6 +149,7 @@ impl GraphPanel {
             NodeState::Missing => "Missing".into(),
             NodeState::Loading => "Loading…".into(),
             NodeState::NotWatched => "Not watched".into(),
+            NodeState::Failed(_) => "Couldn't load".into(),
             NodeState::Group { problems, .. } if *problems > 0 => {
                 format!("{problems} need attention")
             }
@@ -158,6 +160,10 @@ impl GraphPanel {
             t => tone_fg(t),
         };
         let is_group = matches!(n.state, NodeState::Group { .. });
+        let failed = match &n.state {
+            NodeState::Failed(e) => Some(e.clone()),
+            _ => None,
+        };
         let is_root = n.key.as_ref() == Some(&self.key);
         let border = if is_root {
             c(ACCENT)
@@ -213,13 +219,18 @@ impl GraphPanel {
                     }
                     if !this.view.expanded.remove(&open_id) {
                         this.view.expanded.insert(open_id.clone());
-                        this.reveal = Some(node_id.clone());
+                        this.reveal = Some((i, node_id.clone()));
                     }
                     cx.notify();
                 }))
         });
         div()
             .id(("graph-node", i))
+            .when_some(failed, |d, err| {
+                d.tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(err.clone()).build(window, cx)
+                })
+            })
             .absolute()
             .left(px(x * z) + self.view.pan.x)
             .top(px(y * z) + self.view.pan.y)
@@ -314,23 +325,12 @@ fn extent(g: &Graph) -> (f32, f32) {
     (w.max(1.), h.max(1.))
 }
 
-/// The area (x, y, width, height at zoom 1) of node `id` and everything below it.
-fn subtree_area(g: &Graph, id: &str) -> Option<(f32, f32, f32, f32)> {
-    let root = g.nodes.iter().position(|n| n.id == id)?;
-    let under = |mut i: usize| loop {
-        if i == root {
-            return true;
-        }
-        match g.nodes[i].parent {
-            Some(p) => i = p,
-            None => return false,
-        }
-    };
+/// The area (x, y, width, height at zoom 1) of the node at `index` with `id`
+/// and everything below it.
+fn subtree_area(g: &Graph, index: usize, id: &str) -> Option<(f32, f32, f32, f32)> {
+    let nodes = g.subtree(index, id)?;
     let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
-    for n in (0..g.nodes.len())
-        .filter(|&i| under(i))
-        .map(|i| &g.nodes[i])
-    {
+    for n in nodes.into_iter().map(|i| &g.nodes[i]) {
         let (x, y) = position(n);
         x0 = x0.min(x);
         y0 = y0.min(y);
@@ -418,9 +418,10 @@ impl Render for GraphPanel {
         if !self.view.fitted && self.viewport.get().is_some() {
             self.fit(&g);
         }
-        if let Some(id) = self.reveal.take()
-            && let Some(view) = self.viewport.get()
-            && let Some(area) = subtree_area(&g, &id)
+        // Kept until the viewport is known; dropped if the node is gone.
+        if let Some(view) = self.viewport.get()
+            && let Some((index, id)) = self.reveal.take()
+            && let Some(area) = subtree_area(&g, index, &id)
         {
             let size = (f32::from(view.size.width), f32::from(view.size.height));
             let pan = (f32::from(self.view.pan.x), f32::from(self.view.pan.y));

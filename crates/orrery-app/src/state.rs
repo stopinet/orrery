@@ -43,6 +43,7 @@ struct Memories {
 
 impl Memories {
     fn new(limit: usize) -> Self {
+        assert!(limit > 0, "a memory that keeps nothing");
         Self {
             limit,
             clock: 0,
@@ -59,6 +60,7 @@ impl Memories {
         if !self.map.contains_key(key) && self.map.len() >= self.limit {
             let mut used: Vec<u64> = self.map.values().map(|m| m.used).collect();
             used.sort_unstable();
+            // `limit > 0`, so the map is not empty here.
             // Keep the newer half: values above the median.
             let cutoff = used[(used.len() - 1) / 2];
             self.map.retain(|_, m| m.used > cutoff);
@@ -410,5 +412,11 @@ mod tests {
         assert_eq!(m.get(&key(4)).tab, Some(Tab::Logs));
         assert_eq!(m.get(&key(1)).tab, None);
         assert_eq!(m.get(&key(2)).tab, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "keeps nothing")]
+    fn memories_refuse_a_zero_limit() {
+        Memories::new(0);
     }
 }

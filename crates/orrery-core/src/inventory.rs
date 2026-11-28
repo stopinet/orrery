@@ -16,7 +16,7 @@ pub enum EntryState {
     Missing,
     /// Its kind is still loading.
     Loading,
-    /// Its kind could not be loaded (e.g. forbidden); the error.
+    /// Its kind's list failed before it ever completed (e.g. forbidden); the error.
     Failed(String),
     /// Orrery does not watch this kind (or the cluster does not serve it).
     NotWatched,
@@ -65,6 +65,28 @@ pub fn kinds(entries: &[InventoryEntry]) -> Vec<Kind> {
     out
 }
 
+/// Why an object of `kind` is not in the store: the cluster does not serve the
+/// kind, its list failed before it ever completed (e.g. forbidden), it is still
+/// loading, or it is loaded and the object does not exist. An error on a kind
+/// that already synced is a watch reconnecting, so it counts as loading.
+pub fn absent(
+    store: &Store,
+    cluster: &ClusterId,
+    kind: Kind,
+    served: &dyn Fn(Kind) -> bool,
+) -> EntryState {
+    if !served(kind) {
+        return EntryState::NotWatched;
+    }
+    match store.status(cluster, kind) {
+        Some(s) if s.synced && s.error.is_none() => EntryState::Missing,
+        Some(s) if !s.synced && s.error.is_some() => {
+            EntryState::Failed(s.error.unwrap_or_default())
+        }
+        _ => EntryState::Loading,
+    }
+}
+
 /// Inventory rows of `cluster`, unhealthy ones first, then by kind and name.
 /// Kinds `served` rejects (the cluster lacks them) are not watched rather than
 /// loading forever.
@@ -92,15 +114,7 @@ pub fn rows(
             let key = ObjectKey::new(cluster.clone(), kind, ns, &e.name);
             let state = match store.get(&key) {
                 Some(o) => EntryState::Found(o),
-                None if !served(kind) => EntryState::NotWatched,
-                None => match store.status(cluster, kind) {
-                    Some(s) if s.synced && s.error.is_none() => EntryState::Missing,
-                    Some(s) => match s.error {
-                        Some(e) => EntryState::Failed(e),
-                        None => EntryState::Loading,
-                    },
-                    None => EntryState::Loading,
-                },
+                None => absent(store, cluster, kind, served),
             };
             InventoryRow {
                 entry: e.clone(),
@@ -201,5 +215,13 @@ mod tests {
         assert!(matches!(state("repo"), EntryState::NotWatched));
         assert!(matches!(state("creds"), EntryState::Failed(e) if e.contains("forbidden")));
         assert!(matches!(state("web"), EntryState::Loading));
+
+        // An error on a kind that already synced is a watch reconnecting.
+        store.replace_all(&c, Kind::Deployment, vec![]);
+        store.set_error(&c, Kind::Deployment, Some("connection reset".into()));
+        assert!(matches!(
+            absent(&store, &c, Kind::Deployment, &served),
+            EntryState::Loading
+        ));
     }
 }
