@@ -985,6 +985,7 @@ mod tests {
             owners: owner
                 .map(|o| {
                     vec![OwnerRef {
+                        group: "apps".into(),
                         kind: "ReplicaSet".into(),
                         name: o.into(),
                         uid: o.into(),

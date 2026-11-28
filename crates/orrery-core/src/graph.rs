@@ -74,9 +74,12 @@ const OWNER_KINDS: [Kind; 7] = [
     Kind::Node,
 ];
 
-/// The Orrery kind of an owner reference's kind name.
-fn owner_kind(name: &str) -> Option<Kind> {
-    OWNER_KINDS.into_iter().find(|k| k.kind_name() == name)
+/// The Orrery kind an owner reference points at, when it is one a pod's owner
+/// chain is followed through.
+fn owner_kind(r: &crate::object::OwnerRef) -> Option<Kind> {
+    OWNER_KINDS
+        .into_iter()
+        .find(|k| k.kind_name() == r.kind && k.group_kind().0 == r.group)
 }
 
 /// The owner reference to follow up from `o`: its controller, else the first.
@@ -92,7 +95,7 @@ fn owner_of(
     ns: Option<&str>,
     r: &crate::object::OwnerRef,
 ) -> Option<Arc<Object>> {
-    let kind = owner_kind(&r.kind)?;
+    let kind = owner_kind(r)?;
     let ns = if kind.meta().namespaced { ns } else { None };
     store
         .get(&ObjectKey::new(cluster.clone(), kind, ns, &r.name))
@@ -329,7 +332,7 @@ fn needed_kinds(store: &Store, root: Arc<Object>) -> Vec<Kind> {
         let mut at = root.clone();
         for _ in 0..MAX_OWNER_DEPTH {
             let Some(r) = owner_ref(&at) else { break };
-            kinds.extend(owner_kind(&r.kind));
+            kinds.extend(owner_kind(r));
             match owner_of(store, &root.key.cluster, root.key.namespace.as_deref(), r) {
                 Some(o) => at = o,
                 None => break,
@@ -757,7 +760,7 @@ impl Builder<'_> {
                     at = o;
                 }
                 None => {
-                    let kind = owner_kind(&r.kind);
+                    let kind = owner_kind(r);
                     let state = match kind {
                         Some(k) => NodeState::absent(inventory::absent(
                             self.store,
@@ -1429,7 +1432,13 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn owned_by(mut o: Object, kind: &str, name: &str) -> Object {
+        // The group of the built-in kind of that name.
+        let group = ["", "apps", "batch"]
+            .into_iter()
+            .find(|g| Kind::from_group_kind(g, kind).is_some())
+            .unwrap_or("");
         o.owners.push(OwnerRef {
+            group: group.into(),
             kind: kind.into(),
             name: name.into(),
             uid: format!("uid-{name}"),
@@ -1901,6 +1910,20 @@ pub(crate) mod tests {
         assert!(!secret.problem && secret.warning);
         assert_eq!(secret.note.as_deref(), Some("Missing, pod has finished"));
         assert_eq!(g.problems(), 0);
+
+        // A custom resource named like a built-in kind is not that kind.
+        let mut trained = pod_of(&c, "train-0", "Running", "x");
+        trained.owners = vec![crate::object::OwnerRef {
+            group: "batch.volcano.sh".into(),
+            kind: "Job".into(),
+            name: "train".into(),
+            uid: "uid-train".into(),
+            controller: true,
+        }];
+        store.upsert(trained.clone());
+        let g = build(&store, &trained.key, &opts(&HashSet::new(), &|_| true)).unwrap();
+        assert!(matches!(g.nodes[0].state, NodeState::NotWatched));
+        assert_eq!(g.nodes[0].group, "");
     }
 
     #[test]

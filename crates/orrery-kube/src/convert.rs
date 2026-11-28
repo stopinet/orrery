@@ -45,6 +45,11 @@ pub fn base(cluster: &ClusterId, kind: Kind, meta: &ObjectMeta, data: ObjectData
             .map(|refs| {
                 refs.iter()
                     .map(|r| OwnerRef {
+                        group: r
+                            .api_version
+                            .rsplit_once('/')
+                            .map_or("", |(g, _)| g)
+                            .to_string(),
                         kind: r.kind.clone(),
                         name: r.name.clone(),
                         uid: r.uid.clone(),
@@ -306,6 +311,32 @@ pub fn pod_refs(t: Option<&k8s_openapi::api::core::v1::PodTemplateSpec>) -> PodR
     r
 }
 
+/// The service account volume Kubernetes adds to pods: since 1.22 a projected
+/// token with the namespace's `kube-root-ca.crt`, before that a Secret volume
+/// named after its `<account>-token-<suffix>` Secret (which newer clusters
+/// clean up). Noise in every pod's graph, and the old Secret may be gone.
+fn is_service_account_volume(v: &k8s_openapi::api::core::v1::Volume) -> bool {
+    let projected_token = v.projected.as_ref().is_some_and(|p| {
+        p.sources
+            .iter()
+            .flatten()
+            .any(|s| s.service_account_token.is_some())
+    });
+    let legacy_token = v.secret.as_ref().is_some_and(|s| {
+        s.secret_name.as_deref() == Some(v.name.as_str())
+            && v.name
+                .rsplit_once("-token-")
+                .is_some_and(|(account, suffix)| {
+                    !account.is_empty()
+                        && suffix.len() == 5
+                        && suffix
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                })
+    });
+    projected_token || legacy_token
+}
+
 /// What a pod spec refers to (see [`pod_refs`]; no labels).
 fn spec_refs(spec: Option<&k8s_openapi::api::core::v1::PodSpec>) -> PodRefs {
     let mut r = PodRefs::default();
@@ -317,6 +348,9 @@ fn spec_refs(spec: Option<&k8s_openapi::api::core::v1::PodSpec>) -> PodRefs {
         r.add_secret(&s.name, true);
     }
     for v in spec.volumes.iter().flatten() {
+        if is_service_account_volume(v) {
+            continue;
+        }
         if let Some(c) = &v.config_map {
             r.add_config_map(&c.name, opt(c.optional));
         }
@@ -327,11 +361,6 @@ fn spec_refs(spec: Option<&k8s_openapi::api::core::v1::PodSpec>) -> PodRefs {
         }
         if let Some(c) = &v.persistent_volume_claim {
             r.add_claim(&c.claim_name);
-        }
-        // The service account volume Kubernetes adds to every pod (its CA
-        // ConfigMap exists in every namespace): noise in every pod's graph.
-        if v.name.starts_with("kube-api-access-") {
-            continue;
         }
         for p in v.projected.iter().flat_map(|p| p.sources.iter().flatten()) {
             if let Some(c) = &p.config_map {
@@ -1145,18 +1174,20 @@ mod tests {
         }))
         .unwrap();
         // Without the service account volume Kubernetes injects.
-        let injected = serde_json::from_value(json!({
-            "name": "kube-api-access-x7k2p",
-            "projected": {"sources": [{"configMap": {"name": "kube-root-ca.crt"}}]}
-        }))
-        .unwrap();
-        p.spec
-            .as_mut()
-            .unwrap()
-            .volumes
-            .as_mut()
-            .unwrap()
-            .push(injected);
+        for injected in [
+            json!({
+                "name": "kube-api-access-x7k2p",
+                "projected": {"sources": [
+                    {"serviceAccountToken": {"path": "token"}},
+                    {"configMap": {"name": "kube-root-ca.crt"}}
+                ]}
+            }),
+            // Before Kubernetes 1.22.
+            json!({"name": "default-token-x7k2p", "secret": {"secretName": "default-token-x7k2p"}}),
+        ] {
+            let v = serde_json::from_value(injected).unwrap();
+            p.spec.as_mut().unwrap().volumes.as_mut().unwrap().push(v);
+        }
         let ObjectData::Pod(info) = pod(&cid(), &p).data else {
             panic!("not a pod");
         };

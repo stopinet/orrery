@@ -35,6 +35,8 @@ impl ObjectKey {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OwnerRef {
+    /// API group (empty for the core group): a custom `Job` is not a batch Job.
+    pub group: String,
     pub kind: String,
     pub name: String,
     pub uid: String,

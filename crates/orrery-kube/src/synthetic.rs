@@ -25,6 +25,7 @@ const NAMESPACES: usize = 40;
 
 fn owner(kind: &str, name: &str, uid: &str) -> OwnerRef {
     OwnerRef {
+        group: "apps".into(),
         kind: kind.into(),
         name: name.into(),
         uid: uid.into(),

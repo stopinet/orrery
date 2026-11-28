@@ -45,6 +45,21 @@ pub struct GraphView {
     expanded: HashSet<String>,
     /// Zoom and pan were set (by Fit or by the user); otherwise fit on next paint.
     fitted: bool,
+    /// The graph's size, pan and zoom of the last fit, while nobody has moved
+    /// the view since: a graph that grows as its kinds load (a pod's owners)
+    /// is fitted again.
+    auto: Option<((f32, f32), Point<Pixels>, f32)>,
+}
+
+impl GraphView {
+    /// Whether to fit now: not fitted yet, or the graph (now `size`) changed
+    /// size since the last fit and the view was not moved after it.
+    fn should_fit(&self, size: (f32, f32)) -> bool {
+        !self.fitted
+            || self
+                .auto
+                .is_some_and(|(s, pan, zoom)| s != size && pan == self.pan && zoom == self.zoom)
+    }
 }
 
 impl Default for GraphView {
@@ -54,6 +69,7 @@ impl Default for GraphView {
             zoom: 1.,
             expanded: HashSet::new(),
             fitted: false,
+            auto: None,
         }
     }
 }
@@ -129,6 +145,11 @@ impl GraphPanel {
         let top = ((f32::from(view.size.height) - h * self.view.zoom) / 2.).max(PAD);
         self.view.pan = point(px(PAD), px(top));
         self.view.fitted = true;
+        self.view.auto = Some(((w, h), self.view.pan, self.view.zoom));
+    }
+
+    fn should_fit(&self, g: &Graph) -> bool {
+        self.view.should_fit(extent(g))
     }
 
     fn center(&self) -> Point<Pixels> {
@@ -251,6 +272,8 @@ impl GraphPanel {
                     // Does what the button shows, so a second click while
                     // the rebuilt graph is still on its way does not undo
                     // the first.
+                    // The user is arranging the graph: stop fitting it.
+                    this.view.auto = None;
                     if shown_open {
                         this.view.expanded.remove(&open_id);
                     } else if this.view.expanded.insert(open_id.clone()) {
@@ -289,6 +312,7 @@ impl GraphPanel {
                             return;
                         }
                         if let Some((id, parent, parent_id, kind, api_group)) = &group {
+                            this.view.auto = None;
                             this.view.expanded.insert(id.clone());
                             this.reveal = Some(Reveal::Group {
                                 parent: *parent,
@@ -496,7 +520,7 @@ impl Render for GraphPanel {
                     .into_any_element();
             }
         };
-        if !self.view.fitted && self.viewport.get().is_some() {
+        if self.viewport.get().is_some() && self.should_fit(&g) {
             self.fit(&g);
         }
         // Kept until the viewport is known and the graph with the change is
@@ -536,14 +560,18 @@ impl Render for GraphPanel {
             })
             .collect();
         let viewport = self.viewport.clone();
+        let panel = cx.entity().downgrade();
         let edges_canvas = canvas(
             move |bounds, _, _| bounds,
-            move |bounds, _, window, _| {
+            move |bounds, _, window, cx| {
                 let first = viewport.get().is_none();
                 viewport.set(Some(bounds));
                 if first {
-                    // Fit once the size is known.
-                    window.refresh();
+                    // Fit once the size is known: render the panel again (a
+                    // window refresh alone does not).
+                    cx.defer(move |cx| {
+                        let _ = panel.update(cx, |_, cx| cx.notify());
+                    });
                 }
                 let at = |p: Point<f32>| {
                     point(
@@ -747,9 +775,32 @@ impl Render for GraphPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{BOTTOM_CLEAR, PAD, TOP_CLEAR, reveal};
+    use super::{BOTTOM_CLEAR, GraphView, PAD, TOP_CLEAR, reveal};
+    use gpui_kit::gpui::{point, px};
 
     const VIEW: (f32, f32) = (800., 600.);
+
+    #[test]
+    fn a_growing_graph_is_fitted_again_until_the_view_is_moved() {
+        let mut v = GraphView::default();
+        assert!(v.should_fit((100., 50.)), "never fitted");
+        // Fitted to a graph that is still loading.
+        v.fitted = true;
+        v.auto = Some(((100., 50.), v.pan, v.zoom));
+        assert!(!v.should_fit((100., 50.)));
+        // Its owners loaded: bigger, so fitted again.
+        assert!(v.should_fit((300., 50.)));
+        // Panned or zoomed since: left alone.
+        v.pan = point(px(80.), px(10.));
+        assert!(!v.should_fit((300., 50.)));
+        v.pan = v.auto.unwrap().1;
+        v.zoom = 0.5;
+        assert!(!v.should_fit((300., 50.)));
+        // A node opened: left alone too.
+        v.zoom = v.auto.unwrap().2;
+        v.auto = None;
+        assert!(!v.should_fit((300., 50.)));
+    }
 
     #[test]
     fn reveal_leaves_visible_areas_alone() {

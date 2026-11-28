@@ -643,6 +643,7 @@ mod tests {
         );
         crash.labels.clear();
         crash.owners = vec![OwnerRef {
+            group: "apps".into(),
             kind: "ReplicaSet".into(),
             name: "payment-api-7d9f8c6b5".into(),
             uid: "rs".into(),
@@ -763,6 +764,7 @@ mod tests {
         let mut p = pod("a", "ns", "web-5f6d7b8c9-qq2hn", "Running");
         p.labels.clear();
         p.owners = vec![OwnerRef {
+            group: "apps".into(),
             kind: "ReplicaSet".into(),
             name: "web-5f6d7b8c9".into(),
             uid: "x".into(),

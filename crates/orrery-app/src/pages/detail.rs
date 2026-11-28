@@ -111,9 +111,9 @@ impl DetailPage {
     }
 
     /// Declares the watches when due: kept alive every 30 s, and again as soon
-    /// as the object, or (for a Flux object) the Flux objects below it, load or
-    /// change: the kinds its graph, causes card and inventory need depend on
-    /// them.
+    /// as the object, or what decides its kinds (the Flux objects below a Flux
+    /// object, a pod's owners), load or change: the kinds its graph, causes
+    /// card and inventory need depend on them.
     fn maybe_touch(&mut self, ticks: u64, cx: &App) {
         use std::hash::{Hash, Hasher};
         let store = &self.state.read(cx).store;
@@ -123,11 +123,16 @@ impl DetailPage {
             .get(&self.key)
             .map(|o| o.resource_version.clone())
             .hash(&mut h);
-        // Only a Flux object's kinds depend on the Flux objects nested below it.
-        if matches!(self.key.kind, Kind::Kustomization | Kind::HelmRelease) {
-            for k in [Kind::Kustomization, Kind::HelmRelease] {
-                store.fingerprint(cluster, k, false).hash(&mut h);
-            }
+        // A Flux object's kinds depend on the Flux objects nested below it, a
+        // pod's on its owners (the Deployment's kind is known once its
+        // ReplicaSet is loaded).
+        let deciding: &[Kind] = match self.key.kind {
+            Kind::Kustomization | Kind::HelmRelease => &[Kind::Kustomization, Kind::HelmRelease],
+            Kind::Pod => &[Kind::ReplicaSet, Kind::Job],
+            _ => &[],
+        };
+        for &k in deciding {
+            store.fingerprint(cluster, k, false).hash(&mut h);
         }
         let fingerprint = h.finish();
         if self.rewatch.due(ticks, fingerprint) {
