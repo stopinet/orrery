@@ -5,7 +5,7 @@
 //! bursts for free: the UI wakes once, then compares per-bucket revisions to see which
 //! views need rebuilding.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
@@ -13,6 +13,7 @@ use std::time::Instant;
 use tokio::sync::watch;
 
 use crate::cluster::ClusterId;
+use crate::history::{History, Sample};
 use crate::kind::Kind;
 use crate::object::{Object, ObjectKey};
 
@@ -45,6 +46,8 @@ struct ClusterMetrics {
     /// (namespace, pod) -> container name -> usage.
     containers: ContainerUsage,
     nodes: HashMap<Arc<str>, Usage>,
+    /// The last few minutes of readings.
+    history: History,
     rev: u64,
 }
 
@@ -369,21 +372,55 @@ impl Store {
     // ---- metrics ----
 
     pub fn set_pod_metrics(&self, cluster: &ClusterId, containers: ContainerUsage) {
+        self.set_pod_metrics_at(cluster, containers, self.history_now());
+    }
+
+    fn set_pod_metrics_at(&self, cluster: &ClusterId, containers: ContainerUsage, at: u32) {
+        let pods: HashMap<PodRef, Usage> = containers
+            .iter()
+            .map(|(k, v)| {
+                let mut u = Usage::default();
+                for (_, c) in v {
+                    u.cpu_milli += c.cpu_milli;
+                    u.mem_bytes += c.mem_bytes;
+                }
+                (k.clone(), u)
+            })
+            .collect();
+        // Each reading remembers the pod's owners, so a workload's history
+        // keeps the pods a rollout has replaced.
+        let owners: HashMap<PodRef, Vec<Arc<str>>> = {
+            let buckets = self.buckets.read().unwrap();
+            buckets
+                .get(&(cluster.clone(), Kind::Pod))
+                .map(|b| {
+                    b.objects
+                        .values()
+                        .filter(|o| !o.owners.is_empty())
+                        .map(|o| {
+                            let key = (
+                                o.key.namespace.clone().unwrap_or_else(|| "".into()),
+                                o.key.name.clone(),
+                            );
+                            (
+                                key,
+                                o.owners.iter().map(|r| Arc::from(r.uid.as_str())).collect(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         let rev = self.next_rev();
         {
             let mut metrics = self.metrics.write().unwrap();
             let m = metrics.entry(cluster.clone()).or_default();
-            m.pods = containers
-                .iter()
-                .map(|(k, v)| {
-                    let mut u = Usage::default();
-                    for (_, c) in v {
-                        u.cpu_milli += c.cpu_milli;
-                        u.mem_bytes += c.mem_bytes;
-                    }
-                    (k.clone(), u)
-                })
-                .collect();
+            m.history.record_pods(
+                at,
+                pods.iter()
+                    .map(|(k, u)| (k.clone(), owners.get(k).cloned().unwrap_or_default(), *u)),
+            );
+            m.pods = pods;
             m.containers = containers;
             m.rev = rev;
         }
@@ -391,14 +428,55 @@ impl Store {
     }
 
     pub fn set_node_metrics(&self, cluster: &ClusterId, nodes: HashMap<Arc<str>, Usage>) {
+        self.set_node_metrics_at(cluster, nodes, self.history_now());
+    }
+
+    fn set_node_metrics_at(&self, cluster: &ClusterId, nodes: HashMap<Arc<str>, Usage>, at: u32) {
         let rev = self.next_rev();
         {
             let mut metrics = self.metrics.write().unwrap();
             let m = metrics.entry(cluster.clone()).or_default();
+            m.history
+                .record_nodes(at, nodes.iter().map(|(n, u)| (n.clone(), *u)));
             m.nodes = nodes;
             m.rev = rev;
         }
         self.bump();
+    }
+
+    /// Now, on the clock history readings are recorded with.
+    pub fn history_now(&self) -> u32 {
+        u32::try_from(self.started.elapsed().as_secs()).unwrap_or(u32::MAX)
+    }
+
+    pub fn pod_history(&self, cluster: &ClusterId, namespace: &str, name: &str) -> Vec<Sample> {
+        let metrics = self.metrics.read().unwrap();
+        metrics
+            .get(cluster)
+            .map(|m| m.history.pod(namespace, name))
+            .unwrap_or_default()
+    }
+
+    pub fn node_history(&self, cluster: &ClusterId, name: &str) -> Vec<Sample> {
+        let metrics = self.metrics.read().unwrap();
+        metrics
+            .get(cluster)
+            .map(|m| m.history.node(name))
+            .unwrap_or_default()
+    }
+
+    /// The summed history of the pods in `namespace` owned by any of `owners`.
+    pub fn owned_history(
+        &self,
+        cluster: &ClusterId,
+        namespace: &str,
+        owners: &HashSet<&str>,
+    ) -> Vec<Sample> {
+        let metrics = self.metrics.read().unwrap();
+        metrics
+            .get(cluster)
+            .map(|m| m.history.owned(namespace, owners))
+            .unwrap_or_default()
     }
 
     pub fn has_metrics(&self, cluster: &ClusterId) -> bool {
@@ -657,5 +735,52 @@ mod tests {
             })
         );
         assert!(store.has_metrics(&a));
+    }
+
+    #[test]
+    fn history_remembers_each_pods_owners_and_each_nodes_readings() {
+        use crate::object::OwnerRef;
+        let store = Store::new();
+        let a = ClusterId::new("a");
+        let mut owned = pod("a", "ns", "web-1", "Running");
+        owned.owners = vec![OwnerRef {
+            group: "apps".into(),
+            kind: "ReplicaSet".into(),
+            name: "web-1a".into(),
+            uid: "rs-uid".into(),
+            controller: true,
+        }];
+        store.upsert(owned);
+        let usage = |cpu| Usage {
+            cpu_milli: cpu,
+            mem_bytes: 1,
+        };
+        let poll = |cpu| {
+            HashMap::from([(
+                (Arc::from("ns"), Arc::from("web-1")),
+                vec![("app".to_string(), usage(cpu))],
+            )])
+        };
+        store.set_pod_metrics_at(&a, poll(10), 0);
+        // The pod is gone by the next poll; its readings stay with its owner.
+        store.remove(&ObjectKey::new(a.clone(), Kind::Pod, Some("ns"), "web-1"));
+        store.set_pod_metrics_at(&a, poll(20), 15);
+        let owners = HashSet::from(["deploy-uid", "rs-uid"]);
+        let cpu: Vec<u64> = store
+            .owned_history(&a, "ns", &owners)
+            .iter()
+            .map(|s| s.usage.cpu_milli)
+            .collect();
+        // The second reading has no pod object: the owners seen before count.
+        assert_eq!(cpu, [10, 20]);
+        assert_eq!(store.pod_history(&a, "ns", "web-1").len(), 2);
+        store.set_node_metrics_at(&a, HashMap::from([(Arc::from("n1"), usage(5))]), 0);
+        store.set_node_metrics_at(&a, HashMap::from([(Arc::from("n1"), usage(6))]), 15);
+        assert_eq!(store.node_history(&a, "n1").len(), 2);
+        assert!(
+            store
+                .pod_history(&ClusterId::new("b"), "ns", "web-1")
+                .is_empty()
+        );
     }
 }

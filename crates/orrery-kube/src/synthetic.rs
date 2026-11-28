@@ -11,7 +11,7 @@ use orrery_core::object::{
     ContainerInfo, ContainerState, FluxInfo, FluxRef, IngressInfo, InventoryEntry, OwnerRef,
     PodInfo, PodPhase, PodRefs, Resources, ServiceInfo, WorkloadInfo,
 };
-use orrery_core::store::Usage;
+use orrery_core::store::{ContainerUsage, Usage};
 use orrery_core::{
     ClusterId, ClusterInfo, Kind, Object, ObjectData, ObjectKey, SessionState, Store,
 };
@@ -388,6 +388,45 @@ fn populate_apps(store: &Store, id: &ClusterId, now: i64) {
     }
 }
 
+/// A metrics poll on the synthetic cluster: each running pod's usage drifts
+/// around its request with `tick`, so usage history has something to show.
+pub fn poll_metrics(store: &Store, tick: u64) {
+    let id = ClusterId::new(NAME);
+    let mut usage: ContainerUsage = HashMap::new();
+    for (i, o) in store
+        .list(std::slice::from_ref(&id), Kind::Pod)
+        .iter()
+        .enumerate()
+    {
+        let Some(p) = o.pod() else { continue };
+        if p.phase != PodPhase::Running {
+            continue;
+        }
+        let wave = |offset: f64| {
+            let t = tick as f64 * 0.35 + i as f64 * 0.7 + offset;
+            0.55 + 0.45 * t.sin()
+                + if (tick + i as u64).is_multiple_of(23) {
+                    0.9
+                } else {
+                    0.0
+                }
+        };
+        let cpu = (p.requests.cpu_milli.unwrap_or(100) as f64 * wave(0.0) * 1.2) as u64;
+        let mem = (p.requests.mem_bytes.unwrap_or(1 << 26) as f64 * (0.8 + 0.3 * wave(1.3))) as u64;
+        usage.insert(
+            (o.namespace().into(), o.name().into()),
+            vec![(
+                "app".into(),
+                Usage {
+                    cpu_milli: cpu,
+                    mem_bytes: mem,
+                },
+            )],
+        );
+    }
+    store.set_pod_metrics(&id, usage);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,6 +499,50 @@ mod tests {
             Index::new(&store, &id);
         }
         eprintln!("index of the cluster: {:.2} ms", ms(t, 10));
+        // Usage history: a metrics poll, and a full window of readings.
+        let t = std::time::Instant::now();
+        poll_metrics(&store, 1);
+        eprintln!("metrics poll into the store: {:.2} ms", ms(t, 1));
+        let mut history = orrery_core::history::History::default();
+        let pods = store.list(std::slice::from_ref(&id), Kind::Pod);
+        let readings = |tick: u32| {
+            pods.iter().map(move |p| {
+                let owners = p.owners.iter().map(|r| Arc::from(r.uid.as_str())).collect();
+                let u = Usage {
+                    cpu_milli: 100 + tick as u64,
+                    mem_bytes: 1 << 26,
+                };
+                ((Arc::from(p.namespace()), p.key.name.clone()), owners, u)
+            })
+        };
+        let t = std::time::Instant::now();
+        let polls = orrery_core::history::WINDOW_SECS / 15;
+        for tick in 0..polls {
+            history.record_pods(tick * 15, readings(tick));
+        }
+        eprintln!(
+            "history: one poll of {} pods: {:.2} ms",
+            pods.len(),
+            ms(t, polls)
+        );
+        let deploy = store
+            .get(&ObjectKey::new(
+                id.clone(),
+                Kind::Deployment,
+                Some("team-03"),
+                "svc-3",
+            ))
+            .unwrap();
+        let owners = orrery_core::logs::pod_owner_uids(&store, &deploy);
+        let owners = owners.iter().map(String::as_str).collect();
+        let t = std::time::Instant::now();
+        let summed = history.owned("team-03", &owners);
+        eprintln!(
+            "history: a workload's {} readings: {:.2} ms",
+            summed.len(),
+            ms(t, 1)
+        );
+        assert_eq!(summed.len(), polls as usize);
         let key = |kind, ns: &str, name: &str| ObjectKey::new(id.clone(), kind, Some(ns), name);
         for k in [
             key(Kind::Kustomization, "flux-system", "apps"),

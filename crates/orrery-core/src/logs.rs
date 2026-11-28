@@ -28,6 +28,23 @@ pub fn has_pod_logs(kind: Kind) -> bool {
     )
 }
 
+/// The uids a pod of workload `o` may be owned by: the workload's own, and
+/// those of the ReplicaSets and Jobs it owns.
+pub fn pod_owner_uids(store: &Store, o: &Object) -> HashSet<String> {
+    let clusters = std::slice::from_ref(&o.key.cluster);
+    let mut owners = HashSet::from([o.uid.clone()]);
+    owners.extend(
+        [Kind::ReplicaSet, Kind::Job]
+            .into_iter()
+            .flat_map(|k| store.list(clusters, k))
+            .filter(|m| {
+                m.key.namespace == o.key.namespace && m.owners.iter().any(|r| r.uid == o.uid)
+            })
+            .map(|m| m.uid.clone()),
+    );
+    owners
+}
+
 /// The pods of `o`, sorted by name: what a workload created (through its
 /// ReplicaSets or Jobs) or what a Service selects.
 pub fn pods_of(store: &Store, o: &Object) -> Vec<Arc<Object>> {
@@ -50,14 +67,7 @@ pub fn pods_of(store: &Store, o: &Object) -> Vec<Arc<Object>> {
                 .collect()
         }
         _ => {
-            // Owners: the object, then what it owns among ReplicaSets and Jobs.
-            let mut owners: HashSet<&str> = HashSet::from([o.uid.as_str()]);
-            let middle: Vec<Arc<Object>> = [Kind::ReplicaSet, Kind::Job]
-                .into_iter()
-                .flat_map(|k| store.list(clusters, k))
-                .filter(|m| same_ns(m) && m.owners.iter().any(|r| r.uid == o.uid))
-                .collect();
-            owners.extend(middle.iter().map(|m| m.uid.as_str()));
+            let owners = pod_owner_uids(store, o);
             store
                 .list(clusters, Kind::Pod)
                 .into_iter()

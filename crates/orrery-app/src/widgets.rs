@@ -286,3 +286,81 @@ pub fn empty_state(title: impl Into<SharedString>, body: impl Into<SharedString>
                 .child(body.into()),
         )
 }
+
+/// A usage sparkline: the readings as a line over a faint fill, with the
+/// request and limit as thin horizontal lines and a faint vertical line every
+/// five minutes. Fills its parent's width.
+pub fn sparkline(line: orrery_core::history::Line, height: f32, color: Hsla) -> impl IntoElement {
+    canvas(
+        move |bounds, _, _| bounds,
+        move |bounds, _, window, _| {
+            let w = bounds.size.width;
+            let h = bounds.size.height;
+            let at =
+                |(x, y): (f32, f32)| point(bounds.origin.x + w * x, bounds.origin.y + h * (1. - y));
+            let level = |window: &mut Window, y: f32, col: u32| {
+                let mut p = PathBuilder::stroke(px(1.));
+                p.move_to(at((0., y)));
+                p.line_to(at((1., y)));
+                if let Ok(p) = p.build() {
+                    window.paint_path(p, c(col).opacity(0.7));
+                }
+            };
+            // The baseline, and a faint line every five minutes.
+            level(window, 0., TRACK);
+            let minutes = orrery_core::history::WINDOW_SECS as f32 / 60.;
+            let mut m = 5.;
+            while m < minutes {
+                let x = 1. - m / minutes;
+                let mut p = PathBuilder::stroke(px(1.));
+                p.move_to(at((x, 0.)));
+                p.line_to(at((x, 1.)));
+                if let Ok(p) = p.build() {
+                    window.paint_path(p, c(TRACK).opacity(0.6));
+                }
+                m += 5.;
+            }
+            for run in &line.runs {
+                let (Some(&first), Some(&last)) = (run.first(), run.last()) else {
+                    continue;
+                };
+                if run.len() == 1 {
+                    // A lone reading: a short tick, so it is visible.
+                    let mut p = PathBuilder::stroke(px(2.));
+                    p.move_to(at(first) - point(px(1.5), px(0.)));
+                    p.line_to(at(first) + point(px(1.5), px(0.)));
+                    if let Ok(p) = p.build() {
+                        window.paint_path(p, color);
+                    }
+                    continue;
+                }
+                let mut fill = PathBuilder::fill();
+                fill.move_to(at((first.0, 0.)));
+                for &pt in run {
+                    fill.line_to(at(pt));
+                }
+                fill.line_to(at((last.0, 0.)));
+                fill.close();
+                if let Ok(p) = fill.build() {
+                    window.paint_path(p, color.opacity(0.18));
+                }
+                let mut stroke = PathBuilder::stroke(px(1.5));
+                stroke.move_to(at(first));
+                for &pt in &run[1..] {
+                    stroke.line_to(at(pt));
+                }
+                if let Ok(p) = stroke.build() {
+                    window.paint_path(p, color);
+                }
+            }
+            if let Some(r) = line.request {
+                level(window, r, REQUEST_TICK);
+            }
+            if let Some(l) = line.limit {
+                level(window, l, LIMIT_TICK);
+            }
+        },
+    )
+    .w_full()
+    .h(px(height))
+}

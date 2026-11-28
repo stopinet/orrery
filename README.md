@@ -93,6 +93,13 @@ view across clusters.
   are visible): usage with a request tick and a limit tick; blue, yellow above the
   request or at 80 % of the limit, red at 90 % of the limit; exact numbers on hover;
   `–` without metrics.
+- **Usage history**: pod, node and workload pages show CPU and memory over the last
+  15 minutes as sparklines, with the current value, the peak, and the request and
+  limit (a node's allocatable) as lines, so a brief spike reads differently from
+  steady pressure. A workload's history sums its pods, including those a rollout
+  has replaced. Readings are kept in memory only, from the polls above: history
+  starts when pods or nodes are first watched and is dropped when the cluster
+  disconnects.
 - **Object detail**: breadcrumb, status, Summary (containers with state and exit
   codes, node, IP, owner, QoS, image, age, recent events), Events and a read-only,
   tree-sitter highlighted YAML view (`managedFields` hidden by default, Secret
@@ -227,7 +234,8 @@ kind registry and navigation, and the resource graphs: the Flux tree and layout,
 groups, nested objects, causes, loading state and the Flux overview rows, and the
 workload, Service and Ingress graphs (references, StatefulSet claims, Services in
 front, Ingress backends, a pod's owners), when derived views rebuild in the background and when
-pages declare their watches again.
+pages declare their watches again, and usage history (the window, polls too close
+together, a workload summing replaced pods, gaps in polling).
 
 Integration tests run against the kind clusters (sessions and discovery, combined
 pod watch with problem pods, watch latency, log streaming across replicas, Secret
@@ -254,16 +262,18 @@ Vulkan), release build. Numbers that depend on the renderer are marked.
 | Logs at 5,000 lines/s without stalls | Followed a pod at **4,400–4,700 lines/s**: UI poll cost ~2 ms per second, 50,000-line ring buffer, frame intervals unchanged from idle. |
 | Time to first rows | 3,021 ConfigMaps on kind: first rows after **3.5–4.4 ms** (streaming) or 10–11 ms (paged), complete after 50–70 ms; before progressive loading, rows appeared only when complete. On remote or large clusters the gap between first rows and complete is seconds. |
 | Graphs, causes and the Flux overview on a large cluster | Synthetic cluster with 10,000 pods, 300 Deployments, 40 namespaces and 82 Flux objects: a workload's, Service's or Ingress's graph **4–5 ms**, a team Kustomization's 6–10 ms, the root Kustomization above all 40 (21,600 nodes when fully open) 55–75 ms for the graph and 75–100 ms for its causes; the Flux overview, which walks every object's graph, ~400 ms. All of these build on a background thread (at most once a second while the store changes) and the page keeps showing the last result, so none of it costs the UI a frame. A workload's pods for the Logs tab: < 1 ms. |
+| Usage history on a large cluster | Same cluster: recording a poll of 10,000 pods into the history **~5 ms** (on the poller's thread), a workload's summed 15 minutes 0.2 ms; a full window is ~10 MB. |
 | Watch event to screen < 100 ms | API write → watch → store: **median 3.6 ms** (5 samples, kind); the UI adds at most one 16 ms coalescing frame. |
 
 Reproduce: `ORRERY_SYNTHETIC_PODS=10000` adds a synthetic 10k-pod cluster (with the
-Deployments, Services, Ingresses and Flux objects above),
+Deployments, Services, Ingresses and Flux objects above, and pod metrics that
+change every 15 s),
 `ORRERY_FRAME_STATS=1` logs frame-interval percentiles, and
 `RUST_LOG=orrery::perf=debug` logs startup timings, log throughput and graph build times.
 `cargo test --release -p orrery-kube --lib synthetic::tests::query_10k -- --ignored --nocapture`
 prints the query timings,
 `cargo test --release -p orrery-kube --lib synthetic::tests::graphs_10k -- --ignored --nocapture`
-the graph, causes and Flux overview timings, and
+the graph, causes, Flux overview and usage history timings, and
 `ORRERY_INITIAL_LIST=streaming cargo test --release -p orrery-kube --test kind initial_load_timing -- --ignored --nocapture`
 the initial load timings (it creates 3,000 ConfigMaps in `orrery-bulk` once).
 

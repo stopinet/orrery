@@ -84,6 +84,17 @@ impl ClusterManager {
             }
         });
         let synthetic = synthetic_pods.map(|n| crate::synthetic::populate(&shared.store, n));
+        if synthetic.is_some() {
+            let store = shared.store.clone();
+            runtime.spawn(async move {
+                let mut tick = 0u64;
+                loop {
+                    tokio::time::sleep(crate::session::METRICS_INTERVAL).await;
+                    tick = tick.wrapping_add(1);
+                    crate::synthetic::poll_metrics(&store, tick);
+                }
+            });
+        }
         Arc::new(Self {
             runtime,
             shared,

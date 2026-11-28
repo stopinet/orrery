@@ -1064,6 +1064,155 @@ impl DetailPage {
         list
     }
 
+    /// CPU and memory over the last minutes, for pods, nodes and workloads.
+    fn render_usage(&self, o: &Object, cx: &App) -> Option<Div> {
+        use orrery_core::gauge::level;
+        use orrery_core::history::{WINDOW_SECS, line};
+        use orrery_core::quantity::{format_cpu, format_mem};
+        use orrery_core::store::Usage;
+        let s = self.state.read(cx);
+        let store = &s.store;
+        let cluster = &o.key.cluster;
+        let ns = o.namespace();
+        // The readings, and the request and limit (or allocatable) per quantity.
+        type Bounds = (Option<u64>, Option<u64>);
+        let (samples, cpu, mem): (_, Bounds, Bounds) = match &o.data {
+            ObjectData::Pod(p) => (
+                store.pod_history(cluster, ns, o.name()),
+                (p.requests.cpu_milli, p.limits.cpu_milli),
+                (p.requests.mem_bytes, p.limits.mem_bytes),
+            ),
+            ObjectData::Node(n) => (
+                store.node_history(cluster, o.name()),
+                (None, n.allocatable.cpu_milli),
+                (None, n.allocatable.mem_bytes),
+            ),
+            ObjectData::Workload(_) => {
+                let owners = orrery_core::logs::pod_owner_uids(store, o);
+                let owners = owners.iter().map(String::as_str).collect();
+                // Requests and limits of the pods running now, where set.
+                let pods = orrery_core::logs::pods_of(store, o);
+                let sum = |f: &dyn Fn(&orrery_core::object::PodInfo) -> Option<u64>| {
+                    pods.iter()
+                        .filter_map(|p| p.pod().and_then(f))
+                        .reduce(|a, b| a + b)
+                };
+                (
+                    store.owned_history(cluster, ns, &owners),
+                    (sum(&|p| p.requests.cpu_milli), sum(&|p| p.limits.cpu_milli)),
+                    (sum(&|p| p.requests.mem_bytes), sum(&|p| p.limits.mem_bytes)),
+                )
+            }
+            _ => return None,
+        };
+        let metrics = s.info(cluster).is_some_and(|i| i.metrics);
+        let mut card = card().child(
+            h_flex()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Usage"),
+                )
+                .child(caption(format!(
+                    "last {} min · a line every 5 min",
+                    WINDOW_SECS / 60
+                ))),
+        );
+        if !metrics {
+            return Some(card.child(
+                div().text_size(px(12.)).text_color(c(MUTED)).child(
+                    "This cluster does not serve metrics (metrics-server is not installed).",
+                ),
+            ));
+        }
+        if samples.is_empty() {
+            return Some(
+                card.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(c(MUTED))
+                        .child("Collecting readings: the first arrives within 15 seconds."),
+                ),
+            );
+        }
+        let now = store.history_now();
+        let is_node = matches!(o.data, ObjectData::Node(_));
+        // Label, the quantity, how it is written, and its bounds.
+        type Row = (&'static str, fn(&Usage) -> u64, fn(u64) -> String, Bounds);
+        let rows: [Row; 2] = [
+            ("CPU", |u| u.cpu_milli, format_cpu, cpu),
+            ("Memory", |u| u.mem_bytes, format_mem, mem),
+        ];
+        let mut legend = false;
+        for (label, value, format, (request, limit)) in rows {
+            let l = line(&samples, now, value, request, limit);
+            legend |= l.request.is_some() || l.limit.is_some();
+            // A node has no request: its colour follows the share of allocatable.
+            let lvl = match l.current {
+                Some(v) if is_node => limit
+                    .filter(|a| *a > 0)
+                    .map(|a| orrery_core::gauge::cluster_level(v as f64 / a as f64))
+                    .unwrap_or(orrery_core::gauge::GaugeLevel::Normal),
+                Some(v) => level(v, request, limit),
+                None => orrery_core::gauge::GaugeLevel::Normal,
+            };
+            let color = gauge_color(lvl);
+            let mut bounds = Vec::new();
+            if let Some(r) = request {
+                bounds.push(format!("request {}", format(r)));
+            }
+            if let Some(l) = limit {
+                bounds.push(if is_node {
+                    format!("{} allocatable", format(l))
+                } else {
+                    format!("limit {}", format(l))
+                });
+            }
+            let peak = format!("peak {}", format(l.peak));
+            let current = l.current.map(format).unwrap_or_else(|| "–".into());
+            card = card.child(
+                v_flex()
+                    .gap(px(4.))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(caption(label))
+                            .child(
+                                h_flex().gap(px(8.)).child(caption(peak)).child(
+                                    mono()
+                                        .text_size(px(12.5))
+                                        .text_color(gauge_text_color(lvl))
+                                        .child(current),
+                                ),
+                            ),
+                    )
+                    .child(sparkline(l, 36., color))
+                    .when(!bounds.is_empty(), |d| d.child(caption(bounds.join(" · ")))),
+            );
+        }
+        if legend {
+            let key = |col: u32, text: &'static str| {
+                h_flex()
+                    .gap(px(5.))
+                    .child(div().w(px(12.)).h(px(2.)).bg(c(col)))
+                    .child(caption(text))
+            };
+            card = card.child(
+                h_flex()
+                    .gap(px(14.))
+                    .child(key(REQUEST_TICK, "request"))
+                    .child(key(
+                        LIMIT_TICK,
+                        if is_node { "allocatable" } else { "limit" },
+                    )),
+            );
+        }
+        Some(card)
+    }
+
     /// Left column used by Summary and Logs (compact) tabs.
     fn render_summary_cards(
         &self,
@@ -1192,6 +1341,9 @@ impl DetailPage {
                             ),
                     );
                 col = col.child(ctrs).child(grid);
+                if !compact && let Some(usage) = self.render_usage(o, cx) {
+                    col = col.child(usage);
+                }
             }
             other => {
                 let mut info = card().child(
@@ -1313,6 +1465,9 @@ impl DetailPage {
                     col = col.child(causes);
                 }
                 col = col.child(info);
+                if !compact && let Some(usage) = self.render_usage(o, cx) {
+                    col = col.child(usage);
+                }
                 if let ObjectData::Flux(f) = &o.data
                     && let Some(inv) = &f.inventory
                 {

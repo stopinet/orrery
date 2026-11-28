@@ -11,6 +11,7 @@ pub mod gauge;
 pub mod generic;
 pub mod graph;
 pub mod health;
+pub mod history;
 pub mod inventory;
 pub mod jsonpath;
 pub mod kind;
