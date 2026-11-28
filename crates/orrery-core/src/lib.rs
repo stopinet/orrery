@@ -6,6 +6,7 @@
 
 pub mod cluster;
 pub mod custom;
+pub mod fluxview;
 pub mod gauge;
 pub mod generic;
 pub mod graph;

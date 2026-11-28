@@ -947,7 +947,7 @@ pub fn latest_warnings(store: &Store, keys: &[ObjectKey]) -> Vec<Option<Arc<Obje
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::object::testutil::pod;
     use crate::object::{FluxInfo, FluxRef, InventoryEntry, OwnerRef, WorkloadInfo};
@@ -960,7 +960,7 @@ mod tests {
         }
     }
 
-    fn obj(c: &ClusterId, kind: Kind, ns: &str, name: &str, data: ObjectData) -> Object {
+    pub(crate) fn obj(c: &ClusterId, kind: Kind, ns: &str, name: &str, data: ObjectData) -> Object {
         Object {
             key: ObjectKey::new(c.clone(), kind, Some(ns), name),
             uid: format!("uid-{name}"),
@@ -972,7 +972,7 @@ mod tests {
         }
     }
 
-    fn owned_by(mut o: Object, kind: &str, name: &str) -> Object {
+    pub(crate) fn owned_by(mut o: Object, kind: &str, name: &str) -> Object {
         o.owners.push(OwnerRef {
             kind: kind.into(),
             name: name.into(),
@@ -982,7 +982,7 @@ mod tests {
         o
     }
 
-    fn workload(desired: u32, ready: u32) -> ObjectData {
+    pub(crate) fn workload(desired: u32, ready: u32) -> ObjectData {
         ObjectData::Workload(WorkloadInfo {
             desired,
             ready,
@@ -993,11 +993,11 @@ mod tests {
         })
     }
 
-    fn kustomization(c: &ClusterId, ids: &[&str]) -> Object {
+    pub(crate) fn kustomization(c: &ClusterId, ids: &[&str]) -> Object {
         ks(c, "apps", Some(true), ids)
     }
 
-    fn ks(c: &ClusterId, name: &str, ready: Option<bool>, ids: &[&str]) -> Object {
+    pub(crate) fn ks(c: &ClusterId, name: &str, ready: Option<bool>, ids: &[&str]) -> Object {
         obj(
             c,
             Kind::Kustomization,
@@ -1022,7 +1022,7 @@ mod tests {
         )
     }
 
-    fn pod_of(c: &ClusterId, name: &str, status: &str, rs: &str) -> Object {
+    pub(crate) fn pod_of(c: &ClusterId, name: &str, status: &str, rs: &str) -> Object {
         let mut p = pod(c.as_str(), "ns", name, status);
         p.uid = format!("uid-{name}");
         owned_by(p, "ReplicaSet", rs)
@@ -1265,7 +1265,7 @@ mod tests {
 
     /// A Deployment `web` with one ReplicaSet and pods `web-new-a` (running) and
     /// `web-new-b` (crashing); both carry `app=web`.
-    fn web(store: &Store, c: &ClusterId) {
+    pub(crate) fn web(store: &Store, c: &ClusterId) {
         store.replace_all(
             c,
             Kind::Deployment,

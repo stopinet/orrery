@@ -305,7 +305,10 @@ impl Store {
         kinds
     }
 
-    /// Visits objects without cloning the list.
+    /// Visits objects without cloning the list. `f` runs under the store's read
+    /// lock, so it must not call the store: a second read blocks behind a
+    /// waiting writer, and the watch threads write all the time (deadlock).
+    /// Use [`Store::list`] to work on objects with the store.
     pub fn for_each(&self, clusters: &[ClusterId], kind: Kind, mut f: impl FnMut(&Arc<Object>)) {
         let buckets = self.buckets.read().unwrap();
         for cluster in clusters {

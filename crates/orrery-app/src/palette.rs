@@ -130,6 +130,11 @@ impl Palette {
             .filter(|k| k.page_kind() == *k && !k.is_flux())
             .collect();
         if s.flux_available() {
+            out.push(CommandItem {
+                label: "Go to Flux overview".into(),
+                hint: "page",
+                command: Command::Go(Page::Flux),
+            });
             kinds.extend(Kind::FLUX.into_iter().filter(|k| s.kind_served(*k)));
         }
         kinds.extend(s.custom_groups().into_iter().flat_map(|(_, k)| k));

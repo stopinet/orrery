@@ -1,0 +1,498 @@
+//! Every Flux Kustomization and HelmRelease across the selected clusters, most
+//! urgent first, each with what is broken below it and the way down to it.
+
+use std::rc::Rc;
+
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use orrery_core::fluxview::{self, Row, Standing};
+use orrery_core::view::Tone;
+use orrery_core::{ClusterId, Kind, ObjectKey};
+
+use crate::nav::Page;
+use crate::pages::detail::Tab;
+use crate::state::{AppState, StoreTick};
+use crate::theme::*;
+use crate::throttle::{REBUILD_EVERY, Throttled};
+use crate::widgets::*;
+
+pub struct FluxPage {
+    state: Entity<AppState>,
+    /// Only rows that need attention.
+    only_problems: bool,
+    /// Rows of the selected clusters, rebuilt at most once a second while the
+    /// store changes (each row walks its object's graph).
+    rows: Throttled<Vec<ClusterId>, Rc<Vec<Row>>>,
+    _subs: Vec<Subscription>,
+}
+
+impl FluxPage {
+    pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+        let tick = state.read(cx).tick.clone();
+        let subs = vec![
+            cx.observe(&state, |this: &mut Self, _, cx| {
+                this.touch(cx);
+                cx.notify();
+            }),
+            cx.observe(&tick, |this: &mut Self, tick: Entity<StoreTick>, cx| {
+                // Keep the watches alive (idle ones are stopped) and pick up
+                // kinds that nested objects, once loaded, turn out to need.
+                if tick.read(cx).ticks.is_multiple_of(6) {
+                    this.touch(cx);
+                }
+                cx.notify();
+            }),
+        ];
+        let this = Self {
+            state,
+            only_problems: false,
+            rows: Throttled::new(REBUILD_EVERY),
+            _subs: subs,
+        };
+        this.touch(cx);
+        this
+    }
+
+    /// Watches the Flux kinds and everything their graphs need.
+    fn touch(&self, cx: &App) {
+        let s = self.state.read(cx);
+        let scope = s.scope();
+        let mut kinds: Vec<Kind> = fluxview::KINDS.to_vec();
+        for kind in fluxview::KINDS {
+            // Not `for_each`: `watch_kinds` reads the store again.
+            for o in s.store.list(&scope, kind) {
+                for k in orrery_core::graph::watch_kinds(&s.store, &o) {
+                    if !kinds.contains(&k) {
+                        kinds.push(k);
+                    }
+                }
+            }
+        }
+        let kinds: Vec<Kind> = kinds.into_iter().filter(|k| s.kind_served(*k)).collect();
+        s.watch(&kinds);
+    }
+
+    fn open(&self, key: ObjectKey, tab: Option<Tab>, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| {
+            if let Some(tab) = tab {
+                s.remember_tab(&key, tab);
+            }
+            s.navigate(Page::Detail(key), cx);
+        });
+    }
+
+    fn render_row(
+        &self,
+        i: usize,
+        r: &Row,
+        watching: &dyn Fn(Kind) -> bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let o = &r.object;
+        let key = o.key.clone();
+        let label = format!("{}/{}", o.namespace(), o.key.name);
+        let flux_reason = match &o.data {
+            orrery_core::ObjectData::Flux(f) => f.reason.clone(),
+            _ => None,
+        };
+        let status = match r.standing() {
+            Standing::Failing => tone_pill(
+                flux_reason.unwrap_or_else(|| "Not ready".into()),
+                Tone::Danger,
+            ),
+            Standing::Reconciling => tone_pill("Reconciling", Tone::Warning),
+            Standing::Suspended => tone_pill("Suspended", Tone::Neutral),
+            Standing::Attention | Standing::Ok => tone_pill("Ready", Tone::Ok),
+        };
+        let paused = r.suspended() && r.standing() != Standing::Suspended;
+
+        let mut issue = v_flex().flex_1().min_w_0().gap(px(2.));
+        if let Some(cause) = &r.cause {
+            let mut trail = h_flex().flex_wrap().gap(px(5.)).items_center();
+            if cause.path.is_empty() {
+                trail = trail.child(
+                    div()
+                        .text_color(c(TEXT_SOFT))
+                        .child(format!("This {}", o.key.kind.meta().kind)),
+                );
+            }
+            for (j, step) in cause.path.iter().enumerate() {
+                if j > 0 {
+                    trail = trail.child(div().text_color(c(FAINT)).child("›"));
+                }
+                let text = format!("{} {}", step.kind, step.name);
+                let last = j + 1 == cause.path.len();
+                let el = match &step.key {
+                    Some(k) => {
+                        let k = k.clone();
+                        div()
+                            .id(ElementId::Name(format!("flux-{i}-step-{j}").into()))
+                            .text_color(c(LINK))
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(c(0xB2C8E3)))
+                            .child(text)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.open(k.clone(), None, cx)),
+                            )
+                            .into_any_element()
+                    }
+                    None => div().child(text).into_any_element(),
+                };
+                trail = trail.child(
+                    div()
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.5))
+                        .when(last, |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .child(el),
+                );
+            }
+            let full = cause.detail.clone();
+            issue = issue.child(trail).child(
+                div()
+                    .id(("flux-detail", i))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(full.clone()).build(window, cx)
+                    })
+                    .text_size(px(12.))
+                    .text_color(c(DANGER_TEXT))
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .child(cause.detail.clone()),
+            );
+            if cause.more > 0 {
+                issue = issue.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(c(MUTED))
+                        .child(format!("and {} more", cause.more)),
+                );
+            }
+        } else if r.listing.iter().any(|&k| watching(k)) {
+            issue = issue.child(div().text_color(c(MUTED)).child("Loading…"));
+        } else {
+            issue = issue.child(div().text_color(c(FAINT)).child("—"));
+        }
+
+        let graph_key = key.clone();
+        h_flex()
+            .id(("flux-row", i))
+            .py(px(8.))
+            .gap(px(12.))
+            .items_start()
+            .border_b_1()
+            .border_color(c(ROW_BORDER))
+            .text_size(px(12.5))
+            .when(r.needs_attention(), |d| d.bg(c(PROBLEM_ROW_BG)))
+            .child(
+                div()
+                    .w(px(110.))
+                    .flex_none()
+                    .text_color(c(TEXT_SOFT))
+                    .child(o.key.kind.meta().kind),
+            )
+            .child(
+                div()
+                    .id(("flux-name", i))
+                    .w(px(230.))
+                    .flex_none()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .font_family(MONO_FONT)
+                    .text_color(c(LINK))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(c(0xB2C8E3)))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| this.open(key.clone(), None, cx))),
+            )
+            .child(
+                h_flex()
+                    .w(px(170.))
+                    .flex_none()
+                    .gap(px(6.))
+                    .child(status)
+                    .when(paused, |d| d.child(tone_pill("Suspended", Tone::Neutral))),
+            )
+            .child(
+                div()
+                    .w(px(170.))
+                    .flex_none()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .whitespace_nowrap()
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.5))
+                    .text_color(c(MUTED))
+                    .child(r.revision().unwrap_or("—").to_string()),
+            )
+            .child(issue)
+            .child(
+                div()
+                    .id(("flux-graph", i))
+                    .w(px(44.))
+                    .flex_none()
+                    .text_color(c(LINK))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(c(0xB2C8E3)))
+                    .child("Graph")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open(graph_key.clone(), Some(Tab::Graph), cx)
+                    })),
+            )
+    }
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+impl Render for FluxPage {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (scope, store, clusters, manager) = {
+            let s = self.state.read(cx);
+            (
+                s.scope(),
+                s.store.clone(),
+                s.clusters.clone(),
+                s.manager.clone(),
+            )
+        };
+        let rows = self
+            .rows
+            .get(&scope, store.revision(), std::time::Instant::now(), || {
+                let started = std::time::Instant::now();
+                let served = |id: &ClusterId, k: Kind| {
+                    clusters
+                        .iter()
+                        .find(|c| &c.id == id)
+                        .and_then(|c| c.serves(k))
+                        != Some(false)
+                };
+                let rows = fluxview::rows(&store, &scope, &served);
+                tracing::debug!(
+                    target: "orrery::perf",
+                    us = started.elapsed().as_micros() as u64,
+                    rows = rows.len(),
+                    "flux overview built"
+                );
+                Rc::new(rows)
+            });
+
+        let count = |f: &dyn Fn(&Row) -> bool| rows.iter().filter(|r| f(r)).count();
+        let kustomizations = count(&|r| r.object.key.kind == Kind::Kustomization);
+        let releases = count(&|r| r.object.key.kind == Kind::HelmRelease);
+        let failing = count(&|r| r.standing() == Standing::Failing);
+        let attention = count(&|r| r.standing() == Standing::Attention);
+        let suspended = count(&|r| r.suspended());
+        let loading = rows.iter().any(|r| {
+            r.listing
+                .iter()
+                .any(|&k| manager.is_watching(&r.object.key.cluster, k))
+        });
+        let mut parts = vec![
+            plural(scope.len(), "cluster", "clusters"),
+            plural(kustomizations, "Kustomization", "Kustomizations"),
+            plural(releases, "HelmRelease", "HelmReleases"),
+        ];
+        if failing > 0 {
+            parts.push(format!("{failing} failing"));
+        }
+        if attention > 0 {
+            parts.push(format!("{attention} with problems below"));
+        }
+        if suspended > 0 {
+            parts.push(format!("{suspended} suspended"));
+        }
+
+        let seg = |id: &'static str, label: String, on: bool| {
+            div()
+                .id(id)
+                .h(px(26.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .rounded(px(7.))
+                .text_size(px(13.))
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .text_color(c(if on { TEXT } else { MUTED }))
+                .when(on, |d| d.bg(c(SELECTED_BG)))
+                .child(label)
+        };
+        let filter = h_flex()
+            .p(px(3.))
+            .border_1()
+            .border_color(c(CONTROL_BORDER))
+            .rounded(px(9.))
+            .child(
+                seg(
+                    "flux-all",
+                    format!("All {}", rows.len()),
+                    !self.only_problems,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.only_problems = false;
+                    cx.notify();
+                })),
+            )
+            .child(
+                seg(
+                    "flux-problems",
+                    format!("Needs attention {}", failing + attention),
+                    self.only_problems,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.only_problems = true;
+                    cx.notify();
+                })),
+            );
+
+        let no_flux: Vec<String> = clusters
+            .iter()
+            .filter(|c| scope.contains(&c.id) && c.discovered && !c.flux)
+            .map(|c| c.id.to_string())
+            .collect();
+
+        let mut sections = v_flex().gap(px(22.));
+        let watching_in = |cluster: &ClusterId| {
+            let manager = manager.clone();
+            let cluster = cluster.clone();
+            move |k: Kind| manager.is_watching(&cluster, k)
+        };
+        let mut index = 0;
+        for cluster in &scope {
+            let all: Vec<&Row> = rows
+                .iter()
+                .filter(|r| &r.object.key.cluster == cluster)
+                .collect();
+            if all.is_empty() {
+                continue;
+            }
+            let visible: Vec<&Row> = all
+                .iter()
+                .copied()
+                .filter(|r| !self.only_problems || r.needs_attention())
+                .collect();
+            let bad = all.iter().filter(|r| r.needs_attention()).count();
+            let header = h_flex()
+                .gap(px(8.))
+                .items_center()
+                .child(cluster_dot(cluster, 9.))
+                .child(
+                    mono()
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(cluster.to_string()),
+                )
+                .child(div().text_size(px(12.5)).text_color(c(MUTED)).child(plural(
+                    all.len(),
+                    "object",
+                    "objects",
+                )))
+                .when(bad > 0, |d| {
+                    d.child(tone_pill(format!("{bad} need attention"), Tone::Danger))
+                });
+            let mut table = v_flex().child(
+                h_flex()
+                    .py(px(6.))
+                    .gap(px(12.))
+                    .border_b_1()
+                    .border_color(c(BORDER))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(c(LABEL))
+                    .child(div().w(px(110.)).flex_none().child("Kind"))
+                    .child(div().w(px(230.)).flex_none().child("Name"))
+                    .child(div().w(px(170.)).flex_none().child("Status"))
+                    .child(div().w(px(170.)).flex_none().child("Revision"))
+                    .child(div().flex_1().child("What's wrong"))
+                    .child(div().w(px(44.)).flex_none()),
+            );
+            if visible.is_empty() {
+                table = table.child(
+                    div()
+                        .py(px(8.))
+                        .text_size(px(12.5))
+                        .text_color(c(MUTED))
+                        .child("Nothing needs attention here."),
+                );
+            }
+            let watching = watching_in(cluster);
+            for r in visible {
+                table = table.child(self.render_row(index, r, &watching, cx));
+                index += 1;
+            }
+            sections = sections.child(
+                v_flex()
+                    .gap(px(10.))
+                    .child(header)
+                    .child(card().child(table)),
+            );
+        }
+
+        let body = if rows.is_empty() {
+            empty_state(
+                if loading {
+                    "Loading…"
+                } else {
+                    "No Flux objects"
+                },
+                "No Kustomizations or HelmReleases in the selected clusters.",
+            )
+            .into_any_element()
+        } else {
+            sections.into_any_element()
+        };
+
+        v_flex()
+            .id("flux")
+            .size_full()
+            .overflow_y_scroll()
+            .px(px(36.))
+            .pt(px(28.))
+            .pb(px(32.))
+            .gap(px(20.))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .items_end()
+                    .justify_between()
+                    .gap(px(14.))
+                    .child(
+                        v_flex()
+                            .child(
+                                div()
+                                    .text_size(px(24.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Flux overview"),
+                            )
+                            .child(
+                                h_flex()
+                                    .mt(px(6.))
+                                    .gap(px(8.))
+                                    .text_size(px(14.))
+                                    .text_color(c(MUTED))
+                                    .child(parts.join(" · "))
+                                    .when(loading, |d| d.child("· Loading…")),
+                            )
+                            .when(!no_flux.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .mt(px(4.))
+                                        .text_size(px(12.5))
+                                        .text_color(c(LABEL))
+                                        .child(format!(
+                                            "Flux is not installed on {}",
+                                            no_flux.join(", ")
+                                        )),
+                                )
+                            }),
+                    )
+                    .child(filter),
+            )
+            .child(body)
+    }
+}

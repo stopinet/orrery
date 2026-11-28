@@ -2,6 +2,7 @@
 
 pub mod connections;
 pub mod detail;
+pub mod flux;
 pub mod graph;
 pub mod health;
 pub mod hub;

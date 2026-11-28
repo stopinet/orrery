@@ -75,7 +75,9 @@ fn groups(flux: &[Kind], custom: &[(u32, Vec<Kind>)]) -> Vec<Group> {
             GroupId::GitOps,
             "GitOps",
             IconName::Diamond,
-            kinds(flux),
+            std::iter::once(SidebarItem::Flux)
+                .chain(kinds(flux))
+                .collect(),
             false,
         ));
     }
@@ -166,6 +168,7 @@ fn groups(flux: &[Kind], custom: &[(u32, Vec<Kind>)]) -> Vec<Group> {
 fn item_label(item: SidebarItem) -> &'static str {
     match item {
         SidebarItem::Health => "Health",
+        SidebarItem::Flux => "Overview",
         SidebarItem::Clusters => "Clusters",
         SidebarItem::Connections => "Connections",
         SidebarItem::Kind(k) => k.title(),
@@ -176,6 +179,7 @@ fn item_label(item: SidebarItem) -> &'static str {
 fn item_page(item: SidebarItem, custom: &[(u32, Vec<Kind>)]) -> Option<Page> {
     Some(match item {
         SidebarItem::Health => Page::Health,
+        SidebarItem::Flux => Page::Flux,
         SidebarItem::Clusters => Page::Clusters,
         SidebarItem::Connections => Page::Connections,
         SidebarItem::Kind(k) => Page::Resources(k),

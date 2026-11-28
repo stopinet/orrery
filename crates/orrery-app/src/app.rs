@@ -6,6 +6,7 @@ use gpui_kit::*;
 use crate::nav::Page;
 use crate::pages::connections::ConnectionsPage;
 use crate::pages::detail::DetailPage;
+use crate::pages::flux::FluxPage;
 use crate::pages::health::HealthPage;
 use crate::pages::hub::HubPage;
 use crate::pages::resources::ResourcesPage;
@@ -54,6 +55,7 @@ impl OrreryApp {
         let view: AnyView = match &page {
             Page::Clusters => cx.new(|cx| HubPage::new(state, cx)).into(),
             Page::Health => cx.new(|cx| HealthPage::new(state, cx)).into(),
+            Page::Flux => cx.new(|cx| FluxPage::new(state, cx)).into(),
             Page::Connections => cx.new(|cx| ConnectionsPage::new(state, cx)).into(),
             Page::Resources(kind) => {
                 let kind = *kind;

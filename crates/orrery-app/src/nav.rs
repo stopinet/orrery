@@ -7,6 +7,8 @@ pub enum Page {
     /// Cluster hub (start screen).
     Clusters,
     Health,
+    /// Every Kustomization and HelmRelease across the selected clusters.
+    Flux,
     Resources(Kind),
     Detail(ObjectKey),
     Connections,
@@ -17,6 +19,7 @@ impl Page {
         match self {
             Page::Clusters => "Clusters".into(),
             Page::Health => "Health".into(),
+            Page::Flux => "Flux overview".into(),
             Page::Resources(k) => k.title().into(),
             Page::Detail(k) => k.name.to_string(),
             Page::Connections => "Connections".into(),
@@ -28,6 +31,7 @@ impl Page {
         match self {
             Page::Clusters => SidebarItem::Clusters,
             Page::Health => SidebarItem::Health,
+            Page::Flux => SidebarItem::Flux,
             Page::Resources(k) => SidebarItem::for_kind(*k),
             Page::Detail(k) => SidebarItem::for_kind(k.kind),
             Page::Connections => SidebarItem::Connections,
@@ -38,6 +42,7 @@ impl Page {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidebarItem {
     Health,
+    Flux,
     Clusters,
     Kind(Kind),
     /// A custom resource API group (id from `orrery_core::custom`).
