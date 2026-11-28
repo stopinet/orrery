@@ -33,6 +33,15 @@ const SOURCE_COLORS: [u32; 6] = [0xDB9A94, 0x8DAFD8, 0xB3A5D2, 0x93C29C, 0xD6BD8
 const MAX_PODS: usize = 20;
 /// How often the pods of a workload are checked for new and gone ones.
 const SYNC_EVERY: Duration = Duration::from_secs(1);
+/// Gone pods kept as chips (their lines stay either way).
+const MAX_GONE: usize = 10;
+
+/// A pod whose logs are (or were) streamed.
+struct Streamed {
+    name: String,
+    /// Index into [`SOURCE_COLORS`], kept while other pods come and go.
+    color: usize,
+}
 
 pub struct LogsPanel {
     state: Entity<AppState>,
@@ -44,8 +53,9 @@ pub struct LogsPanel {
     all_containers: bool,
     /// For a pod: its controller's other pods too.
     all_replicas: bool,
-    /// Pods streamed, in the order they were added (their colour).
-    pods: Vec<String>,
+    /// Pods streamed, in the order they were added.
+    pods: Vec<Streamed>,
+    next_color: usize,
     /// Streamed pods no longer in the store (their streams stopped).
     gone: HashSet<String>,
     /// Pods the target has (more than `pods` when capped).
@@ -126,6 +136,37 @@ fn sources_for(pod: &Object, container: &str, all: bool, strict: bool) -> Vec<Lo
     }
 }
 
+/// What to do when the pods are now `wanted`: streamed pods that are gone,
+/// and the indices of wanted pods to start (new ones, and pods back under a
+/// gone one's name, as a StatefulSet's are), keeping at most `max` live.
+#[derive(Debug, Default, PartialEq)]
+struct Changes {
+    gone: Vec<String>,
+    start: Vec<usize>,
+}
+
+fn changes(pods: &[Streamed], gone: &HashSet<String>, wanted: &[&str], max: usize) -> Changes {
+    let mut out = Changes::default();
+    for p in pods {
+        if !gone.contains(&p.name) && !wanted.contains(&p.name.as_str()) {
+            out.gone.push(p.name.clone());
+        }
+    }
+    let mut live = pods.len() - gone.len() - out.gone.len();
+    for (i, name) in wanted.iter().enumerate() {
+        if live >= max {
+            break;
+        }
+        let known = pods.iter().any(|p| p.name == *name);
+        if known && !gone.contains(*name) {
+            continue;
+        }
+        out.start.push(i);
+        live += 1;
+    }
+    out
+}
+
 /// Short pod label for merged logs: the last name segment (`x2k4q`).
 pub fn short_pod(name: &str) -> &str {
     name.rsplit('-')
@@ -170,6 +211,7 @@ impl LogsPanel {
             all_containers: false,
             all_replicas: false,
             pods: Vec::new(),
+            next_color: 0,
             gone: HashSet::new(),
             total_pods: 0,
             hidden: HashSet::new(),
@@ -249,9 +291,18 @@ impl LogsPanel {
             .iter()
             .flat_map(|p| sources_for(p, &self.container, self.all_containers, strict))
             .collect();
-        self.pods = streamed.iter().map(|p| p.name().to_string()).collect();
+        self.pods = streamed
+            .iter()
+            .enumerate()
+            .map(|(color, p)| Streamed {
+                name: p.name().to_string(),
+                color,
+            })
+            .collect();
+        self.next_color = self.pods.len();
         self.gone.clear();
-        self.hidden.retain(|h| self.pods.contains(h));
+        self.hidden
+            .retain(|h| self.pods.iter().any(|p| p.name == *h));
         self.synced = Instant::now();
         let req = LogRequest {
             namespace: self.target.namespace().to_string(),
@@ -284,47 +335,97 @@ impl LogsPanel {
         cx.notify();
     }
 
-    /// Streams pods that appeared and stops those that are gone (a rollout,
-    /// scaling). Only while following: a finished read is a snapshot.
+    /// Keeps the streams in step with the pods: starts once pods exist,
+    /// retries a session that could not start, and while following streams pods
+    /// that appeared and stops those that are gone (a rollout, scaling).
     fn sync_pods(&mut self, cx: &mut Context<Self>) {
-        if self.synced.elapsed() < SYNC_EVERY
-            || !self.follow
-            || self.previous
-            || (self.is_pod() && !self.all_replicas)
-        {
+        if self.synced.elapsed() < SYNC_EVERY {
             return;
         }
         self.synced = Instant::now();
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        if session.is_failed() {
+            let cluster = std::slice::from_ref(&self.target.cluster);
+            if self.state.read(cx).manager.unavailable(cluster).is_empty() {
+                self.restart(cx);
+            }
+            return;
+        }
+        if self.is_pod() && !self.all_replicas {
+            return;
+        }
         let Some(wanted) = self.wanted_pods(cx) else {
             return;
         };
         let strict = !self.is_pod();
+        let live = self.pods.len() - self.gone.len();
+        // Pods arrived after the page opened (or after all of them went): start
+        // over, which also picks a container.
+        if strict && live == 0 && !wanted.is_empty() {
+            self.restart(cx);
+            return;
+        }
+        // A finished read is a snapshot.
+        if !self.follow || self.previous {
+            return;
+        }
+        // The chosen container left with the old pods (renamed in a rollout).
+        let has_container = |p: &Arc<Object>| {
+            p.pod()
+                .is_some_and(|i| i.containers.iter().any(|c| c.name == self.container))
+        };
+        if strict && !self.all_containers && !wanted.is_empty() && !wanted.iter().any(has_container)
+        {
+            self.restart(cx);
+            return;
+        }
+        if self.total_pods != wanted.len() {
+            self.total_pods = wanted.len();
+            cx.notify();
+        }
         let Some(session) = self.session.as_mut() else {
             return;
         };
-        self.total_pods = wanted.len();
-        let names: HashSet<&str> = wanted.iter().map(|p| p.name()).collect();
-        for pod in &self.pods {
-            if !names.contains(pod.as_str()) && self.gone.insert(pod.clone()) {
-                for ix in 0..session.sources.len() {
-                    if session.sources[ix].pod == *pod {
-                        session.stop(ix);
-                    }
+        let names: Vec<&str> = wanted.iter().map(|p| p.name()).collect();
+        let changes = changes(&self.pods, &self.gone, &names, MAX_PODS);
+        for name in changes.gone {
+            for ix in 0..session.sources.len() {
+                if session.sources[ix].pod == name {
+                    session.stop(ix);
                 }
             }
+            self.gone.insert(name);
+            cx.notify();
         }
-        for p in &wanted {
-            if self.pods.len() - self.gone.len() >= MAX_PODS {
-                break;
+        for i in changes.start {
+            let p = &wanted[i];
+            if !self.gone.remove(p.name()) {
+                self.pods.push(Streamed {
+                    name: p.name().to_string(),
+                    color: self.next_color,
+                });
+                self.next_color += 1;
             }
-            if self.pods.iter().any(|n| n == p.name()) {
-                continue;
-            }
-            self.pods.push(p.name().to_string());
             for src in sources_for(p, &self.container, self.all_containers, strict) {
+                if !self.containers.contains(&src.container) {
+                    self.containers.push(src.container.clone());
+                }
                 session.add(src);
             }
             cx.notify();
+        }
+        // Keep the chip row short: forget the oldest gone pods.
+        while self.gone.len() > MAX_GONE {
+            let Some(ix) = self.pods.iter().position(|p| self.gone.contains(&p.name)) else {
+                break;
+            };
+            let old = self.pods.remove(ix);
+            self.gone.remove(&old.name);
+            if self.hidden.remove(&old.name) {
+                self.rebuild(cx);
+            }
         }
     }
 
@@ -448,9 +549,10 @@ impl LogsPanel {
             .session
             .as_ref()
             .and_then(|s| s.sources.get(line.source as usize));
-        let pod_ix = source
-            .and_then(|s| self.pods.iter().position(|p| *p == s.pod))
-            .unwrap_or(0);
+        // Pods forgotten from the chip row show in a neutral colour.
+        let pod_color = source
+            .and_then(|s| self.pods.iter().find(|p| p.name == s.pod))
+            .map_or(FAINT, |p| SOURCE_COLORS[p.color % SOURCE_COLORS.len()]);
         let label = source.map(|s| {
             if self.all_containers {
                 format!("{}/{}", short_pod(&s.pod), s.container)
@@ -490,7 +592,7 @@ impl LogsPanel {
                         .w(px(label_w))
                         .overflow_hidden()
                         .whitespace_nowrap()
-                        .text_color(c(SOURCE_COLORS[pod_ix % SOURCE_COLORS.len()]))
+                        .text_color(c(pod_color))
                         .child(label),
                 )
             })
@@ -712,10 +814,11 @@ impl LogsPanel {
             .border_b_1()
             .border_color(c(ROW_BORDER))
             .text_size(px(12.));
-        for (i, pod) in self.pods.iter().enumerate() {
+        for p in &self.pods {
+            let pod = &p.name;
             let hidden = self.hidden.contains(pod);
             let gone = self.gone.contains(pod);
-            let color = SOURCE_COLORS[i % SOURCE_COLORS.len()];
+            let color = SOURCE_COLORS[p.color % SOURCE_COLORS.len()];
             let name = pod.clone();
             row = row.child(
                 h_flex()
@@ -853,9 +956,10 @@ impl Render for LogsPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{replica_pods, short_pod, sources_for};
+    use super::{Changes, Streamed, changes, replica_pods, short_pod, sources_for};
     use orrery_core::object::OwnerRef;
     use orrery_core::{Kind, Object, ObjectKey};
+    use std::collections::HashSet;
     use std::sync::Arc;
 
     #[test]
@@ -958,5 +1062,49 @@ mod tests {
         // A workload's pod without the container is skipped; a pod's own page asks anyway.
         assert!(sources_for(&p, "old", false, true).is_empty());
         assert_eq!(names(sources_for(&p, "old", false, false)), ["web-1/old"]);
+    }
+
+    #[test]
+    fn pods_coming_and_going() {
+        let streamed = |names: &[&str]| {
+            names
+                .iter()
+                .enumerate()
+                .map(|(color, n)| Streamed {
+                    name: n.to_string(),
+                    color,
+                })
+                .collect::<Vec<_>>()
+        };
+        let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<HashSet<_>>();
+        let pods = streamed(&["a", "b", "c"]);
+        // Scaled: `b` went, `d` came.
+        assert_eq!(
+            changes(&pods, &HashSet::new(), &["a", "c", "d"], 20),
+            Changes {
+                gone: vec!["b".into()],
+                start: vec![2],
+            }
+        );
+        // `b` comes back under the same name (a StatefulSet's pod): stream it again.
+        assert_eq!(
+            changes(&pods, &set(&["b"]), &["a", "b", "c"], 20),
+            Changes {
+                gone: vec![],
+                start: vec![1],
+            }
+        );
+        // Capped: the gone one frees a slot for one new pod only.
+        assert_eq!(
+            changes(&pods, &HashSet::new(), &["a", "c", "d", "e"], 3),
+            Changes {
+                gone: vec!["b".into()],
+                start: vec![2],
+            }
+        );
+        assert_eq!(
+            changes(&pods, &HashSet::new(), &["a", "b", "c"], 20),
+            Changes::default()
+        );
     }
 }

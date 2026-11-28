@@ -85,6 +85,12 @@ impl LogSession {
         }
     }
 
+    /// The session could not start (the cluster was not connected): it holds
+    /// only the error and streams nothing.
+    pub fn is_failed(&self) -> bool {
+        self.spawner.is_none()
+    }
+
     /// Starts streaming `src`; returns its index.
     pub fn add(&mut self, src: LogSource) -> usize {
         let ix = self.sources.len();

@@ -120,6 +120,13 @@ impl DetailPage {
             s.manager
                 .watch(std::slice::from_ref(&self.key.cluster), &[Kind::Pod]);
         }
+        // The Logs tab finds the pods through ReplicaSets and Jobs.
+        if orrery_core::logs::has_pod_logs(self.key.kind) {
+            s.manager.watch(
+                std::slice::from_ref(&self.key.cluster),
+                &[Kind::Pod, Kind::ReplicaSet, Kind::Job],
+            );
+        }
         // A Kustomization shows the status of everything it applied.
         if let Some(o) = s.store.get(&self.key)
             && let ObjectData::Flux(f) = &o.data
