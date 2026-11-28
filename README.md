@@ -18,6 +18,7 @@ view across clusters.
 | | |
 | --- | --- |
 | ![Flux resource graph](docs/screenshots/flux-graph.png) | ![Why a Flux object is not ready](docs/screenshots/flux-causes.png) |
+| ![Flux overview across clusters](docs/screenshots/flux-overview.png) | ![A nested Kustomization opened in the graph](docs/screenshots/flux-graph-nested.png) |
 
 ## What's in v0.1
 
@@ -51,8 +52,15 @@ view across clusters.
 - **Flux detail views**: source (linked), path or chart, interval, applied and last
   attempted revision, dependencies and every condition. A Kustomization lists the
   objects it applied with their live status (unhealthy and missing ones first, each
-  linked to its detail page); objects applied by Flux link back to their
-  Kustomization or HelmRelease (*Managed by*).
+  linked to its detail page; kinds the cluster does not serve show as *Not watched*,
+  kinds Orrery may not list as *Couldn't load* with the error); objects applied by
+  Flux link back to their Kustomization or HelmRelease (*Managed by*).
+- **Flux overview** (GitOps › Flux overview): every Kustomization and HelmRelease in
+  the selected clusters, grouped by cluster and most urgent first (failing, ready
+  with problems below, reconciling, suspended, healthy). Each row shows its own
+  status, the applied revision (chart version for a HelmRelease) and what is wrong
+  below it with the way down to the culprit as links, plus a link to its graph. A
+  filter shows only what needs attention; clusters without Flux are named.
 - **Flux graph**: a *Graph* tab on Kustomizations and HelmReleases draws the source,
   the object, what it applied (inventory, or helm-controller's labels for a
   HelmRelease), what those own (ReplicaSets, Jobs, Pods) and the pods each Service
@@ -60,8 +68,11 @@ view across clusters.
   Nested Kustomizations and HelmReleases open in place (+N), with their problems
   counted while closed. Live status on every node, red edges along the path to
   anything unhealthy, long runs of one kind collapsed into a "N more" node; drag to
-  pan, Ctrl/⌘ + scroll or pinch to zoom, click a node to open it. Tab, zoom, pan and
-  opened nodes are remembered when you go back.
+  pan, Ctrl/⌘ + scroll or pinch to zoom, click a node to open it. Opening a nested
+  object or a "N more" node brings what it added into view, zooming out only as far
+  as needed. While kinds the graph needs are still loading, the problem count reads
+  "N+" with *Loading…*. Tab, zoom, pan and opened nodes are remembered when you go
+  back.
 - **Why it's not ready**: a Kustomization or HelmRelease with something broken below
   it lists the causes on its Summary: failed Flux objects and otherwise the deepest
   unhealthy object on each red path (the crashing pod, not the Deployment above
@@ -193,7 +204,8 @@ Unit tests cover the store, filtering and sorting, status tabs, gauge colour rul
 quantities, health ranking, the log buffer, fuzzy search, YAML output, kubeconfig and
 context parsing (multiple files, merge order), object conversion (including the
 generic kinds, Helm releases and CRD printer columns), the JSONPath subset, the custom
-kind registry and navigation.
+kind registry and navigation, and the Flux graph: its tree and layout, groups, nested
+objects, causes, loading state and the Flux overview rows.
 
 Integration tests run against the kind clusters (sessions and discovery, combined
 pod watch with problem pods, watch latency, log streaming across replicas, Secret
