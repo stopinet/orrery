@@ -220,6 +220,7 @@ impl GraphPanel {
         let toggle = n.nested.filter(|n| n.objects > 0).map(|nested| {
             let open_id = format!("{}{}", graph::OPEN_PREFIX, n.id);
             let node_id = n.id.clone();
+            let shown_open = nested.open;
             let (label, color) = if nested.open {
                 ("−".to_string(), c(MUTED))
             } else if nested.problems > 0 {
@@ -247,8 +248,12 @@ impl GraphPanel {
                     if this.dragged {
                         return;
                     }
-                    if !this.view.expanded.remove(&open_id) {
-                        this.view.expanded.insert(open_id.clone());
+                    // Does what the button shows, so a second click while
+                    // the rebuilt graph is still on its way does not undo
+                    // the first.
+                    if shown_open {
+                        this.view.expanded.remove(&open_id);
+                    } else if this.view.expanded.insert(open_id.clone()) {
                         this.reveal = Some(Reveal::Nested {
                             index: i,
                             id: node_id.clone(),
@@ -447,8 +452,9 @@ impl Render for GraphPanel {
         // watched" without bumping the store revision.
         let signature = info.as_ref().map_or(0, |c| c.served_signature());
         let (key, expanded) = (self.key.clone(), self.view.expanded.clone());
+        let wanted = (expanded.clone(), signature);
         let built = self.graph.get(
-            &(expanded.clone(), signature),
+            &wanted,
             store.revision(),
             cx,
             |p| &mut p.graph,
@@ -473,6 +479,8 @@ impl Render for GraphPanel {
                 g.map(Arc::new)
             },
         );
+        // Whether the graph shown already has what was just opened or closed.
+        let current = built.as_ref().is_some_and(|(k, _)| *k == wanted);
         let g = match built {
             Some((_, Some(g))) => g,
             // The first build is still running (blank rather than a message
@@ -491,8 +499,10 @@ impl Render for GraphPanel {
         if !self.view.fitted && self.viewport.get().is_some() {
             self.fit(&g);
         }
-        // Kept until the viewport is known; dropped if the node is gone.
-        if let Some(view) = self.viewport.get()
+        // Kept until the viewport is known and the graph with the change is
+        // built; dropped if the node is gone.
+        if current
+            && let Some(view) = self.viewport.get()
             && let Some(r) = self.reveal.take()
             && let Some(area) = revealed_area(&g, &r)
         {

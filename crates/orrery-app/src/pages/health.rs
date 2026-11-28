@@ -51,7 +51,11 @@ impl HealthPage {
             rewatch: Default::default(),
             _subs: subs,
         };
-        this.touch(cx);
+        // Through `rewatch`, so the first tick does not declare them again.
+        let ticks = this.state.read(cx).tick.read(cx).ticks;
+        if this.rewatch.due(ticks, 0) {
+            this.touch(cx);
+        }
         this.refresh(cx);
         this
     }

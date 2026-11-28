@@ -43,12 +43,13 @@ impl FluxPage {
                 // Only when the clusters change (and on the tick below), not
                 // on every notification.
                 if state.read(cx).scope() != this.touched {
-                    this.touch(cx);
+                    let ticks = state.read(cx).tick.read(cx).ticks;
+                    this.maybe_touch(ticks, true, cx);
                 }
                 cx.notify();
             }),
             cx.observe(&tick, |this: &mut Self, tick: Entity<StoreTick>, cx| {
-                this.maybe_touch(tick.read(cx).ticks, cx);
+                this.maybe_touch(tick.read(cx).ticks, false, cx);
                 cx.notify();
             }),
         ];
@@ -61,20 +62,21 @@ impl FluxPage {
             _subs: subs,
         };
         let ticks = this.state.read(cx).tick.read(cx).ticks;
-        this.maybe_touch(ticks, cx);
+        this.maybe_touch(ticks, false, cx);
         this
     }
 
-    /// Declares the watches when due: kept alive every 30 s, and again as soon
-    /// as Flux objects load or change (their inventories and sources decide
-    /// the kinds).
-    fn maybe_touch(&mut self, ticks: u64, cx: &App) {
+    /// Declares the watches when due (or `now`, when the clusters changed):
+    /// kept alive every 30 s, and again as soon as Flux objects load or change
+    /// (their inventories and sources decide the kinds).
+    fn maybe_touch(&mut self, ticks: u64, now: bool, cx: &App) {
         let s = self.state.read(cx);
         let scope = s.scope();
         let fingerprint = fluxview::KINDS.into_iter().fold(0u64, |acc, k| {
             acc.rotate_left(7) ^ s.store.fingerprint(&scope, k, false)
         });
-        if self.rewatch.due(ticks, fingerprint) {
+        // `due` first: it records the fingerprint either way.
+        if self.rewatch.due(ticks, fingerprint) || now {
             self.touch(cx);
         }
     }

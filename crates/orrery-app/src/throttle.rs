@@ -19,7 +19,11 @@ pub struct Throttled<K, V> {
     done: Option<(K, V)>,
     /// Key, store revision and time of the last build started.
     started: Option<(K, u64, Instant)>,
-    running: bool,
+    /// Number of builds started; the last one is the one that counts.
+    generation: u64,
+    /// The generation of the last build started, while it runs.
+    running: Option<u64>,
+    /// Replaced (which cancels it) when a newer build starts.
     _task: Option<Task<()>>,
     /// A repaint once a skipped store change may be built.
     _wake: Option<Task<()>>,
@@ -35,7 +39,8 @@ where
             every,
             done: None,
             started: None,
-            running: false,
+            generation: 0,
+            running: None,
             _task: None,
             _wake: None,
         }
@@ -43,10 +48,11 @@ where
 
     /// The key the last finished build was for, and its value (while a
     /// rebuild for a new key runs, the previous one is still returned); `None`
-    /// until the first build finishes. Starts `build` on a background
-    /// thread when none is running and `key` differs from the last build's, or
-    /// `rev` does and `every` has passed since it started. `slot` finds this
-    /// cache in the page, for storing the result.
+    /// until the first build finishes. Starts `build` on a background thread
+    /// when `key` differs from the last build's (at once, dropping the result
+    /// of one still running for an older key), or when `rev` does, none is
+    /// running and `every` has passed since the last started. `slot` finds
+    /// this cache in the page, for storing the result.
     pub fn get<T: 'static>(
         &mut self,
         key: &K,
@@ -56,13 +62,20 @@ where
         build: impl FnOnce() -> V + Send + 'static,
     ) -> Option<(K, V)> {
         if self.due(key, rev, Instant::now()) {
-            self.start(key, rev, Instant::now());
-            let job = cx.background_executor().spawn(async move { build() });
+            let generation = self.start(key, rev, Instant::now());
+            let job = cx.background_executor().spawn(async move {
+                // A build that panics must not leave the cache waiting for it.
+                let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build));
+                if built.is_err() {
+                    tracing::error!("building a derived view panicked");
+                }
+                built.ok()
+            });
             let key = key.clone();
             self._task = Some(cx.spawn(async move |this, cx| {
                 let value = job.await;
                 let _ = this.update(cx, |page, cx| {
-                    slot(page).finish(key, value);
+                    slot(page).finish(generation, key, value);
                     cx.notify();
                 });
             }));
@@ -85,7 +98,7 @@ where
     /// How long until a build for a store change already seen may start.
     fn wait(&self, key: &K, rev: u64, now: Instant) -> Option<Duration> {
         let (k, r, at) = self.started.as_ref()?;
-        (!self.running && k == key && *r != rev)
+        (self.running.is_none() && k == key && *r != rev)
             .then(|| self.every.saturating_sub(now.duration_since(*at)))
     }
 
@@ -95,20 +108,29 @@ where
 
     /// Whether a build for `key` at store revision `rev` should start at `now`.
     fn due(&self, key: &K, rev: u64, now: Instant) -> bool {
-        !self.running
-            && self.started.as_ref().is_none_or(|(k, r, at)| {
-                k != key || (*r != rev && now.duration_since(*at) >= self.every)
-            })
+        self.started.as_ref().is_none_or(|(k, r, at)| {
+            k != key
+                || (self.running.is_none() && *r != rev && now.duration_since(*at) >= self.every)
+        })
     }
 
-    fn start(&mut self, key: &K, rev: u64, now: Instant) {
+    /// Records a build starting; returns its generation.
+    fn start(&mut self, key: &K, rev: u64, now: Instant) -> u64 {
         self.started = Some((key.clone(), rev, now));
-        self.running = true;
+        self.generation += 1;
+        self.running = Some(self.generation);
+        self.generation
     }
 
-    fn finish(&mut self, key: K, value: V) {
-        self.done = Some((key, value));
-        self.running = false;
+    /// A build finished: kept if it is the last one started (an older one
+    /// would replace newer state); `None` when it failed.
+    fn finish(&mut self, generation: u64, key: K, value: Option<V>) {
+        if self.running == Some(generation) {
+            self.running = None;
+            if let Some(value) = value {
+                self.done = Some((key, value));
+            }
+        }
     }
 }
 
@@ -125,9 +147,9 @@ mod tests {
         // What a frame at `at` shows, the build (if one starts) finishing at once.
         let mut frame = |t: &mut Throttled<u32, u32>, key, rev, at| {
             if t.due(&key, rev, at) {
-                t.start(&key, rev, at);
+                let g = t.start(&key, rev, at);
                 builds += 1;
-                t.finish(key, builds);
+                t.finish(g, key, Some(builds));
             }
             t.value().map(|(_, v)| v)
         };
@@ -149,22 +171,52 @@ mod tests {
     }
 
     #[test]
-    fn shows_the_last_value_while_one_builds_and_starts_one_at_a_time() {
+    fn shows_the_last_value_while_one_builds() {
         let mut t: Throttled<u32, &str> = Throttled::new(Duration::from_secs(1));
         let now = Instant::now();
+        let later = now + Duration::from_secs(5);
         assert!(t.due(&0, 1, now));
-        t.start(&0, 1, now);
-        // Nothing to show yet, and no second build while the first runs.
+        let g = t.start(&0, 1, now);
+        // Nothing to show yet, and no second build for a store change while
+        // the first runs.
         assert_eq!(t.value(), None);
-        assert!(!t.due(&5, 1, now));
-        t.finish(0, "first");
+        assert!(!t.due(&0, 2, later));
+        t.finish(g, 0, Some("first"));
         assert_eq!(t.value(), Some((0, "first")));
         // A new key: the old value stays up, with the key it was built for.
         assert!(t.due(&5, 1, now));
-        t.start(&5, 1, now);
+        let g = t.start(&5, 1, now);
         assert_eq!(t.value(), Some((0, "first")));
-        t.finish(5, "second");
+        t.finish(g, 5, Some("second"));
         assert_eq!(t.value(), Some((5, "second")));
         assert!(!t.due(&5, 1, now));
+    }
+
+    #[test]
+    fn a_new_key_does_not_wait_for_a_running_build() {
+        let mut t: Throttled<u32, &str> = Throttled::new(Duration::from_secs(1));
+        let now = Instant::now();
+        let old = t.start(&0, 1, now);
+        // A node opened while the store-triggered build runs: built at once.
+        assert!(t.due(&1, 1, now));
+        let new = t.start(&1, 1, now);
+        // The older build finishing late does not replace anything.
+        t.finish(old, 0, Some("old"));
+        assert_eq!(t.value(), None);
+        assert!(!t.due(&1, 2, now + Duration::from_secs(5)), "still running");
+        t.finish(new, 1, Some("new"));
+        assert_eq!(t.value(), Some((1, "new")));
+    }
+
+    #[test]
+    fn a_failed_build_does_not_stop_later_ones() {
+        let mut t: Throttled<u32, &str> = Throttled::new(Duration::from_secs(1));
+        let now = Instant::now();
+        let g = t.start(&0, 1, now);
+        t.finish(g, 0, None);
+        assert_eq!(t.value(), None);
+        // Not again for the same state, but on the next store change.
+        assert!(!t.due(&0, 1, now + Duration::from_secs(5)));
+        assert!(t.due(&0, 2, now + Duration::from_secs(5)));
     }
 }

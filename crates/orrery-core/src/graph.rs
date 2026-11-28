@@ -334,10 +334,18 @@ fn flux_kinds(o: &Object) -> Vec<Kind> {
 /// [`watch_kinds`], worked out without walking each one's nested objects
 /// (those are among them).
 pub fn flux_watch_kinds(store: &Store, clusters: &[ClusterId]) -> Vec<Kind> {
-    let mut kinds: Vec<Kind> = OWNED_KINDS.to_vec();
-    kinds.push(Kind::Service);
+    let mut kinds: Vec<Kind> = Vec::new();
+    let mut any = false;
     for kind in [Kind::Kustomization, Kind::HelmRelease] {
-        store.for_each(clusters, kind, |o| kinds.extend(flux_kinds(o)));
+        store.for_each(clusters, kind, |o| {
+            any = true;
+            kinds.extend(flux_kinds(o));
+        });
+    }
+    // What every graph needs, only when there are graphs.
+    if any {
+        kinds.extend(OWNED_KINDS);
+        kinds.push(Kind::Service);
     }
     dedup(kinds)
 }
@@ -2095,6 +2103,8 @@ pub(crate) mod tests {
             }
         }
         let overview = flux_watch_kinds(&store, std::slice::from_ref(&c));
+        // No Flux objects (or none loaded yet): nothing beyond the Flux kinds.
+        assert!(flux_watch_kinds(&store, &[ClusterId::new("empty")]).is_empty());
         assert!(overview.contains(&Kind::GitRepository));
         assert!(all.iter().all(|k| overview.contains(k)));
         assert!(overview.iter().all(|k| all.contains(k)));
