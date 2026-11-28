@@ -104,6 +104,8 @@ pub fn rows(
     let mut out: Vec<(usize, Row)> = Vec::new();
     for (ci, cluster) in clusters.iter().enumerate() {
         let served = |k: Kind| served(cluster, k);
+        // Who owns what, once per cluster rather than per graph.
+        let index = graph::Index::new(store, cluster);
         for kind in KINDS {
             // Not `for_each`: building graphs reads the store again.
             for o in store.list(std::slice::from_ref(cluster), kind) {
@@ -115,12 +117,12 @@ pub fn rows(
                 // Closed nested objects and groups still count their problems,
                 // so the cheap build gives the count; only troubled objects
                 // get the full one that finding the causes needs.
-                let Some(g) = graph::build(store, &o.key, &opts(false)) else {
+                let Some(g) = graph::build_with(store, &index, &o.key, &opts(false)) else {
                     continue;
                 };
                 let problems = g.problems();
                 let cause = (problems > 0)
-                    .then(|| graph::build(store, &o.key, &opts(true)))
+                    .then(|| graph::build_with(store, &index, &o.key, &opts(true)))
                     .flatten()
                     .and_then(|g| top_cause(&g));
                 out.push((

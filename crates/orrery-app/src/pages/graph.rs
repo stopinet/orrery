@@ -82,7 +82,7 @@ pub struct GraphPanel {
     /// Viewport bounds in window coordinates, recorded while painting.
     viewport: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The laid-out graph, keyed by the open nodes.
-    graph: Throttled<HashSet<String>, Option<Rc<Graph>>>,
+    graph: Throttled<(HashSet<String>, u64), Option<Rc<Graph>>>,
     /// Something was just opened: bring what it added into view on the next
     /// paint that knows the viewport.
     reveal: Option<Reveal>,
@@ -441,8 +441,13 @@ impl Render for GraphPanel {
         // only the store changed, and never for a pan or zoom.
         let key = &self.key;
         let expanded = &self.view.expanded;
+        // Keyed by the cluster's served signature too: discovery changes what
+        // shows as "Not watched" without bumping the store revision.
         let built = self.graph.get(
-            &self.view.expanded,
+            &(
+                self.view.expanded.clone(),
+                info.map_or(0, |c| c.served_signature()),
+            ),
             store.revision(),
             std::time::Instant::now(),
             || {

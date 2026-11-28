@@ -17,13 +17,19 @@ use crate::theme::*;
 use crate::throttle::{REBUILD_EVERY, Throttled};
 use crate::widgets::*;
 
+/// The selected clusters and each one's served signature.
+type RowsKey = (Vec<ClusterId>, Vec<u64>);
+
 pub struct FluxPage {
     state: Entity<AppState>,
     /// Only rows that need attention.
     only_problems: bool,
     /// Rows of the selected clusters, rebuilt at most once a second while the
-    /// store changes (each row walks its object's graph).
-    rows: Throttled<Vec<ClusterId>, Rc<Vec<Row>>>,
+    /// store changes (each row walks its object's graph). Keyed by the clusters
+    /// and what they serve (discovery does not bump the store revision).
+    rows: Throttled<RowsKey, Rc<Vec<Row>>>,
+    /// The clusters the watches were last declared for.
+    touched: Vec<ClusterId>,
     _subs: Vec<Subscription>,
 }
 
@@ -31,8 +37,13 @@ impl FluxPage {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let tick = state.read(cx).tick.clone();
         let subs = vec![
-            cx.observe(&state, |this: &mut Self, _, cx| {
-                this.touch(cx);
+            cx.observe(&state, |this: &mut Self, state, cx| {
+                // Declaring the watches walks every object's graph: only when
+                // the clusters change (and on the tick below), not on every
+                // notification.
+                if state.read(cx).scope() != this.touched {
+                    this.touch(cx);
+                }
                 cx.notify();
             }),
             cx.observe(&tick, |this: &mut Self, tick: Entity<StoreTick>, cx| {
@@ -44,10 +55,11 @@ impl FluxPage {
                 cx.notify();
             }),
         ];
-        let this = Self {
+        let mut this = Self {
             state,
             only_problems: false,
             rows: Throttled::new(REBUILD_EVERY),
+            touched: Vec::new(),
             _subs: subs,
         };
         this.touch(cx);
@@ -55,9 +67,10 @@ impl FluxPage {
     }
 
     /// Watches the Flux kinds and everything their graphs need.
-    fn touch(&self, cx: &App) {
+    fn touch(&mut self, cx: &App) {
         let s = self.state.read(cx);
         let scope = s.scope();
+        self.touched = scope.clone();
         let mut kinds: Vec<Kind> = fluxview::KINDS.to_vec();
         for kind in fluxview::KINDS {
             // Not `for_each`: `watch_kinds` reads the store again.
@@ -92,20 +105,18 @@ impl FluxPage {
         let o = &r.object;
         let key = o.key.clone();
         let label = format!("{}/{}", o.namespace(), o.key.name);
-        let flux_reason = match &o.data {
-            orrery_core::ObjectData::Flux(f) => f.reason.clone(),
-            _ => None,
+        // The object's own Ready condition; what is below it is the next
+        // column (the sort standing mixes both).
+        let (ready, reason) = match &o.data {
+            orrery_core::ObjectData::Flux(f) => (f.ready, f.reason.clone()),
+            _ => (None, None),
         };
-        let status = match r.standing() {
-            Standing::Failing => tone_pill(
-                flux_reason.unwrap_or_else(|| "Not ready".into()),
-                Tone::Danger,
-            ),
-            Standing::Reconciling => tone_pill("Reconciling", Tone::Warning),
-            Standing::Suspended => tone_pill("Suspended", Tone::Neutral),
-            Standing::Attention | Standing::Ok => tone_pill("Ready", Tone::Ok),
+        let status = match ready {
+            Some(false) => tone_pill(reason.unwrap_or_else(|| "Not ready".into()), Tone::Danger),
+            None => tone_pill("Reconciling", Tone::Warning),
+            Some(true) => tone_pill("Ready", Tone::Ok),
         };
-        let paused = r.suspended() && r.standing() != Standing::Suspended;
+        let paused = r.suspended();
 
         let mut issue = v_flex().flex_1().min_w_0().gap(px(2.));
         if let Some(cause) = &r.cause {
@@ -260,17 +271,27 @@ impl Render for FluxPage {
                 s.manager.clone(),
             )
         };
+        let served = |id: &ClusterId, k: Kind| {
+            clusters
+                .iter()
+                .find(|c| &c.id == id)
+                .and_then(|c| c.serves(k))
+                != Some(false)
+        };
+        let signatures: Vec<u64> = scope
+            .iter()
+            .map(|id| {
+                clusters
+                    .iter()
+                    .find(|c| &c.id == id)
+                    .map_or(0, |c| c.served_signature())
+            })
+            .collect();
+        let key = (scope.clone(), signatures);
         let rows = self
             .rows
-            .get(&scope, store.revision(), std::time::Instant::now(), || {
+            .get(&key, store.revision(), std::time::Instant::now(), || {
                 let started = std::time::Instant::now();
-                let served = |id: &ClusterId, k: Kind| {
-                    clusters
-                        .iter()
-                        .find(|c| &c.id == id)
-                        .and_then(|c| c.serves(k))
-                        != Some(false)
-                };
                 let rows = fluxview::rows(&store, &scope, &served);
                 tracing::debug!(
                     target: "orrery::perf",
@@ -287,11 +308,21 @@ impl Render for FluxPage {
         let failing = count(&|r| r.standing() == Standing::Failing);
         let attention = count(&|r| r.standing() == Standing::Attention);
         let suspended = count(&|r| r.suspended());
-        let loading = rows.iter().any(|r| {
-            r.listing
-                .iter()
-                .any(|&k| manager.is_watching(&r.object.key.cluster, k))
+        // Still listing the Flux objects themselves (the rows cannot say:
+        // there may be none yet), or kinds the rows' graphs need.
+        let listing_flux = scope.iter().any(|id| {
+            fluxview::KINDS.into_iter().any(|k| {
+                manager.is_watching(id, k)
+                    && orrery_core::inventory::listing(&store, id, k, &|k| served(id, k))
+                        == orrery_core::inventory::Listing::Listing
+            })
         });
+        let loading = listing_flux
+            || rows.iter().any(|r| {
+                r.listing
+                    .iter()
+                    .any(|&k| manager.is_watching(&r.object.key.cluster, k))
+            });
         let mut parts = vec![
             plural(scope.len(), "cluster", "clusters"),
             plural(kustomizations, "Kustomization", "Kustomizations"),

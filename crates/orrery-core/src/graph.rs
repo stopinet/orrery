@@ -316,15 +316,51 @@ impl Pending {
     }
 }
 
-struct Builder<'a> {
-    store: &'a Store,
+/// What building a graph looks up across a whole cluster: who owns what and
+/// the pods per namespace. Graphs of one cluster built from the same store
+/// state can share it (the Flux overview builds one per object).
+pub struct Index {
     cluster: ClusterId,
-    opts: &'a Options<'a>,
     /// Owner uid -> owned objects.
     owned: HashMap<String, Vec<Arc<Object>>>,
     /// Pods per namespace (for Service selectors).
     pods: HashMap<Arc<str>, Vec<Arc<Object>>>,
     pods_loaded: bool,
+}
+
+impl Index {
+    pub fn new(store: &Store, cluster: &ClusterId) -> Index {
+        let clusters = std::slice::from_ref(cluster);
+        let mut owned: HashMap<String, Vec<Arc<Object>>> = HashMap::new();
+        let mut pods: HashMap<Arc<str>, Vec<Arc<Object>>> = HashMap::new();
+        for kind in OWNED_KINDS {
+            store.for_each(clusters, kind, |o| {
+                for r in &o.owners {
+                    owned.entry(r.uid.clone()).or_default().push(o.clone());
+                }
+                if kind == Kind::Pod {
+                    let ns = o.key.namespace.clone().unwrap_or_else(|| Arc::from(""));
+                    pods.entry(ns).or_default().push(o.clone());
+                }
+            });
+        }
+        let pods_loaded = store
+            .status(cluster, Kind::Pod)
+            .is_some_and(|s| s.synced && s.error.is_none());
+        Index {
+            cluster: cluster.clone(),
+            owned,
+            pods,
+            pods_loaded,
+        }
+    }
+}
+
+struct Builder<'a> {
+    store: &'a Store,
+    cluster: ClusterId,
+    opts: &'a Options<'a>,
+    index: &'a Index,
     /// Flux objects on the current path (cycle guard: `flux-system` lists itself).
     flux_path: RefCell<Vec<ObjectKey>>,
 }
@@ -389,7 +425,7 @@ impl Builder<'_> {
         if level >= MAX_OWNER_DEPTH {
             return Vec::new();
         }
-        let Some(kids) = self.owned.get(&o.uid) else {
+        let Some(kids) = self.index.owned.get(&o.uid) else {
             return Vec::new();
         };
         let mut out = Vec::new();
@@ -420,11 +456,12 @@ impl Builder<'_> {
         let ObjectData::Service(s) = &svc.data else {
             return Vec::new();
         };
-        if s.selector.is_empty() || !self.pods_loaded {
+        if s.selector.is_empty() || !self.index.pods_loaded {
             return Vec::new();
         }
         let ns = svc.key.namespace.clone().unwrap_or_else(|| Arc::from(""));
         let pods: Vec<Pending> = self
+            .index
             .pods
             .get(&ns)
             .into_iter()
@@ -684,32 +721,19 @@ fn place(
 
 /// The graph of the Flux object at `root`, or `None` when it is not in the store.
 pub fn build(store: &Store, root: &ObjectKey, opts: &Options) -> Option<Graph> {
+    build_with(store, &Index::new(store, &root.cluster), root, opts)
+}
+
+/// [`build`] with an [`Index`] of `root`'s cluster built from the same store.
+pub fn build_with(store: &Store, index: &Index, root: &ObjectKey, opts: &Options) -> Option<Graph> {
+    debug_assert_eq!(index.cluster, root.cluster);
     let obj = store.get(root)?;
     let cluster = root.cluster.clone();
-    let clusters = std::slice::from_ref(&cluster);
-    let mut owned: HashMap<String, Vec<Arc<Object>>> = HashMap::new();
-    let mut pods: HashMap<Arc<str>, Vec<Arc<Object>>> = HashMap::new();
-    for kind in OWNED_KINDS {
-        store.for_each(clusters, kind, |o| {
-            for r in &o.owners {
-                owned.entry(r.uid.clone()).or_default().push(o.clone());
-            }
-            if kind == Kind::Pod {
-                let ns = o.key.namespace.clone().unwrap_or_else(|| Arc::from(""));
-                pods.entry(ns).or_default().push(o.clone());
-            }
-        });
-    }
-    let pods_loaded = store
-        .status(&cluster, Kind::Pod)
-        .is_some_and(|s| s.synced && s.error.is_none());
     let b = Builder {
         store,
         cluster: cluster.clone(),
         opts,
-        owned,
-        pods,
-        pods_loaded,
+        index,
         flux_path: RefCell::new(vec![obj.key.clone()]),
     };
     let mut root_node = b.object_node(&obj);

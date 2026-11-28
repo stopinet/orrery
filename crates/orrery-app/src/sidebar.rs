@@ -168,7 +168,7 @@ fn groups(flux: &[Kind], custom: &[(u32, Vec<Kind>)]) -> Vec<Group> {
 fn item_label(item: SidebarItem) -> &'static str {
     match item {
         SidebarItem::Health => "Health",
-        SidebarItem::Flux => "Overview",
+        SidebarItem::Flux => "Flux overview",
         SidebarItem::Clusters => "Clusters",
         SidebarItem::Connections => "Connections",
         SidebarItem::Kind(k) => k.title(),

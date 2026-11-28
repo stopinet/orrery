@@ -206,6 +206,20 @@ impl ClusterInfo {
 impl ClusterInfo {
     /// Whether this cluster serves `kind`: always for built-in kinds; for Flux
     /// kinds `None` until discovery has run.
+    /// Changes whenever what [`ClusterInfo::serves`] answers may change (for
+    /// views cached on the store revision, which discovery does not bump).
+    pub fn served_signature(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (
+            self.discovered,
+            self.custom_discovered,
+            &self.optional_kinds,
+        )
+            .hash(&mut h);
+        h.finish()
+    }
+
     pub fn serves(&self, kind: crate::Kind) -> Option<bool> {
         if !kind.is_optional() {
             Some(true)
@@ -273,6 +287,22 @@ mod tests {
         info.optional_kinds.pop();
         assert_eq!(info.serves(Kind::HelmRelease), Some(true));
         assert_eq!(info.serves(Kind::GitRepository), Some(false));
+    }
+
+    #[test]
+    fn served_signature_follows_discovery() {
+        use crate::Kind;
+        let mut info = ClusterInfo::new(ClusterId::new("a"));
+        let before = info.served_signature();
+        info.discovered = true;
+        let discovered = info.served_signature();
+        assert_ne!(before, discovered);
+        info.optional_kinds.push(Kind::HelmRelease);
+        assert_ne!(discovered, info.served_signature());
+        info.state = crate::SessionState::Live;
+        let live = info.served_signature();
+        info.pods = Some(3);
+        assert_eq!(live, info.served_signature());
     }
 
     #[test]

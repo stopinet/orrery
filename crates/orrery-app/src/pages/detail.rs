@@ -55,7 +55,9 @@ pub struct DetailPage {
     yaml: YamlState,
     show_managed: bool,
     editor: Entity<EditorState>,
-    causes: RefCell<Throttled<(), Option<Rc<CausesData>>>>,
+    /// Keyed by the cluster's served signature (discovery does not bump the
+    /// store revision).
+    causes: RefCell<Throttled<u64, Option<Rc<CausesData>>>>,
     _subs: Vec<Subscription>,
     _fetch: Option<Task<()>>,
 }
@@ -579,8 +581,9 @@ impl DetailPage {
         use orrery_core::graph;
         let state = self.state.read(cx);
         let rev = state.store.revision();
+        let info = state.clusters.iter().find(|c| c.id == self.key.cluster);
+        let signature = info.map_or(0, |c| c.served_signature());
         let build = || {
-            let info = state.clusters.iter().find(|c| c.id == self.key.cluster);
             let served = |k: Kind| info.and_then(|c| c.serves(k)) != Some(false);
             let expanded = std::collections::HashSet::new();
             graph::build(
@@ -620,7 +623,7 @@ impl DetailPage {
         };
         self.causes
             .borrow_mut()
-            .get(&(), rev, Instant::now(), build)
+            .get(&signature, rev, Instant::now(), build)
     }
 
     /// For a Kustomization or HelmRelease: what is actually broken below it,
