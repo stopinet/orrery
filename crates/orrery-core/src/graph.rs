@@ -145,18 +145,19 @@ pub struct Graph {
     pub rows: usize,
     /// Index of the object the graph is for (1 when its source is shown).
     pub root: usize,
+    /// Distinct objects that need attention, including those inside closed
+    /// nested objects and groups.
+    problem_ids: HashSet<String>,
 }
 
 impl Graph {
     /// Distinct objects that need attention (a pod under both its ReplicaSet
     /// and a Service counts once).
+    ///
+    /// Objects inside closed nested Flux objects and "N more" groups count too,
+    /// so the number does not depend on what is open.
     pub fn problems(&self) -> usize {
-        self.nodes
-            .iter()
-            .filter(|n| n.problem)
-            .map(|n| n.id.as_str())
-            .collect::<HashSet<_>>()
-            .len()
+        self.problem_ids.len()
     }
 }
 
@@ -230,6 +231,9 @@ struct Pending {
     children: Vec<Pending>,
     /// Children already sorted and grouped.
     arranged: bool,
+    /// Ids of objects that need attention below this node but are not among
+    /// its `children` (inside a closed nested object or a group).
+    hidden: HashSet<String>,
 }
 
 impl Pending {
@@ -238,6 +242,7 @@ impl Pending {
             node,
             children: Vec::new(),
             arranged: false,
+            hidden: HashSet::new(),
         }
     }
 }
@@ -270,10 +275,16 @@ fn rank(class: Option<StatusClass>, state: &NodeState) -> u8 {
     }
 }
 
-fn count_problems(p: &[Pending]) -> usize {
-    p.iter()
-        .map(|c| usize::from(c.node.problem) + count_problems(&c.children))
-        .sum()
+/// Ids of the distinct objects that need attention in `p` and below, shown or
+/// not (a pod under both its ReplicaSet and a Service is one object).
+fn problem_ids(p: &[Pending], out: &mut HashSet<String>) {
+    for c in p {
+        if c.node.problem && !matches!(c.node.state, NodeState::Group { .. }) {
+            out.insert(c.node.id.clone());
+        }
+        out.extend(c.hidden.iter().cloned());
+        problem_ids(&c.children, out);
+    }
 }
 
 impl Builder<'_> {
@@ -319,6 +330,7 @@ impl Builder<'_> {
                 node: self.object_node(kid),
                 children,
                 arranged: false,
+                hidden: HashSet::new(),
             });
         }
         out
@@ -368,6 +380,7 @@ impl Builder<'_> {
             node,
             children,
             arranged: false,
+            hidden: HashSet::new(),
         }
     }
 
@@ -380,6 +393,8 @@ impl Builder<'_> {
         }
         self.flux_path.borrow_mut().push(o.key.clone());
         let children = self.flux_children(o);
+        // Counted before long runs fold into "N more" nodes.
+        let objects = children.len();
         let children = self.arrange(&node.id, children);
         self.flux_path.borrow_mut().pop();
         let open = self.opts.expand_all
@@ -387,17 +402,28 @@ impl Builder<'_> {
                 .opts
                 .expanded
                 .contains(&format!("{OPEN_PREFIX}{}", node.id));
-        let problems = count_problems(&children);
+        let mut below = HashSet::new();
+        problem_ids(&children, &mut below);
         node.nested = Some(Nested {
             open,
-            objects: children.len(),
-            problems,
+            objects,
+            problems: below.len(),
         });
-        node.problem_below = node.problem || problems > 0;
-        Pending {
-            node,
-            children: if open { children } else { Vec::new() },
-            arranged: true,
+        node.problem_below |= !below.is_empty();
+        if open {
+            Pending {
+                node,
+                children,
+                arranged: true,
+                hidden: HashSet::new(),
+            }
+        } else {
+            Pending {
+                node,
+                children: Vec::new(),
+                arranged: true,
+                hidden: below,
+            }
         }
     }
 
@@ -513,7 +539,9 @@ impl Builder<'_> {
                 continue;
             }
             let rest = run.split_off(SHOWN_WHEN_GROUPED);
-            let problems = rest.iter().filter(|p| p.node.problem_below).count();
+            let mut hidden = HashSet::new();
+            problem_ids(&rest, &mut hidden);
+            let problems = hidden.len();
             let (kind, group) = (run[0].node.kind.clone(), run[0].node.group.clone());
             out.extend(run);
             let mut n = Node::new(
@@ -528,7 +556,10 @@ impl Builder<'_> {
             );
             n.problem = problems > 0;
             n.problem_below = problems > 0;
-            out.push(Pending::leaf(n));
+            out.push(Pending {
+                hidden,
+                ..Pending::leaf(n)
+            });
         }
         // Problems surface first across kinds too: kinds with a problem lead.
         let mut kinds: Vec<(String, String, bool)> = Vec::new();
@@ -621,6 +652,7 @@ pub fn build(store: &Store, root: &ObjectKey, opts: &Options) -> Option<Graph> {
         node: root_node,
         children,
         arranged: true,
+        hidden: HashSet::new(),
     };
     let mut root_index = 0;
     // The source sits left of the root.
@@ -662,11 +694,15 @@ pub fn build(store: &Store, root: &ObjectKey, opts: &Options) -> Option<Graph> {
             node,
             children: vec![tree],
             arranged: true,
+            hidden: HashSet::new(),
         };
         root_index = 1;
     }
+    let mut problem_ids_all = HashSet::new();
+    problem_ids(std::slice::from_ref(&tree), &mut problem_ids_all);
     let mut g = Graph {
         root: root_index,
+        problem_ids: problem_ids_all,
         ..Graph::default()
     };
     let mut next_row = 0;
@@ -756,10 +792,18 @@ fn detail(n: &Node) -> String {
         }
         ObjectData::Pod(p) => {
             let mut parts = vec![p.status.to_string()];
+            // An init container that has not finished blocks the rest: name it
+            // first (a completed one is terminated with exit 0).
+            let unfinished_init = |c: &&crate::object::ContainerInfo| {
+                c.init
+                    && !c.ready
+                    && !matches!(c.state, ContainerState::Terminated { exit_code: 0, .. })
+            };
             if let Some(c) = p
                 .containers
                 .iter()
-                .find(|c| !c.ready && !c.init)
+                .find(unfinished_init)
+                .or_else(|| p.containers.iter().find(|c| !c.ready && !c.init))
                 .or_else(|| p.containers.iter().find(|c| !c.ready))
             {
                 let mut s = format!("container {}", c.name);
@@ -794,22 +838,35 @@ fn detail(n: &Node) -> String {
     }
 }
 
-/// The most recent Warning event about `key`.
-pub fn latest_warning(store: &Store, key: &ObjectKey) -> Option<Arc<Object>> {
-    let kind = key.kind.kind_name();
-    let mut best: Option<Arc<Object>> = None;
-    store.for_each(std::slice::from_ref(&key.cluster), Kind::Event, |o| {
+/// The most recent Warning event about each of `keys`, in one pass over the
+/// cluster's events.
+pub fn latest_warnings(store: &Store, keys: &[ObjectKey]) -> Vec<Option<Arc<Object>>> {
+    let mut best: Vec<Option<Arc<Object>>> = vec![None; keys.len()];
+    let Some(cluster) = keys.first().map(|k| k.cluster.clone()) else {
+        return best;
+    };
+    let wanted: HashMap<(&str, &str, Option<&str>), usize> = keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| ((k.kind.kind_name(), &*k.name, k.namespace.as_deref()), i))
+        .collect();
+    store.for_each(std::slice::from_ref(&cluster), Kind::Event, |o| {
         let Some(e) = o.event() else { return };
-        if e.warning
-            && e.involved_name == *key.name
-            && e.involved_kind == kind
-            && e.involved_namespace.as_deref() == key.namespace.as_deref()
-            && best
+        if !e.warning {
+            return;
+        }
+        let at = (
+            e.involved_kind.as_str(),
+            e.involved_name.as_str(),
+            e.involved_namespace.as_deref(),
+        );
+        if let Some(&i) = wanted.get(&at)
+            && best[i]
                 .as_ref()
                 .and_then(|b| b.event())
                 .is_none_or(|b| e.last_seen > b.last_seen)
         {
-            best = Some(o.clone());
+            best[i] = Some(o.clone());
         }
     });
     best
@@ -1392,5 +1449,207 @@ mod tests {
             detail(&node(&p)),
             "ImagePullBackOff · container api: pull access denied for api:1 · 4 restarts"
         );
+    }
+
+    #[test]
+    fn problems_two_levels_down_show_through_closed_nested_objects() {
+        let store = Store::new();
+        let c = ClusterId::new("a");
+        let root = ks(
+            &c,
+            "flux-system",
+            Some(true),
+            &["flux-system_infra_kustomize.toolkit.fluxcd.io_Kustomization"],
+        );
+        let infra = ks(
+            &c,
+            "infra",
+            Some(true),
+            &["flux-system_apps_kustomize.toolkit.fluxcd.io_Kustomization"],
+        );
+        // apps applies a Deployment and the Service in front of it; one pod crashes.
+        let apps = ks(
+            &c,
+            "apps",
+            Some(true),
+            &["ns_web_apps_Deployment", "ns_web__Service"],
+        );
+        store.replace_all(&c, Kind::Kustomization, vec![root.clone(), infra, apps]);
+        store.replace_all(
+            &c,
+            Kind::Service,
+            vec![service(&c, "web", &[("app", "web")])],
+        );
+        web(&store, &c);
+
+        let g = build(&store, &root.key, &opts(&HashSet::new(), &|_| true)).unwrap();
+        let infra = g.nodes.iter().find(|n| n.name == "infra").unwrap();
+        assert_eq!(
+            infra.nested,
+            Some(Nested {
+                open: false,
+                objects: 1,
+                problems: 1
+            })
+        );
+        assert!(infra.problem_below);
+        // The count does not depend on what is open: same as fully expanded.
+        assert_eq!(g.problems(), 1);
+        let all = Options {
+            expanded: &HashSet::new(),
+            expand_all: true,
+            served: &|_| true,
+        };
+        let full = build(&store, &root.key, &all).unwrap();
+        assert_eq!(full.problems(), 1);
+        // The crashing pod shows under its ReplicaSet and the Service: one object.
+        let open = HashSet::from([format!("{OPEN_PREFIX}{}", infra.id)]);
+        let g = build(&store, &root.key, &opts(&open, &|_| true)).unwrap();
+        let apps = g.nodes.iter().find(|n| n.name == "apps").unwrap();
+        assert_eq!(apps.nested.unwrap().problems, 1);
+        assert!(apps.problem_below);
+    }
+
+    #[test]
+    fn nested_object_count_is_taken_before_grouping() {
+        let store = Store::new();
+        let c = ClusterId::new("a");
+        let root = ks(
+            &c,
+            "flux-system",
+            Some(true),
+            &["flux-system_config_kustomize.toolkit.fluxcd.io_Kustomization"],
+        );
+        let ids: Vec<String> = (0..9).map(|i| format!("ns_cm{i}__ConfigMap")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let config = ks(&c, "config", Some(true), &ids);
+        store.replace_all(&c, Kind::Kustomization, vec![root.clone(), config]);
+        // Two of the nine are missing; the group hides one of them.
+        store.replace_all(
+            &c,
+            Kind::ConfigMap,
+            (0..7)
+                .map(|i| {
+                    obj(
+                        &c,
+                        Kind::ConfigMap,
+                        "ns",
+                        &format!("cm{i}"),
+                        ObjectData::Meta,
+                    )
+                })
+                .collect(),
+        );
+        let g = build(&store, &root.key, &opts(&HashSet::new(), &|_| true)).unwrap();
+        let config = g.nodes.iter().find(|n| n.name == "config").unwrap();
+        let nested = config.nested.unwrap();
+        assert_eq!((nested.objects, nested.problems), (9, 2));
+        assert_eq!(g.problems(), 2);
+    }
+
+    #[test]
+    fn a_crashing_init_container_is_named() {
+        use crate::object::{ContainerInfo, Resources};
+        let c = ClusterId::new("a");
+        let ctr = |name: &str, init: bool, state: ContainerState, last: Option<(i32, String)>| {
+            ContainerInfo {
+                name: name.into(),
+                image: "img".into(),
+                init,
+                ready: false,
+                restarts: 0,
+                state,
+                last_terminated: last,
+                requests: Resources::default(),
+                limits: Resources::default(),
+            }
+        };
+        let mut p = pod(c.as_str(), "ns", "api-x", "Init:CrashLoopBackOff");
+        if let ObjectData::Pod(info) = &mut p.data {
+            info.containers = vec![
+                // A finished init container comes first and is skipped.
+                ctr(
+                    "wait-db",
+                    true,
+                    ContainerState::Terminated {
+                        exit_code: 0,
+                        reason: "Completed".into(),
+                        finished_at: None,
+                    },
+                    None,
+                ),
+                ctr(
+                    "migrate",
+                    true,
+                    ContainerState::Waiting {
+                        reason: "CrashLoopBackOff".into(),
+                        message: Some("back-off 40s".into()),
+                    },
+                    Some((1, "Error".into())),
+                ),
+                ctr(
+                    "api",
+                    false,
+                    ContainerState::Waiting {
+                        reason: "PodInitializing".into(),
+                        message: None,
+                    },
+                    None,
+                ),
+            ];
+        }
+        let mut n = Node::new(
+            String::new(),
+            "Pod".into(),
+            String::new(),
+            "api-x".into(),
+            NodeState::Found(Arc::new(p)),
+        );
+        n.problem = true;
+        assert_eq!(
+            detail(&n),
+            "Init:CrashLoopBackOff · container migrate: last exit 1 (Error)"
+        );
+    }
+
+    #[test]
+    fn latest_warnings_finds_each_objects_newest_warning() {
+        use crate::object::EventInfo;
+        let store = Store::new();
+        let c = ClusterId::new("a");
+        let ev = |name: &str, about: &str, warning: bool, at: i64| {
+            obj(
+                &c,
+                Kind::Event,
+                "ns",
+                name,
+                ObjectData::Event(EventInfo {
+                    warning,
+                    reason: name.into(),
+                    involved_kind: "Pod".into(),
+                    involved_name: about.into(),
+                    involved_namespace: Some("ns".into()),
+                    last_seen: Some(at),
+                    ..Default::default()
+                }),
+            )
+        };
+        store.replace_all(
+            &c,
+            Kind::Event,
+            vec![
+                ev("old", "a", true, 1),
+                ev("new", "a", true, 5),
+                ev("normal", "a", false, 9),
+                ev("b-warn", "b", true, 2),
+            ],
+        );
+        let key = |n: &str| ObjectKey::new(c.clone(), Kind::Pod, Some("ns"), n);
+        let got: Vec<Option<String>> = latest_warnings(&store, &[key("a"), key("b"), key("z")])
+            .into_iter()
+            .map(|o| o.and_then(|o| o.event().map(|e| e.reason.clone())))
+            .collect();
+        assert_eq!(got, [Some("new".into()), Some("b-warn".into()), None]);
+        assert!(latest_warnings(&store, &[]).is_empty());
     }
 }
