@@ -249,6 +249,7 @@ pub struct ResourcesPage {
     deferred: Option<Task<()>>,
     /// Custom kind registry revision the columns were built for.
     custom_revision: u64,
+    rewatch: crate::rewatch::Rewatch,
     _subs: Vec<Subscription>,
 }
 
@@ -275,7 +276,7 @@ impl ResourcesPage {
                 this.refresh(false, cx);
             }),
             cx.observe(&tick, |this: &mut Self, tick: Entity<StoreTick>, cx| {
-                if tick.read(cx).ticks.is_multiple_of(6) {
+                if this.rewatch.due(tick.read(cx).ticks, 0) {
                     this.touch(cx);
                 }
                 this.refresh(false, cx);
@@ -321,6 +322,7 @@ impl ResourcesPage {
             last_rebuild: std::time::Instant::now(),
             deferred: None,
             custom_revision: orrery_core::custom::revision(),
+            rewatch: Default::default(),
             _subs: subs,
         };
         this.touch(cx);

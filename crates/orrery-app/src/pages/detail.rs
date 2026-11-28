@@ -2,9 +2,7 @@
 //! Summary, Logs (pods), YAML (read-only) and Events.
 
 use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Instant;
 
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::{h_flex, v_flex};
@@ -18,6 +16,7 @@ use orrery_core::{Kind, Object, ObjectKey};
 use crate::nav::Page;
 use crate::pages::graph::GraphPanel;
 use crate::pages::logs::LogsPanel;
+use crate::rewatch::Rewatch;
 use crate::state::{AppState, StoreTick};
 use crate::theme::*;
 use crate::throttle::{REBUILD_EVERY, Throttled};
@@ -57,7 +56,8 @@ pub struct DetailPage {
     editor: Entity<EditorState>,
     /// Keyed by the cluster's served signature (discovery does not bump the
     /// store revision).
-    causes: RefCell<Throttled<u64, Option<Rc<CausesData>>>>,
+    causes: RefCell<Throttled<u64, Option<Arc<CausesData>>>>,
+    rewatch: Rewatch,
     _subs: Vec<Subscription>,
     _fetch: Option<Task<()>>,
 }
@@ -78,9 +78,7 @@ impl DetailPage {
         let tick = state.read(cx).tick.clone();
         let subs = vec![
             cx.observe(&tick, |this: &mut Self, tick: Entity<StoreTick>, cx| {
-                if tick.read(cx).ticks.is_multiple_of(6) {
-                    this.touch(cx);
-                }
+                this.maybe_touch(tick.read(cx).ticks, cx);
                 cx.notify();
             }),
             cx.observe(&state, |_, _, cx| cx.notify()),
@@ -96,10 +94,12 @@ impl DetailPage {
             show_managed: false,
             editor,
             causes: RefCell::new(Throttled::new(REBUILD_EVERY)),
+            rewatch: Rewatch::default(),
             _subs: subs,
             _fetch: None,
         };
-        this.touch(cx);
+        let ticks = this.state.read(cx).tick.read(cx).ticks;
+        this.maybe_touch(ticks, cx);
         // Reopen on the tab the page was left on (Back / Forward).
         let remembered = this.state.read(cx).detail_memory(&this.key).tab;
         match remembered {
@@ -108,6 +108,27 @@ impl DetailPage {
             _ => {}
         }
         this
+    }
+
+    /// Declares the watches when due: kept alive every 30 s, and again as soon
+    /// as the object, or the Flux objects below it, load or change (the kinds
+    /// its graph, causes card and inventory need depend on them).
+    fn maybe_touch(&mut self, ticks: u64, cx: &App) {
+        use std::hash::{Hash, Hasher};
+        let store = &self.state.read(cx).store;
+        let cluster = std::slice::from_ref(&self.key.cluster);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        store
+            .get(&self.key)
+            .map(|o| o.resource_version.clone())
+            .hash(&mut h);
+        for k in [Kind::Kustomization, Kind::HelmRelease] {
+            store.fingerprint(cluster, k, false).hash(&mut h);
+        }
+        let fingerprint = h.finish();
+        if self.rewatch.due(ticks, fingerprint) {
+            self.touch(cx);
+        }
     }
 
     fn touch(&self, cx: &App) {
@@ -582,20 +603,27 @@ impl DetailPage {
     }
 
     /// The fully expanded graph, its causes and their latest warnings. Building
-    /// them walks every nested object and pod, so it is cached and rebuilt at most
-    /// once a second, and only when the store changed.
-    fn causes_data(&self, limit: usize, cx: &App) -> Option<Rc<CausesData>> {
+    /// them walks every nested object and pod, so it happens in the background,
+    /// at most once a second, and only when the store changed; `None` until the
+    /// first build is done.
+    fn causes_data(&self, limit: usize, cx: &mut Context<Self>) -> Option<Arc<CausesData>> {
         use orrery_core::graph;
         let state = self.state.read(cx);
-        let rev = state.store.revision();
-        let info = state.clusters.iter().find(|c| c.id == self.key.cluster);
-        let signature = info.map_or(0, |c| c.served_signature());
-        let build = || {
-            let served = |k: Kind| info.and_then(|c| c.serves(k)) != Some(false);
+        let store = state.store.clone();
+        let rev = store.revision();
+        let info = state
+            .clusters
+            .iter()
+            .find(|c| c.id == self.key.cluster)
+            .cloned();
+        let signature = info.as_ref().map_or(0, |c| c.served_signature());
+        let key = self.key.clone();
+        let build = move || {
+            let served = |k: Kind| info.as_ref().and_then(|c| c.serves(k)) != Some(false);
             let expanded = std::collections::HashSet::new();
             graph::build(
-                &state.store,
-                &self.key,
+                &store,
+                &key,
                 &graph::Options {
                     expanded: &expanded,
                     expand_all: true,
@@ -609,7 +637,7 @@ impl DetailPage {
                     .take(limit)
                     .filter_map(|c| g.nodes[c.node].key.clone())
                     .collect();
-                let mut found = graph::latest_warnings(&state.store, &keys).into_iter();
+                let mut found = graph::latest_warnings(&store, &keys).into_iter();
                 // Causes without an object (missing ones) have no events.
                 let warnings = causes
                     .iter()
@@ -621,7 +649,7 @@ impl DetailPage {
                             .and_then(|_| found.next().flatten())
                     })
                     .collect();
-                Rc::new(CausesData {
+                Arc::new(CausesData {
                     graph: g,
                     causes,
                     warnings,
@@ -630,7 +658,8 @@ impl DetailPage {
         };
         self.causes
             .borrow_mut()
-            .get(&signature, rev, Instant::now(), build)
+            .get(&signature, rev, cx, |p| p.causes.get_mut(), build)
+            .and_then(|(_, data)| data)
     }
 
     /// For an object with a graph: what is actually broken below it, each with

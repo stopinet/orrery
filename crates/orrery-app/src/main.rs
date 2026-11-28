@@ -5,6 +5,7 @@ mod assets;
 mod nav;
 mod pages;
 mod palette;
+mod rewatch;
 mod sidebar;
 mod state;
 mod theme;

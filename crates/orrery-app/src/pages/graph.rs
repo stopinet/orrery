@@ -5,6 +5,7 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -82,7 +83,7 @@ pub struct GraphPanel {
     /// Viewport bounds in window coordinates, recorded while painting.
     viewport: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The laid-out graph, keyed by the open nodes.
-    graph: Throttled<(HashSet<String>, u64), Option<Rc<Graph>>>,
+    graph: Throttled<(HashSet<String>, u64), Option<Arc<Graph>>>,
     /// Something was just opened: bring what it added into view on the next
     /// paint that knows the viewport.
     reveal: Option<Reveal>,
@@ -435,28 +436,30 @@ impl Render for GraphPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
         let store = state.store.clone();
-        let info = state.clusters.iter().find(|c| c.id == self.key.cluster);
-        let served = |k: Kind| info.and_then(|c| c.serves(k)) != Some(false);
-        // Rebuilt at once when nodes open or close, at most once a second when
-        // only the store changed, and never for a pan or zoom.
-        let key = &self.key;
-        let expanded = &self.view.expanded;
-        // Keyed by the cluster's served signature too: discovery changes what
-        // shows as "Not watched" without bumping the store revision.
+        let info = state
+            .clusters
+            .iter()
+            .find(|c| c.id == self.key.cluster)
+            .cloned();
+        // Rebuilt as soon as nodes open or close, at most once a second when
+        // only the store changed, and never for a pan or zoom. Keyed by the
+        // cluster's served signature too: discovery changes what shows as "Not
+        // watched" without bumping the store revision.
+        let signature = info.as_ref().map_or(0, |c| c.served_signature());
+        let (key, expanded) = (self.key.clone(), self.view.expanded.clone());
         let built = self.graph.get(
-            &(
-                self.view.expanded.clone(),
-                info.map_or(0, |c| c.served_signature()),
-            ),
+            &(expanded.clone(), signature),
             store.revision(),
-            std::time::Instant::now(),
-            || {
+            cx,
+            |p| &mut p.graph,
+            move || {
+                let served = |k: Kind| info.as_ref().and_then(|c| c.serves(k)) != Some(false);
                 let started = std::time::Instant::now();
                 let g = graph::build(
                     &store,
-                    key,
+                    &key,
                     &graph::Options {
-                        expanded,
+                        expanded: &expanded,
                         expand_all: false,
                         served: &served,
                     },
@@ -467,17 +470,23 @@ impl Render for GraphPanel {
                     nodes = g.as_ref().map_or(0, |g| g.nodes.len()),
                     "graph built"
                 );
-                g.map(Rc::new)
+                g.map(Arc::new)
             },
         );
-        let Some(g) = built else {
-            return div()
-                .size_full()
-                .child(empty_state(
-                    "Not loaded",
-                    "The object is not in the store yet.",
-                ))
-                .into_any_element();
+        let g = match built {
+            Some((_, Some(g))) => g,
+            // The first build is still running (blank rather than a message
+            // that would flash for a few milliseconds).
+            None => return div().size_full().into_any_element(),
+            Some((_, None)) => {
+                return div()
+                    .size_full()
+                    .child(empty_state(
+                        "Not loaded",
+                        "The object is not in the store yet.",
+                    ))
+                    .into_any_element();
+            }
         };
         if !self.view.fitted && self.viewport.get().is_some() {
             self.fit(&g);

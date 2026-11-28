@@ -22,6 +22,7 @@ pub struct HealthPage {
     report: HealthReport,
     by_namespace: bool,
     fingerprint: u64,
+    rewatch: crate::rewatch::Rewatch,
     _subs: Vec<Subscription>,
 }
 
@@ -36,7 +37,7 @@ impl HealthPage {
                 this.refresh(cx);
             }),
             cx.observe(&tick, |this: &mut Self, tick: Entity<StoreTick>, cx| {
-                if tick.read(cx).ticks.is_multiple_of(6) {
+                if this.rewatch.due(tick.read(cx).ticks, 0) {
                     this.touch(cx);
                 }
                 this.refresh(cx);
@@ -47,6 +48,7 @@ impl HealthPage {
             report: HealthReport::default(),
             by_namespace: false,
             fingerprint: 0,
+            rewatch: Default::default(),
             _subs: subs,
         };
         this.touch(cx);

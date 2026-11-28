@@ -148,7 +148,12 @@ crates/
   `(cluster, kind, namespace, name)`; views are scoped to a set of clusters, so the
   single-cluster and combined views are the same code.
 - Watches are lazy: a view declares the kinds it shows; a watch stops after 5 minutes
-  without a visible view. ConfigMaps and Secrets use metadata-only watches.
+  without a visible view. A page whose kinds depend on objects (a Kustomization's
+  inventory, the Flux objects nested below it) declares them again as soon as those
+  objects load or change, not only on its 30 s keep-alive. ConfigMaps and Secrets
+  use metadata-only watches.
+- Graphs, the "why it's not ready" card and the Flux overview are built on a
+  background thread; the page shows the last result until the next one is ready.
 - Initial loads are shown as they arrive (each chunk goes into the store at once;
   objects missing from a reload are pruned when it completes). Where the API server
   supports streaming lists (probed per cluster in the background; Kubernetes 1.34 does),
@@ -218,7 +223,8 @@ generic kinds, Helm releases and CRD printer columns), the JSONPath subset, the 
 kind registry and navigation, and the resource graphs: the Flux tree and layout,
 groups, nested objects, causes, loading state and the Flux overview rows, and the
 workload, Service and Ingress graphs (references, StatefulSet claims, Services in
-front, Ingress backends).
+front, Ingress backends), when derived views rebuild in the background and when
+pages declare their watches again.
 
 Integration tests run against the kind clusters (sessions and discovery, combined
 pod watch with problem pods, watch latency, log streaming across replicas, Secret
@@ -244,13 +250,17 @@ Vulkan), release build. Numbers that depend on the renderer are marked.
 | 10,000-row pods table without dropped frames | Query + sort of 10k pods: **10 ms**; filter / tab: 5–6 ms; palette search over 10k: 8 ms. Rebuilds of tables over 2,000 rows are throttled to 10/s. Scrolling 10k rows: frame intervals identical to idle (p50 48 ms, p99 ≤ 55 ms) — the software renderer caps this VM at ~20 fps, so 60/120 Hz needs verifying on GPU hardware. |
 | Logs at 5,000 lines/s without stalls | Followed a pod at **4,400–4,700 lines/s**: UI poll cost ~2 ms per second, 50,000-line ring buffer, frame intervals unchanged from idle. |
 | Time to first rows | 3,021 ConfigMaps on kind: first rows after **3.5–4.4 ms** (streaming) or 10–11 ms (paged), complete after 50–70 ms; before progressive loading, rows appeared only when complete. On remote or large clusters the gap between first rows and complete is seconds. |
+| Graphs, causes and the Flux overview on a large cluster | Synthetic cluster with 10,000 pods, 300 Deployments, 40 namespaces and 82 Flux objects: a workload's, Service's or Ingress's graph **4–5 ms**, a team Kustomization's 6–10 ms, the root Kustomization above all 40 (21,600 nodes when fully open) 55–75 ms for the graph and 75–100 ms for its causes; the Flux overview, which walks every object's graph, ~400 ms. All of these build on a background thread (at most once a second while the store changes) and the page keeps showing the last result, so none of it costs the UI a frame. A workload's pods for the Logs tab: < 1 ms. |
 | Watch event to screen < 100 ms | API write → watch → store: **median 3.6 ms** (5 samples, kind); the UI adds at most one 16 ms coalescing frame. |
 
-Reproduce: `ORRERY_SYNTHETIC_PODS=10000` adds a synthetic 10k-pod cluster,
+Reproduce: `ORRERY_SYNTHETIC_PODS=10000` adds a synthetic 10k-pod cluster (with the
+Deployments, Services, Ingresses and Flux objects above),
 `ORRERY_FRAME_STATS=1` logs frame-interval percentiles, and
-`RUST_LOG=orrery::perf=debug` logs startup timings and log throughput.
+`RUST_LOG=orrery::perf=debug` logs startup timings, log throughput and graph build times.
 `cargo test --release -p orrery-kube --lib synthetic::tests::query_10k -- --ignored --nocapture`
-prints the query timings, and
+prints the query timings,
+`cargo test --release -p orrery-kube --lib synthetic::tests::graphs_10k -- --ignored --nocapture`
+the graph, causes and Flux overview timings, and
 `ORRERY_INITIAL_LIST=streaming cargo test --release -p orrery-kube --test kind initial_load_timing -- --ignored --nocapture`
 the initial load timings (it creates 3,000 ConfigMaps in `orrery-bulk` once).
 

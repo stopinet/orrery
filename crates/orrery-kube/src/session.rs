@@ -596,6 +596,7 @@ impl ClusterSession {
             }
         };
         if start {
+            tracing::debug!(cluster = %self.id, ?kind, "starting watch");
             self.spawn_watch(kind);
             if matches!(kind, Kind::Pod | Kind::Node) {
                 self.metrics_wake.notify_one();

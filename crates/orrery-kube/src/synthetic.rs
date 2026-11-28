@@ -7,13 +7,30 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use orrery_core::object::{ContainerInfo, ContainerState, PodInfo, PodPhase, Resources};
+use orrery_core::object::{
+    ContainerInfo, ContainerState, FluxInfo, FluxRef, IngressInfo, InventoryEntry, OwnerRef,
+    PodInfo, PodPhase, PodRefs, Resources, ServiceInfo, WorkloadInfo,
+};
 use orrery_core::store::Usage;
 use orrery_core::{
     ClusterId, ClusterInfo, Kind, Object, ObjectData, ObjectKey, SessionState, Store,
 };
 
 pub const NAME: &str = "synthetic";
+
+/// Apps (a Deployment each, with its ReplicaSet, Service, ConfigMap and
+/// Secret); their pods are spread over them.
+const APPS: usize = 300;
+const NAMESPACES: usize = 40;
+
+fn owner(kind: &str, name: &str, uid: &str) -> OwnerRef {
+    OwnerRef {
+        kind: kind.into(),
+        name: name.into(),
+        uid: uid.into(),
+        controller: true,
+    }
+}
 
 fn lcg(seed: &mut u64) -> u64 {
     *seed = seed
@@ -22,8 +39,8 @@ fn lcg(seed: &mut u64) -> u64 {
     *seed >> 33
 }
 
-/// Fills the store with `n` pods spread over 40 namespaces and returns the
-/// cluster's info.
+/// Fills the store with `n` pods spread over 40 namespaces, the apps that own
+/// them and Flux objects that apply the apps, and returns the cluster's info.
 pub fn populate(store: &Store, n: usize) -> ClusterInfo {
     let id = ClusterId::new(NAME);
     let now = orrery_core::time::now_unix();
@@ -36,8 +53,9 @@ pub fn populate(store: &Store, n: usize) -> ClusterInfo {
         .copied()
         .collect::<Vec<_>>();
     for i in 0..n {
-        let ns = format!("team-{:02}", i % 40);
-        let app = format!("svc-{}", (i / 7) % 300);
+        let app_ix = (i / 7) % APPS;
+        let ns = format!("team-{:02}", app_ix % NAMESPACES);
+        let app = format!("svc-{app_ix}");
         let name = format!("{app}-{:08x}-{:05x}", lcg(&mut seed) as u32, i);
         let status = statuses[(lcg(&mut seed) % statuses.len() as u64) as usize];
         let phase = match status {
@@ -60,7 +78,11 @@ pub fn populate(store: &Store, n: usize) -> ClusterInfo {
             resource_version: "1".into(),
             created: Some(now - (lcg(&mut seed) % 2_000_000) as i64),
             labels: vec![("app".into(), app.clone())],
-            owners: vec![],
+            owners: vec![owner(
+                "ReplicaSet",
+                &format!("{app}-7d4b9"),
+                &format!("rs-{app}"),
+            )],
             data: ObjectData::Pod(PodInfo {
                 phase,
                 status: Arc::from(status),
@@ -114,6 +136,7 @@ pub fn populate(store: &Store, n: usize) -> ClusterInfo {
     }
     store.replace_all(&id, Kind::Pod, pods);
     store.set_pod_metrics(&id, usage);
+    populate_apps(store, &id, now);
     let mut info = ClusterInfo::new(id);
     info.state = SessionState::Live;
     info.server = "synthetic://local".into();
@@ -125,8 +148,237 @@ pub fn populate(store: &Store, n: usize) -> ClusterInfo {
     info.metrics = true;
     info.discovered = true;
     info.custom_discovered = true;
+    info.optional_kinds = Kind::FLUX.to_vec();
+    info.flux = true;
     info.provider = "None".into();
     info
+}
+
+/// The apps behind the pods: per app a Deployment, its ReplicaSet, a Service,
+/// a ConfigMap and a Secret; per namespace an Ingress to its Services and a
+/// Kustomization that applies the namespace; a root Kustomization applying
+/// those; one Kustomization applying every app (a large inventory); and a
+/// HelmRelease per namespace.
+fn populate_apps(store: &Store, id: &ClusterId, now: i64) {
+    let obj = |kind: Kind, ns: Option<&str>, name: &str, data: ObjectData| Object {
+        key: ObjectKey::new(id.clone(), kind, ns, name),
+        uid: format!("{}-{name}", kind.kind_name().to_lowercase()),
+        resource_version: "1".into(),
+        created: Some(now - 86_400),
+        labels: vec![],
+        owners: vec![],
+        data,
+    };
+    let entry = |ns: &str, name: &str, group: &str, kind: &str| InventoryEntry {
+        namespace: (!ns.is_empty()).then(|| ns.to_string()),
+        name: name.into(),
+        group: group.into(),
+        kind: kind.into(),
+        version: "v1".into(),
+    };
+    let flux = |ready: bool, inventory: Option<Vec<InventoryEntry>>| FluxInfo {
+        ready: Some(ready),
+        reason: Some(
+            if ready {
+                "ReconciliationSucceeded"
+            } else {
+                "HealthCheckFailed"
+            }
+            .into(),
+        ),
+        source: Some(FluxRef {
+            kind: "GitRepository".into(),
+            namespace: Some("flux-system".into()),
+            name: "flux-system".into(),
+        }),
+        inventory,
+        ..FluxInfo::default()
+    };
+    let (mut deps, mut rss, mut svcs, mut cms, mut secrets) =
+        (vec![], vec![], vec![], vec![], vec![]);
+    let mut per_ns: Vec<Vec<InventoryEntry>> = vec![Vec::new(); NAMESPACES];
+    let mut everything = Vec::new();
+    for a in 0..APPS {
+        let ns = format!("team-{:02}", a % NAMESPACES);
+        let app = format!("svc-{a}");
+        let label = vec![("app".to_string(), app.clone())];
+        let mut refs = PodRefs {
+            labels: label.clone(),
+            ..PodRefs::default()
+        };
+        refs.add_config_map(&format!("{app}-config"), false);
+        refs.add_secret(&format!("{app}-secret"), false);
+        let workload = WorkloadInfo {
+            desired: 3,
+            ready: 3,
+            current: 3,
+            up_to_date: 3,
+            available: 3,
+            images: vec![format!("registry.example.com/{app}:1.0")],
+            selector: label.clone(),
+            refs,
+            ..WorkloadInfo::default()
+        };
+        let mut dep = obj(
+            Kind::Deployment,
+            Some(&ns),
+            &app,
+            ObjectData::Workload(workload.clone()),
+        );
+        dep.uid = format!("dep-{app}");
+        let mut rs = obj(
+            Kind::ReplicaSet,
+            Some(&ns),
+            &format!("{app}-7d4b9"),
+            ObjectData::Workload(workload),
+        );
+        rs.uid = format!("rs-{app}");
+        rs.owners = vec![owner("Deployment", &app, &dep.uid)];
+        deps.push(dep);
+        rss.push(rs);
+        svcs.push(obj(
+            Kind::Service,
+            Some(&ns),
+            &app,
+            ObjectData::Service(ServiceInfo {
+                type_: "ClusterIP".into(),
+                ports: "80/TCP".into(),
+                selector: label,
+                ..ServiceInfo::default()
+            }),
+        ));
+        cms.push(obj(
+            Kind::ConfigMap,
+            Some(&ns),
+            &format!("{app}-config"),
+            ObjectData::Meta,
+        ));
+        secrets.push(obj(
+            Kind::Secret,
+            Some(&ns),
+            &format!("{app}-secret"),
+            ObjectData::Meta,
+        ));
+        let entries = [
+            entry(&ns, &app, "apps", "Deployment"),
+            entry(&ns, &app, "", "Service"),
+            entry(&ns, &format!("{app}-config"), "", "ConfigMap"),
+            entry(&ns, &format!("{app}-secret"), "", "Secret"),
+        ];
+        everything.extend(entries.iter().cloned());
+        per_ns[a % NAMESPACES].extend(entries);
+    }
+    let mut ingresses = Vec::new();
+    let mut namespaces = Vec::new();
+    let mut kustomizations = Vec::new();
+    let mut releases = Vec::new();
+    let mut root = Vec::new();
+    for (n, mut entries) in per_ns.into_iter().enumerate() {
+        let ns = format!("team-{n:02}");
+        let backends: Vec<String> = (0..APPS)
+            .filter(|a| a % NAMESPACES == n)
+            .map(|a| format!("svc-{a}"))
+            .collect();
+        ingresses.push(obj(
+            Kind::Ingress,
+            Some(&ns),
+            &ns,
+            ObjectData::Ingress(IngressInfo {
+                hosts: vec![format!("{ns}.example.com")],
+                backends,
+                ..IngressInfo::default()
+            }),
+        ));
+        entries.push(entry(&ns, &ns, "networking.k8s.io", "Ingress"));
+        entries.push(entry("", &ns, "", "Namespace"));
+        namespaces.push(obj(
+            Kind::Namespace,
+            None,
+            &ns,
+            ObjectData::Namespace {
+                phase: "Active".into(),
+            },
+        ));
+        kustomizations.push(obj(
+            Kind::Kustomization,
+            Some("flux-system"),
+            &ns,
+            // One in ten is failing, so the overview and graphs have causes.
+            ObjectData::Flux(flux(n % 10 != 3, Some(entries))),
+        ));
+        root.push(entry(
+            "flux-system",
+            &ns,
+            "kustomize.toolkit.fluxcd.io",
+            "Kustomization",
+        ));
+        releases.push(obj(
+            Kind::HelmRelease,
+            Some(&ns),
+            "redis",
+            ObjectData::Flux(FluxInfo {
+                chart: Some("redis".into()),
+                source: Some(FluxRef {
+                    kind: "HelmRepository".into(),
+                    namespace: Some("flux-system".into()),
+                    name: "bitnami".into(),
+                }),
+                ..flux(true, None)
+            }),
+        ));
+    }
+    kustomizations.push(obj(
+        Kind::Kustomization,
+        Some("flux-system"),
+        "apps",
+        ObjectData::Flux(flux(false, Some(root))),
+    ));
+    kustomizations.push(obj(
+        Kind::Kustomization,
+        Some("flux-system"),
+        "monolith",
+        ObjectData::Flux(flux(true, Some(everything))),
+    ));
+    let source = |kind, name: &str| {
+        obj(
+            kind,
+            Some("flux-system"),
+            name,
+            ObjectData::Flux(FluxInfo {
+                ready: Some(true),
+                ..FluxInfo::default()
+            }),
+        )
+    };
+    store.replace_all(id, Kind::Deployment, deps);
+    store.replace_all(id, Kind::ReplicaSet, rss);
+    store.replace_all(id, Kind::Service, svcs);
+    store.replace_all(id, Kind::ConfigMap, cms);
+    store.replace_all(id, Kind::Secret, secrets);
+    store.replace_all(id, Kind::Ingress, ingresses);
+    store.replace_all(id, Kind::Namespace, namespaces);
+    store.replace_all(id, Kind::Kustomization, kustomizations);
+    store.replace_all(id, Kind::HelmRelease, releases);
+    store.replace_all(
+        id,
+        Kind::GitRepository,
+        vec![source(Kind::GitRepository, "flux-system")],
+    );
+    store.replace_all(
+        id,
+        Kind::HelmRepository,
+        vec![source(Kind::HelmRepository, "bitnami")],
+    );
+    // The rest of what graphs look at: listed, and empty.
+    for kind in [
+        Kind::StatefulSet,
+        Kind::DaemonSet,
+        Kind::Job,
+        Kind::CronJob,
+        Kind::PersistentVolumeClaim,
+    ] {
+        store.replace_all(id, kind, vec![]);
+    }
 }
 
 #[cfg(test)]
@@ -174,6 +426,99 @@ mod tests {
             t.elapsed().as_secs_f64() * 1000.0,
             hits.len()
         );
+    }
+
+    /// What detail pages and the Flux overview compute from the store, on a
+    /// 10k-pod cluster:
+    /// `cargo test --release -p orrery-kube --lib synthetic::tests::graphs_10k -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn graphs_10k() {
+        use orrery_core::graph::{self, Index, Options};
+        use std::collections::HashSet;
+        let store = Store::new();
+        let info = populate(&store, 10_000);
+        let id = info.id.clone();
+        let none = HashSet::new();
+        let served = |_: Kind| true;
+        let opts = |expand_all| Options {
+            expanded: &none,
+            expand_all,
+            served: &served,
+        };
+        let ms =
+            |t: std::time::Instant, runs: u32| t.elapsed().as_secs_f64() * 1000.0 / runs as f64;
+        let t = std::time::Instant::now();
+        for _ in 0..10 {
+            Index::new(&store, &id);
+        }
+        eprintln!("index of the cluster: {:.2} ms", ms(t, 10));
+        let key = |kind, ns: &str, name: &str| ObjectKey::new(id.clone(), kind, Some(ns), name);
+        for k in [
+            key(Kind::Kustomization, "flux-system", "apps"),
+            key(Kind::Kustomization, "flux-system", "monolith"),
+            key(Kind::Kustomization, "flux-system", "team-03"),
+            key(Kind::HelmRelease, "team-03", "redis"),
+            key(Kind::Deployment, "team-03", "svc-3"),
+            key(Kind::Service, "team-03", "svc-3"),
+            key(Kind::Ingress, "team-03", "team-03"),
+        ] {
+            let t = std::time::Instant::now();
+            let mut nodes = 0;
+            for _ in 0..10 {
+                nodes = graph::build(&store, &k, &opts(false)).unwrap().nodes.len();
+            }
+            let shown = ms(t, 10);
+            let t = std::time::Instant::now();
+            let (mut all, mut causes) = (0, 0);
+            for _ in 0..10 {
+                let g = graph::build(&store, &k, &opts(true)).unwrap();
+                all = g.nodes.len();
+                causes = graph::causes(&g).len();
+            }
+            let full = ms(t, 10);
+            let o = store.get(&k).unwrap();
+            let t = std::time::Instant::now();
+            for _ in 0..10 {
+                graph::watch_kinds(&store, &o);
+            }
+            let kinds = ms(t, 10);
+            let t = std::time::Instant::now();
+            let mut pods = 0;
+            for _ in 0..10 {
+                pods = orrery_core::logs::pods_of(&store, &o).len();
+            }
+            eprintln!(
+                "{} {}: graph {shown:.2} ms ({nodes} nodes), causes {full:.2} ms ({all} nodes, {causes} causes), watch kinds {kinds:.3} ms, pods_of {:.2} ms ({pods})",
+                k.kind.title(),
+                k.name,
+                ms(t, 10),
+            );
+        }
+        let mono = store
+            .get(&key(Kind::Kustomization, "flux-system", "monolith"))
+            .unwrap();
+        let ObjectData::Flux(f) = &mono.data else {
+            unreachable!()
+        };
+        let inv = f.inventory.as_deref().unwrap();
+        let t = std::time::Instant::now();
+        for _ in 0..10 {
+            orrery_core::inventory::rows(&store, &id, inv, &served);
+        }
+        eprintln!(
+            "inventory rows of {} entries: {:.2} ms",
+            inv.len(),
+            ms(t, 10)
+        );
+        let t = std::time::Instant::now();
+        let rows = orrery_core::fluxview::rows(&store, std::slice::from_ref(&id), &|_, _| true);
+        eprintln!("flux overview: {:.2} ms ({} rows)", ms(t, 1), rows.len());
+        let t = std::time::Instant::now();
+        for _ in 0..10 {
+            graph::flux_watch_kinds(&store, std::slice::from_ref(&id));
+        }
+        eprintln!("flux overview watch kinds: {:.2} ms", ms(t, 10));
     }
 
     #[test]

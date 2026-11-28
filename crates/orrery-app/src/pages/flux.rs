@@ -1,7 +1,7 @@
 //! Every Flux Kustomization and HelmRelease across the selected clusters, most
 //! urgent first, each with what is broken below it and the way down to it.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -12,6 +12,7 @@ use orrery_core::{ClusterId, Kind, ObjectKey};
 
 use crate::nav::Page;
 use crate::pages::detail::Tab;
+use crate::rewatch::Rewatch;
 use crate::state::{AppState, StoreTick};
 use crate::theme::*;
 use crate::throttle::{REBUILD_EVERY, Throttled};
@@ -27,9 +28,10 @@ pub struct FluxPage {
     /// Rows of the selected clusters, rebuilt at most once a second while the
     /// store changes (each row walks its object's graph). Keyed by the clusters
     /// and what they serve (discovery does not bump the store revision).
-    rows: Throttled<RowsKey, Rc<Vec<Row>>>,
+    rows: Throttled<RowsKey, Arc<Vec<Row>>>,
     /// The clusters the watches were last declared for.
     touched: Vec<ClusterId>,
+    rewatch: Rewatch,
     _subs: Vec<Subscription>,
 }
 
@@ -38,20 +40,15 @@ impl FluxPage {
         let tick = state.read(cx).tick.clone();
         let subs = vec![
             cx.observe(&state, |this: &mut Self, state, cx| {
-                // Declaring the watches walks every object's graph: only when
-                // the clusters change (and on the tick below), not on every
-                // notification.
+                // Only when the clusters change (and on the tick below), not
+                // on every notification.
                 if state.read(cx).scope() != this.touched {
                     this.touch(cx);
                 }
                 cx.notify();
             }),
             cx.observe(&tick, |this: &mut Self, tick: Entity<StoreTick>, cx| {
-                // Keep the watches alive (idle ones are stopped) and pick up
-                // kinds that nested objects, once loaded, turn out to need.
-                if tick.read(cx).ticks.is_multiple_of(6) {
-                    this.touch(cx);
-                }
+                this.maybe_touch(tick.read(cx).ticks, cx);
                 cx.notify();
             }),
         ];
@@ -60,10 +57,26 @@ impl FluxPage {
             only_problems: false,
             rows: Throttled::new(REBUILD_EVERY),
             touched: Vec::new(),
+            rewatch: Rewatch::default(),
             _subs: subs,
         };
-        this.touch(cx);
+        let ticks = this.state.read(cx).tick.read(cx).ticks;
+        this.maybe_touch(ticks, cx);
         this
+    }
+
+    /// Declares the watches when due: kept alive every 30 s, and again as soon
+    /// as Flux objects load or change (their inventories and sources decide
+    /// the kinds).
+    fn maybe_touch(&mut self, ticks: u64, cx: &App) {
+        let s = self.state.read(cx);
+        let scope = s.scope();
+        let fingerprint = fluxview::KINDS.into_iter().fold(0u64, |acc, k| {
+            acc.rotate_left(7) ^ s.store.fingerprint(&scope, k, false)
+        });
+        if self.rewatch.due(ticks, fingerprint) {
+            self.touch(cx);
+        }
     }
 
     /// Watches the Flux kinds and everything their graphs need.
@@ -72,16 +85,7 @@ impl FluxPage {
         let scope = s.scope();
         self.touched = scope.clone();
         let mut kinds: Vec<Kind> = fluxview::KINDS.to_vec();
-        for kind in fluxview::KINDS {
-            // Not `for_each`: `watch_kinds` reads the store again.
-            for o in s.store.list(&scope, kind) {
-                for k in orrery_core::graph::watch_kinds(&s.store, &o) {
-                    if !kinds.contains(&k) {
-                        kinds.push(k);
-                    }
-                }
-            }
-        }
+        kinds.extend(orrery_core::graph::flux_watch_kinds(&s.store, &scope));
         let kinds: Vec<Kind> = kinds.into_iter().filter(|k| s.kind_served(*k)).collect();
         s.watch(&kinds);
     }
@@ -288,19 +292,39 @@ impl Render for FluxPage {
             })
             .collect();
         let key = (scope.clone(), signatures);
-        let rows = self
-            .rows
-            .get(&key, store.revision(), std::time::Instant::now(), || {
-                let started = std::time::Instant::now();
-                let rows = fluxview::rows(&store, &scope, &served);
-                tracing::debug!(
-                    target: "orrery::perf",
-                    us = started.elapsed().as_micros() as u64,
-                    rows = rows.len(),
-                    "flux overview built"
-                );
-                Rc::new(rows)
-            });
+        let built = {
+            let (store, scope, clusters) = (store.clone(), scope.clone(), clusters.clone());
+            self.rows.get(
+                &key,
+                store.revision(),
+                cx,
+                |p| &mut p.rows,
+                move || {
+                    let served = |id: &ClusterId, k: Kind| {
+                        clusters
+                            .iter()
+                            .find(|c| &c.id == id)
+                            .and_then(|c| c.serves(k))
+                            != Some(false)
+                    };
+                    let started = std::time::Instant::now();
+                    let rows = fluxview::rows(&store, &scope, &served);
+                    tracing::debug!(
+                        target: "orrery::perf",
+                        us = started.elapsed().as_micros() as u64,
+                        rows = rows.len(),
+                        "flux overview built"
+                    );
+                    Arc::new(rows)
+                },
+            )
+        };
+        // While the first rows, or those of newly selected clusters, build,
+        // none show (rows of the previous clusters would mislead).
+        let (rows, building) = match built {
+            Some(((built_for, _), rows)) if built_for == scope => (rows, false),
+            _ => (Arc::new(Vec::new()), true),
+        };
 
         let count = |f: &dyn Fn(&Row) -> bool| rows.iter().filter(|r| f(r)).count();
         let kustomizations = count(&|r| r.object.key.kind == Kind::Kustomization);
@@ -317,7 +341,8 @@ impl Render for FluxPage {
                         == orrery_core::inventory::Listing::Listing
             })
         });
-        let loading = listing_flux
+        let loading = building
+            || listing_flux
             || rows.iter().any(|r| {
                 r.listing
                     .iter()

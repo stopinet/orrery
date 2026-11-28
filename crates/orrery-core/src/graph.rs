@@ -292,34 +292,57 @@ fn needed_kinds(store: &Store, root: Arc<Object>) -> Vec<Kind> {
         if !seen.insert(o.key.clone()) || seen.len() > 200 {
             continue;
         }
-        let ObjectData::Flux(f) = &o.data else {
-            continue;
-        };
-        if let Some(src) = &f.source
-            && let Some(k) = flux_kind(&src.kind)
+        kinds.extend(flux_kinds(&o));
+        if let ObjectData::Flux(f) = &o.data
+            && o.key.kind == Kind::Kustomization
         {
-            kinds.push(k);
-        }
-        match o.key.kind {
-            Kind::Kustomization => {
-                let inv = f.inventory.as_deref().unwrap_or_default();
-                kinds.extend(inventory::kinds(inv));
-                for e in inv {
-                    if let Some(k @ (Kind::Kustomization | Kind::HelmRelease)) = e.orrery_kind() {
-                        let key = ObjectKey::new(
-                            o.key.cluster.clone(),
-                            k,
-                            e.namespace.as_deref(),
-                            &e.name,
-                        );
-                        todo.extend(store.get(&key));
-                    }
+            for e in f.inventory.as_deref().unwrap_or_default() {
+                if let Some(k @ (Kind::Kustomization | Kind::HelmRelease)) = e.orrery_kind() {
+                    let key =
+                        ObjectKey::new(o.key.cluster.clone(), k, e.namespace.as_deref(), &e.name);
+                    todo.extend(store.get(&key));
                 }
             }
-            Kind::HelmRelease => kinds.extend(HELM_KINDS),
-            _ => {}
         }
     }
+    dedup(kinds)
+}
+
+/// What one Flux object's graph needs besides what every graph does, not
+/// counting nested objects: its source and what it applied or installed.
+fn flux_kinds(o: &Object) -> Vec<Kind> {
+    let ObjectData::Flux(f) = &o.data else {
+        return Vec::new();
+    };
+    let mut kinds = Vec::new();
+    if let Some(src) = &f.source
+        && let Some(k) = flux_kind(&src.kind)
+    {
+        kinds.push(k);
+    }
+    match o.key.kind {
+        Kind::Kustomization => {
+            kinds.extend(inventory::kinds(f.inventory.as_deref().unwrap_or_default()))
+        }
+        Kind::HelmRelease => kinds.extend(HELM_KINDS),
+        _ => {}
+    }
+    kinds
+}
+
+/// What the graphs of every Flux object in `clusters` need: the union of their
+/// [`watch_kinds`], worked out without walking each one's nested objects
+/// (those are among them).
+pub fn flux_watch_kinds(store: &Store, clusters: &[ClusterId]) -> Vec<Kind> {
+    let mut kinds: Vec<Kind> = OWNED_KINDS.to_vec();
+    kinds.push(Kind::Service);
+    for kind in [Kind::Kustomization, Kind::HelmRelease] {
+        store.for_each(clusters, kind, |o| kinds.extend(flux_kinds(o)));
+    }
+    dedup(kinds)
+}
+
+fn dedup(kinds: Vec<Kind>) -> Vec<Kind> {
     let mut out = Vec::new();
     for k in kinds {
         if !out.contains(&k) {
@@ -335,7 +358,8 @@ fn flux_kind(name: &str) -> Option<Kind> {
 
 /// One child before layout.
 struct Pending {
-    node: Node,
+    /// Boxed: sorting and grouping move `Pending`s around a lot.
+    node: Box<Node>,
     children: Vec<Pending>,
     /// Children already sorted and grouped.
     arranged: bool,
@@ -347,7 +371,7 @@ struct Pending {
 impl Pending {
     fn leaf(node: Node) -> Pending {
         Pending {
-            node,
+            node: Box::new(node),
             children: Vec::new(),
             arranged: false,
             hidden: HashSet::new(),
@@ -481,7 +505,7 @@ impl Builder<'_> {
                 continue;
             }
             out.push(Pending {
-                node: self.object_node(kid),
+                node: Box::new(self.object_node(kid)),
                 children,
                 arranged: false,
                 hidden: HashSet::new(),
@@ -532,7 +556,7 @@ impl Builder<'_> {
             _ => self.owned_children(o, 0, seen),
         };
         Pending {
-            node,
+            node: Box::new(node),
             children,
             arranged: false,
             hidden: HashSet::new(),
@@ -567,14 +591,14 @@ impl Builder<'_> {
         node.problem_below |= !below.is_empty();
         if open {
             Pending {
-                node,
+                node: Box::new(node),
                 children,
                 arranged: true,
                 hidden: HashSet::new(),
             }
         } else {
             Pending {
-                node,
+                node: Box::new(node),
                 children: Vec::new(),
                 arranged: true,
                 hidden: below,
@@ -782,7 +806,7 @@ impl Builder<'_> {
                 let mut node = self.object_node(&svc);
                 node.selected = true;
                 Pending {
-                    node,
+                    node: Box::new(node),
                     children: self.ingresses_to(&svc),
                     arranged: false,
                     hidden: HashSet::new(),
@@ -841,16 +865,20 @@ impl Builder<'_> {
             k.node.problem_below |=
                 k.node.problem || k.children.iter().any(|c| c.node.problem_below);
         }
-        kids.sort_by(|a, b| {
-            (a.node.kind.as_str(), a.node.group.as_str())
-                .cmp(&(b.node.kind.as_str(), b.node.group.as_str()))
-                .then_with(|| {
-                    rank(a.node.class(), &a.node.state).cmp(&rank(b.node.class(), &b.node.state))
-                })
-                .then_with(|| b.node.problem_below.cmp(&a.node.problem_below))
-                .then_with(|| a.node.namespace.cmp(&b.node.namespace))
-                .then_with(|| a.node.name.cmp(&b.node.name))
+        // Each node's rank once, not per comparison.
+        let ranks: Vec<(u8, bool)> = kids
+            .iter()
+            .map(|k| (rank(k.node.class(), &k.node.state), !k.node.problem_below))
+            .collect();
+        let order = order_by(kids.len(), |a, b| {
+            let (x, y) = (&kids[a].node, &kids[b].node);
+            (x.kind.as_str(), x.group.as_str())
+                .cmp(&(y.kind.as_str(), y.group.as_str()))
+                .then_with(|| ranks[a].cmp(&ranks[b]))
+                .then_with(|| x.namespace.cmp(&y.namespace))
+                .then_with(|| x.name.cmp(&y.name))
         });
+        let kids = permute(kids, &order);
         // Group runs of one kind.
         let mut out: Vec<Pending> = Vec::new();
         let mut iter = kids.into_iter().peekable();
@@ -902,15 +930,36 @@ impl Builder<'_> {
                 None => kinds.push((k.0, k.1, p.node.problem_below)),
             }
         }
-        out.sort_by_key(|p| {
-            let i = kinds
-                .iter()
-                .position(|(a, b, _)| *a == p.node.kind && *b == p.node.group)
-                .unwrap_or(0);
-            (!kinds[i].2, i)
-        });
-        out
+        let lead: Vec<(bool, usize)> = out
+            .iter()
+            .map(|p| {
+                let i = kinds
+                    .iter()
+                    .position(|(a, b, _)| *a == p.node.kind && *b == p.node.group)
+                    .unwrap_or(0);
+                (!kinds[i].2, i)
+            })
+            .collect();
+        let order = order_by(out.len(), |a, b| lead[a].cmp(&lead[b]));
+        permute(out, &order)
     }
+}
+
+/// Indices `0..len` stably sorted by `cmp`. Sorting indices and then
+/// [`permute`]-ing moves each (large) [`Pending`] once instead of many times.
+fn order_by(len: usize, mut cmp: impl FnMut(usize, usize) -> std::cmp::Ordering) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..len).collect();
+    order.sort_by(|&a, &b| cmp(a, b));
+    order
+}
+
+/// `items` in `order` (a permutation of their indices).
+fn permute<T>(items: Vec<T>, order: &[usize]) -> Vec<T> {
+    let mut slots: Vec<Option<T>> = items.into_iter().map(Some).collect();
+    order
+        .iter()
+        .map(|&i| slots[i].take().expect("each index once"))
+        .collect()
 }
 
 /// The pods in `p` and below.
@@ -937,7 +986,7 @@ fn place(
     let mut node = p.node;
     node.parent = parent;
     node.depth = depth;
-    g.nodes.push(node);
+    g.nodes.push(*node);
     g.columns = g.columns.max(depth + 1);
     let row = if p.children.is_empty() {
         let r = *next_row as f32;
@@ -987,7 +1036,7 @@ pub fn build_with(store: &Store, index: &Index, root: &ObjectKey, opts: &Options
     let children = b.arrange(&root_node.id, children);
     root_node.problem_below = root_node.problem || children.iter().any(|c| c.node.problem_below);
     let mut tree = Pending {
-        node: root_node,
+        node: Box::new(root_node),
         children,
         arranged: true,
         hidden: HashSet::new(),
@@ -1027,7 +1076,7 @@ pub fn build_with(store: &Store, index: &Index, root: &ObjectKey, opts: &Options
         };
         node.problem_below = node.problem || tree.node.problem_below;
         tree = Pending {
-            node,
+            node: Box::new(node),
             children: vec![tree],
             arranged: true,
             hidden: HashSet::new(),
@@ -2038,6 +2087,17 @@ pub(crate) mod tests {
         // Watches follow the nesting.
         let kinds = watch_kinds(&store, store.get(&root.key).as_deref().unwrap());
         assert!(kinds.contains(&Kind::Deployment) && kinds.contains(&Kind::ConfigMap));
+        // The overview's kinds are those of every Flux object together.
+        let mut all: Vec<Kind> = Vec::new();
+        for kind in [Kind::Kustomization, Kind::HelmRelease] {
+            for o in store.list(std::slice::from_ref(&c), kind) {
+                all.extend(watch_kinds(&store, &o));
+            }
+        }
+        let overview = flux_watch_kinds(&store, std::slice::from_ref(&c));
+        assert!(overview.contains(&Kind::GitRepository));
+        assert!(all.iter().all(|k| overview.contains(k)));
+        assert!(overview.iter().all(|k| all.contains(k)));
     }
 
     #[test]
