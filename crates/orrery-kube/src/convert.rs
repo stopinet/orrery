@@ -272,6 +272,7 @@ pub fn pod(cluster: &ClusterId, p: &Pod) -> Object {
         limits,
         deleting: p.metadata.deletion_timestamp.is_some(),
         oom_killed,
+        refs: spec_refs(spec),
     };
     base(cluster, Kind::Pod, &p.metadata, ObjectData::Pod(info))
 }
@@ -292,17 +293,23 @@ fn images(spec: Option<&k8s_openapi::api::core::v1::PodTemplateSpec>) -> Vec<Str
 /// pull Secrets (optional: public images pull without them). CSI volume
 /// Secrets and generic ephemeral volume claims are left out.
 pub fn pod_refs(t: Option<&k8s_openapi::api::core::v1::PodTemplateSpec>) -> PodRefs {
-    let mut r = PodRefs::default();
     let Some(t) = t else {
-        return r;
+        return PodRefs::default();
     };
+    let mut r = spec_refs(t.spec.as_ref());
     r.labels = t
         .metadata
         .as_ref()
         .and_then(|m| m.labels.as_ref())
         .map(|l| l.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
         .unwrap_or_default();
-    let Some(spec) = t.spec.as_ref() else {
+    r
+}
+
+/// What a pod spec refers to (see [`pod_refs`]; no labels).
+fn spec_refs(spec: Option<&k8s_openapi::api::core::v1::PodSpec>) -> PodRefs {
+    let mut r = PodRefs::default();
+    let Some(spec) = spec else {
         return r;
     };
     let opt = |o: Option<bool>| o.unwrap_or(false);
@@ -320,6 +327,11 @@ pub fn pod_refs(t: Option<&k8s_openapi::api::core::v1::PodTemplateSpec>) -> PodR
         }
         if let Some(c) = &v.persistent_volume_claim {
             r.add_claim(&c.claim_name);
+        }
+        // The service account volume Kubernetes adds to every pod (its CA
+        // ConfigMap exists in every namespace): noise in every pod's graph.
+        if v.name.starts_with("kube-api-access-") {
+            continue;
         }
         for p in v.projected.iter().flat_map(|p| p.sources.iter().flatten()) {
             if let Some(c) = &p.config_map {
@@ -1125,6 +1137,33 @@ mod tests {
         assert_eq!(r.claims, ["shared"]);
         assert_eq!(r.claim_templates, ["data"]);
         assert_eq!(r.labels, [("app".into(), "db".into())]);
+
+        // A pod's own spec is read the same way.
+        let mut p: Pod = serde_json::from_value(json!({
+            "metadata": {"name": "db-0", "namespace": "default", "labels": {"app": "db"}},
+            "spec": d.spec.unwrap().template.spec
+        }))
+        .unwrap();
+        // Without the service account volume Kubernetes injects.
+        let injected = serde_json::from_value(json!({
+            "name": "kube-api-access-x7k2p",
+            "projected": {"sources": [{"configMap": {"name": "kube-root-ca.crt"}}]}
+        }))
+        .unwrap();
+        p.spec
+            .as_mut()
+            .unwrap()
+            .volumes
+            .as_mut()
+            .unwrap()
+            .push(injected);
+        let ObjectData::Pod(info) = pod(&cid(), &p).data else {
+            panic!("not a pod");
+        };
+        assert_eq!(refs(&info.refs.config_maps), refs(&r.config_maps));
+        assert_eq!(refs(&info.refs.secrets), refs(&r.secrets));
+        assert_eq!(info.refs.claims, ["shared"]);
+        assert!(info.refs.labels.is_empty());
     }
 
     #[test]

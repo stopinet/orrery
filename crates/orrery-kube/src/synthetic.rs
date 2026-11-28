@@ -116,6 +116,12 @@ pub fn populate(store: &Store, n: usize) -> ClusterInfo {
                 limits: lim,
                 deleting: false,
                 oom_killed: false,
+                refs: {
+                    let mut r = PodRefs::default();
+                    r.add_config_map(&format!("{app}-config"), false);
+                    r.add_secret(&format!("{app}-secret"), false);
+                    r
+                },
             }),
         };
         if phase == PodPhase::Running {

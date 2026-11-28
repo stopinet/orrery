@@ -142,6 +142,9 @@ pub struct PodInfo {
     pub deleting: bool,
     /// Last state of some container was OOMKilled.
     pub oom_killed: bool,
+    /// The ConfigMaps, Secrets and claims its spec uses (no labels: the
+    /// pod's own are on the object).
+    pub refs: PodRefs,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -685,6 +688,7 @@ pub(crate) mod testutil {
                 limits: Resources::default(),
                 deleting: false,
                 oom_killed: status == "OOMKilled",
+                refs: PodRefs::default(),
             }),
         }
     }

@@ -1,5 +1,5 @@
 //! The resource graph of a Flux object (source → Kustomization / HelmRelease →
-//! applied objects → what they own), a workload, a Service or an Ingress. Drag or scroll to pan, Ctrl/⌘ + scroll or
+//! applied objects → what they own), a workload, a pod, a Service or an Ingress. Drag or scroll to pan, Ctrl/⌘ + scroll or
 //! pinch to zoom, click a node to open it and a "N more" node to expand it.
 
 use std::cell::Cell;

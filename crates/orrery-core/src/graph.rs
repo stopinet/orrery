@@ -5,7 +5,8 @@
 //! Workloads, Services and Ingresses have one too: a workload's ReplicaSets and
 //! pods, the ConfigMaps, Secrets and claims its pods use and the Services (and
 //! Ingresses) in front of it; a Service's pods and the Ingresses routing to it;
-//! an Ingress's Services and their pods.
+//! an Ingress's Services and their pods; a pod's owners (left of it, like a
+//! Flux object's source), what it uses and the Services selecting it.
 //!
 //! [`build`] produces nodes in pre-order with a layered left-to-right layout: a
 //! node's column is its depth and its row is the middle of its children's rows.
@@ -57,8 +58,45 @@ const WORKLOAD_LINKED: [Kind; 5] = [
 pub fn has_graph(kind: Kind) -> bool {
     matches!(
         kind,
-        Kind::Kustomization | Kind::HelmRelease | Kind::Service | Kind::Ingress
+        Kind::Kustomization | Kind::HelmRelease | Kind::Service | Kind::Ingress | Kind::Pod
     ) || WORKLOAD_KINDS.contains(&kind)
+}
+
+/// Kinds a pod's owner chain can go through (static pods are owned by their
+/// Node).
+const OWNER_KINDS: [Kind; 7] = [
+    Kind::ReplicaSet,
+    Kind::Job,
+    Kind::Deployment,
+    Kind::StatefulSet,
+    Kind::DaemonSet,
+    Kind::CronJob,
+    Kind::Node,
+];
+
+/// The Orrery kind of an owner reference's kind name.
+fn owner_kind(name: &str) -> Option<Kind> {
+    OWNER_KINDS.into_iter().find(|k| k.kind_name() == name)
+}
+
+/// The owner reference to follow up from `o`: its controller, else the first.
+fn owner_ref(o: &Object) -> Option<&crate::object::OwnerRef> {
+    o.owners.iter().find(|r| r.controller).or(o.owners.first())
+}
+
+/// The object `r` (owning an object in `ns`) points at, if it is in the store
+/// with that uid (a recreated namesake is not the owner).
+fn owner_of(
+    store: &Store,
+    cluster: &ClusterId,
+    ns: Option<&str>,
+    r: &crate::object::OwnerRef,
+) -> Option<Arc<Object>> {
+    let kind = owner_kind(&r.kind)?;
+    let ns = if kind.meta().namespaced { ns } else { None };
+    store
+        .get(&ObjectKey::new(cluster.clone(), kind, ns, &r.name))
+        .filter(|o| o.uid == r.uid)
 }
 
 /// Kinds searched for objects a HelmRelease installed (by helm-controller's labels).
@@ -283,8 +321,20 @@ fn needed_kinds(store: &Store, root: Arc<Object>) -> Vec<Kind> {
     }
     let mut kinds: Vec<Kind> = OWNED_KINDS.to_vec();
     kinds.push(Kind::Service);
-    if WORKLOAD_KINDS.contains(&root.key.kind) {
+    if WORKLOAD_KINDS.contains(&root.key.kind) || root.key.kind == Kind::Pod {
         kinds.extend(WORKLOAD_LINKED);
+    }
+    // A pod's owners, as far up as they are loaded.
+    if root.key.kind == Kind::Pod {
+        let mut at = root.clone();
+        for _ in 0..MAX_OWNER_DEPTH {
+            let Some(r) = owner_ref(&at) else { break };
+            kinds.extend(owner_kind(&r.kind));
+            match owner_of(store, &root.key.cluster, root.key.namespace.as_deref(), r) {
+                Some(o) => at = o,
+                None => break,
+            }
+        }
     }
     let mut seen: HashSet<ObjectKey> = HashSet::new();
     let mut todo: Vec<Arc<Object>> = vec![root];
@@ -676,6 +726,68 @@ impl Builder<'_> {
         tops.iter().map(|o| self.found(o, &mut seen)).collect()
     }
 
+    /// Right of a pod: what it uses, and the Services that select it with the
+    /// Ingresses routing to them.
+    fn pod_children(&self, o: &Arc<Object>) -> Vec<Pending> {
+        let Some(p) = o.pod() else {
+            return Vec::new();
+        };
+        // A finished pod no longer needs what it used.
+        let finished = matches!(
+            p.phase,
+            crate::object::PodPhase::Succeeded | crate::object::PodPhase::Failed
+        );
+        let idle = finished.then_some("Missing, pod has finished");
+        let mut out = self.used(o, &p.refs, idle);
+        out.extend(self.services_in_front(o, &o.labels, &[]));
+        out
+    }
+
+    /// A pod's owners, nearest first, up to the first that is not loaded
+    /// (shown as missing, loading or not watched).
+    fn owner_chain(&self, pod: &Arc<Object>) -> Vec<Node> {
+        let ns = pod.key.namespace.as_deref();
+        let mut out = Vec::new();
+        let mut at = pod.clone();
+        for _ in 0..MAX_OWNER_DEPTH {
+            let Some(r) = owner_ref(&at) else { break };
+            match owner_of(self.store, &self.cluster, ns, r) {
+                Some(o) => {
+                    out.push(self.object_node(&o));
+                    at = o;
+                }
+                None => {
+                    let kind = owner_kind(&r.kind);
+                    let state = match kind {
+                        Some(k) => NodeState::absent(inventory::absent(
+                            self.store,
+                            &self.cluster,
+                            k,
+                            self.opts.served,
+                        )),
+                        None => NodeState::NotWatched,
+                    };
+                    let group = kind.map_or("", |k| k.group_kind().0);
+                    let owner_ns = match kind {
+                        Some(k) if !k.meta().namespaced => None,
+                        _ => ns,
+                    };
+                    let mut n = Node::new(
+                        id_of(&r.kind, owner_ns, &r.name),
+                        r.kind.clone(),
+                        group.to_string(),
+                        r.name.clone(),
+                        state,
+                    );
+                    n.namespace = owner_ns.map(str::to_string);
+                    out.push(n);
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     /// Below a workload: what it created, what its pods use, and the Services
     /// that select its pods with the Ingresses routing to them.
     fn workload_children(&self, o: &Arc<Object>) -> Vec<Pending> {
@@ -684,7 +796,8 @@ impl Builder<'_> {
         let mut pods = Vec::new();
         pods_in(&out, &mut pods);
         if let Some(w) = o.workload() {
-            out.extend(self.used(o, &w.refs, !pods.is_empty()));
+            let idle = pods.is_empty().then_some("Missing, no pods now");
+            out.extend(self.used(o, &w.refs, idle));
             out.extend(self.services_in_front(o, &w.refs.labels, &pods));
         }
         out
@@ -692,15 +805,14 @@ impl Builder<'_> {
 
     /// The ConfigMaps, Secrets and claims a workload's pods use. A missing one
     /// is a problem only while there are pods to need it.
-    fn used(&self, o: &Object, refs: &PodRefs, running: bool) -> Vec<Pending> {
+    /// `idle` says why a missing one is not needed now (no pods to use it).
+    fn used(&self, o: &Object, refs: &PodRefs, idle: Option<&'static str>) -> Vec<Pending> {
         let ns = o.key.namespace.as_deref();
         let excuse = |optional: bool| {
             if optional {
                 Some("Missing (optional)")
-            } else if !running {
-                Some("Missing, no pods now")
             } else {
-                None
+                idle
             }
         };
         let mut out: Vec<Pending> = Vec::new();
@@ -1038,6 +1150,7 @@ pub fn build_with(store: &Store, index: &Index, root: &ObjectKey, opts: &Options
             kids
         }
         Kind::Ingress => b.ingress_children(&obj),
+        Kind::Pod => b.pod_children(&obj),
         k if WORKLOAD_KINDS.contains(&k) => b.workload_children(&obj),
         _ => b.flux_children(&obj),
     };
@@ -1093,6 +1206,20 @@ pub fn build_with(store: &Store, index: &Index, root: &ObjectKey, opts: &Options
     }
     let mut problem_ids_all = HashSet::new();
     problem_ids(std::slice::from_ref(&tree), &mut problem_ids_all);
+    // A pod's owners sit left of it, nearest first. Not counted as problems:
+    // a ReplicaSet short of ready pods is usually so because of this one.
+    if obj.key.kind == Kind::Pod {
+        for mut node in b.owner_chain(&obj) {
+            node.problem_below = node.problem || tree.node.problem_below;
+            tree = Pending {
+                node: Box::new(node),
+                children: vec![tree],
+                arranged: true,
+                hidden: HashSet::new(),
+            };
+            root_index += 1;
+        }
+    }
     let listing = needed_kinds(store, obj.clone())
         .into_iter()
         .filter(|&k| inventory::listing(store, &cluster, k, opts.served) == Listing::Listing)
@@ -1133,10 +1260,14 @@ pub fn causes(g: &Graph) -> Vec<Cause> {
             has_problem_child[p] = true;
         }
     }
+    // Left of the root sits a Flux object's source (a cause whatever happens
+    // below it) or a pod's owners (never its causes).
+    let flux_root = matches!(&g.nodes[g.root].state,
+        NodeState::Found(o) if matches!(o.data, ObjectData::Flux(_)));
     let mut seen: HashSet<&str> = HashSet::new();
     let mut out = Vec::new();
     for (i, n) in g.nodes.iter().enumerate() {
-        if !n.problem {
+        if !n.problem || (i < g.root && !flux_root) {
             continue;
         }
         let flux = matches!(&n.state, NodeState::Found(o) if matches!(o.data, ObjectData::Flux(_)));
@@ -1683,6 +1814,96 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn pod_graph_shows_its_owners_what_it_uses_and_what_routes_to_it() {
+        let store = Store::new();
+        let c = ClusterId::new("a");
+        web(&store, &c);
+        // The Deployment has no ready pod: red, but not the pod's cause.
+        store.replace_all(
+            &c,
+            Kind::Deployment,
+            vec![obj(&c, Kind::Deployment, "ns", "web", workload(2, 0))],
+        );
+        let mut p = pod_of(&c, "web-new-b", "CrashLoopBackOff", "web-new");
+        if let ObjectData::Pod(info) = &mut p.data {
+            info.refs.add_config_map("app-config", false);
+            info.refs.add_secret("db-creds", false);
+        }
+        store.upsert(p.clone());
+        store.replace_all(
+            &c,
+            Kind::ConfigMap,
+            vec![obj(
+                &c,
+                Kind::ConfigMap,
+                "ns",
+                "app-config",
+                ObjectData::Meta,
+            )],
+        );
+        store.replace_all(&c, Kind::Secret, vec![]);
+        store.replace_all(
+            &c,
+            Kind::Service,
+            vec![service(&c, "web", &[("app", "web")])],
+        );
+        store.replace_all(&c, Kind::Ingress, vec![ingress(&c, "site", &["web"])]);
+        let g = build(&store, &p.key, &opts(&HashSet::new(), &|_| true)).unwrap();
+        let s = |d: usize, n: &str, sel: bool| (d, n.to_string(), sel);
+        assert_eq!(
+            shape(&g),
+            [
+                s(0, "Deployment web", false),
+                s(1, "ReplicaSet web-new", false),
+                s(2, "Pod web-new-b", false),
+                s(3, "Secret db-creds", true),
+                s(3, "ConfigMap app-config", true),
+                s(3, "Service web", true),
+                s(4, "Ingress site", true),
+            ]
+        );
+        assert_eq!(g.root, 2);
+        // The edges down to the pod are red; the owners do not count.
+        assert!(g.nodes[0].problem && g.nodes[0].problem_below);
+        assert_eq!(g.problems(), 2);
+        let culprits: Vec<&str> = causes(&g)
+            .iter()
+            .map(|c| g.nodes[c.node].name.as_str())
+            .collect();
+        assert_eq!(culprits, ["db-creds"]);
+        let kinds = watch_kinds(&store, &p);
+        for k in [
+            Kind::ReplicaSet,
+            Kind::Deployment,
+            Kind::Secret,
+            Kind::Ingress,
+        ] {
+            assert!(kinds.contains(&k), "{k:?}");
+        }
+        assert!(!kinds.contains(&Kind::StatefulSet));
+
+        // A finished pod no longer needs the Secret; an owner that is gone
+        // shows as missing without being a problem.
+        let mut done = pod_of(&c, "batch-x", "Completed", "gone");
+        if let ObjectData::Pod(info) = &mut done.data {
+            info.refs.add_secret("db-creds", false);
+        }
+        store.upsert(done.clone());
+        let g = build(&store, &done.key, &opts(&HashSet::new(), &|_| true)).unwrap();
+        assert_eq!(g.root, 1);
+        let owner = &g.nodes[0];
+        assert_eq!(
+            (owner.kind.as_str(), owner.name.as_str()),
+            ("ReplicaSet", "gone")
+        );
+        assert!(matches!(owner.state, NodeState::Missing) && !owner.problem);
+        let secret = g.nodes.iter().find(|n| n.name == "db-creds").unwrap();
+        assert!(!secret.problem && secret.warning);
+        assert_eq!(secret.note.as_deref(), Some("Missing, pod has finished"));
+        assert_eq!(g.problems(), 0);
+    }
+
+    #[test]
     fn workload_graph_shows_what_it_made_uses_and_sits_behind() {
         let store = Store::new();
         let c = ClusterId::new("a");
@@ -1904,7 +2125,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_flux_objects_workloads_services_and_ingresses_have_graphs() {
+    fn only_flux_objects_workloads_pods_services_and_ingresses_have_graphs() {
         for k in [
             Kind::Kustomization,
             Kind::HelmRelease,
@@ -1915,10 +2136,11 @@ pub(crate) mod tests {
             Kind::CronJob,
             Kind::Service,
             Kind::Ingress,
+            Kind::Pod,
         ] {
             assert!(has_graph(k), "{k:?}");
         }
-        for k in [Kind::Pod, Kind::ReplicaSet, Kind::ConfigMap, Kind::Node] {
+        for k in [Kind::ReplicaSet, Kind::ConfigMap, Kind::Node] {
             assert!(!has_graph(k), "{k:?}");
         }
     }

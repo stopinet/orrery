@@ -635,7 +635,12 @@ impl DetailPage {
                 },
             )
             .map(|g| {
-                let causes = graph::causes(&g);
+                let mut causes = graph::causes(&g);
+                // A pod's own status is right below (its containers); the card
+                // is for what it depends on.
+                if key.kind == Kind::Pod {
+                    causes.retain(|c| c.node != g.root);
+                }
                 let keys: Vec<ObjectKey> = causes
                     .iter()
                     .take(limit)

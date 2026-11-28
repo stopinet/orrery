@@ -79,8 +79,11 @@ view across clusters.
   pods run, only warned about), a StatefulSet's template claims, and the Services
   selecting their pods with the Ingresses routing to those. An Ingress graphs the
   Services it routes to and their pods (a missing backend is flagged), a Service its
-  pods and the Ingresses in front of it. Blue edges are selectors, routes and
-  references rather than ownership.
+  pods and the Ingresses in front of it. A pod graphs its owners to its left (up to
+  the Deployment or CronJob), the ConfigMaps, Secrets and claims it uses, and the
+  Services selecting it with their Ingresses; its "why it's not ready" card lists
+  only what it depends on. Blue edges are selectors, routes and references rather
+  than ownership.
 - **Why it's not ready**: any object with a graph that has something broken below it
   lists the causes on its Summary: failed Flux objects and otherwise the deepest
   unhealthy object on each red path (the crashing pod, not the Deployment above it),
@@ -223,7 +226,7 @@ generic kinds, Helm releases and CRD printer columns), the JSONPath subset, the 
 kind registry and navigation, and the resource graphs: the Flux tree and layout,
 groups, nested objects, causes, loading state and the Flux overview rows, and the
 workload, Service and Ingress graphs (references, StatefulSet claims, Services in
-front, Ingress backends), when derived views rebuild in the background and when
+front, Ingress backends, a pod's owners), when derived views rebuild in the background and when
 pages declare their watches again.
 
 Integration tests run against the kind clusters (sessions and discovery, combined
