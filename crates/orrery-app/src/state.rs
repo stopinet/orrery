@@ -33,6 +33,42 @@ pub struct DetailMemory {
     used: u64,
 }
 
+/// `DetailMemory` per object, keeping at most `limit`: adding one more drops
+/// the least recently changed half.
+struct Memories {
+    limit: usize,
+    clock: u64,
+    map: HashMap<ObjectKey, DetailMemory>,
+}
+
+impl Memories {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            clock: 0,
+            map: HashMap::new(),
+        }
+    }
+
+    fn get(&self, key: &ObjectKey) -> DetailMemory {
+        self.map.get(key).cloned().unwrap_or_default()
+    }
+
+    fn update(&mut self, key: &ObjectKey, f: impl FnOnce(&mut DetailMemory)) {
+        self.clock += 1;
+        if !self.map.contains_key(key) && self.map.len() >= self.limit {
+            let mut used: Vec<u64> = self.map.values().map(|m| m.used).collect();
+            used.sort_unstable();
+            // Keep the newer half: values above the median.
+            let cutoff = used[(used.len() - 1) / 2];
+            self.map.retain(|_, m| m.used > cutoff);
+        }
+        let m = self.map.entry(key.clone()).or_default();
+        m.used = self.clock;
+        f(m);
+    }
+}
+
 /// Ticks whenever the store changes (coalesced to one per frame) or every few
 /// seconds. Pages observe it and rebuild only when their fingerprint changed.
 pub struct StoreTick {
@@ -58,7 +94,7 @@ pub struct AppState {
     pub started: std::time::Instant,
     /// Detail view state per object; a `RefCell` so views can record it while
     /// rendering (it never triggers a re-render).
-    memory: RefCell<(u64, HashMap<ObjectKey, DetailMemory>)>,
+    memory: RefCell<Memories>,
     first_frame: bool,
     all_settled: bool,
     _tasks: Vec<Task<()>>,
@@ -84,7 +120,7 @@ impl AppState {
                 .get()
                 .copied()
                 .unwrap_or_else(std::time::Instant::now),
-            memory: RefCell::default(),
+            memory: RefCell::new(Memories::new(MEMORY_LIMIT)),
             first_frame: false,
             all_settled: false,
             _tasks: Vec::new(),
@@ -206,7 +242,7 @@ impl AppState {
 
     /// How the detail page of `key` was left (default when never opened).
     pub fn detail_memory(&self, key: &ObjectKey) -> DetailMemory {
-        self.memory.borrow().1.get(key).cloned().unwrap_or_default()
+        self.memory.borrow().get(key)
     }
 
     pub fn remember_tab(&self, key: &ObjectKey, tab: Tab) {
@@ -222,19 +258,7 @@ impl AppState {
     }
 
     fn remember(&self, key: &ObjectKey, f: impl FnOnce(&mut DetailMemory)) {
-        let mut guard = self.memory.borrow_mut();
-        let (clock, map) = &mut *guard;
-        *clock += 1;
-        if !map.contains_key(key) && map.len() >= MEMORY_LIMIT {
-            // Drop the least recently used half.
-            let mut used: Vec<u64> = map.values().map(|m| m.used).collect();
-            used.sort_unstable();
-            let cutoff = used[used.len() / 2];
-            map.retain(|_, m| m.used > cutoff);
-        }
-        let m = map.entry(key.clone()).or_default();
-        m.used = *clock;
-        f(m);
+        self.memory.borrow_mut().update(key, f);
     }
 
     pub fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -356,5 +380,35 @@ impl AppState {
     /// Declares the kinds a visible view needs (lazy watches).
     pub fn watch(&self, kinds: &[Kind]) {
         self.manager.watch(&self.usable_scope(), kinds);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: gpui's `test` attribute would shadow the built-in one.
+    use super::{Memories, Tab};
+    use orrery_core::{ClusterId, Kind, ObjectKey};
+
+    fn key(n: usize) -> ObjectKey {
+        ObjectKey::new(ClusterId::new("a"), Kind::Pod, Some("ns"), &format!("p{n}"))
+    }
+
+    #[test]
+    fn memories_drop_the_least_recently_changed_half_when_full() {
+        let mut m = Memories::new(4);
+        for n in 0..4 {
+            m.update(&key(n), |d| d.tab = Some(Tab::Yaml));
+        }
+        // Touching p0 makes it the most recent; updating a known key never trims.
+        m.update(&key(0), |d| d.tab = Some(Tab::Graph));
+        assert_eq!(m.map.len(), 4);
+        // A fifth object drops the least recently changed half: p1 and p2.
+        m.update(&key(4), |d| d.tab = Some(Tab::Logs));
+        assert_eq!(m.map.len(), 3);
+        assert_eq!(m.get(&key(0)).tab, Some(Tab::Graph));
+        assert_eq!(m.get(&key(3)).tab, Some(Tab::Yaml));
+        assert_eq!(m.get(&key(4)).tab, Some(Tab::Logs));
+        assert_eq!(m.get(&key(1)).tab, None);
+        assert_eq!(m.get(&key(2)).tab, None);
     }
 }

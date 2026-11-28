@@ -14,8 +14,10 @@ pub enum EntryState {
     Found(Arc<Object>),
     /// Its kind is loaded and the object is not there.
     Missing,
-    /// Its kind is still loading (or failed to load).
+    /// Its kind is still loading.
     Loading,
+    /// Its kind could not be loaded (e.g. forbidden); the error.
+    Failed(String),
     /// Orrery does not watch this kind (or the cluster does not serve it).
     NotWatched,
 }
@@ -47,7 +49,7 @@ impl InventoryRow {
             },
             EntryState::Missing => 1,
             EntryState::Loading => 3,
-            EntryState::NotWatched => 5,
+            EntryState::Failed(_) | EntryState::NotWatched => 5,
         }
     }
 }
@@ -64,7 +66,14 @@ pub fn kinds(entries: &[InventoryEntry]) -> Vec<Kind> {
 }
 
 /// Inventory rows of `cluster`, unhealthy ones first, then by kind and name.
-pub fn rows(store: &Store, cluster: &ClusterId, entries: &[InventoryEntry]) -> Vec<InventoryRow> {
+/// Kinds `served` rejects (the cluster lacks them) are not watched rather than
+/// loading forever.
+pub fn rows(
+    store: &Store,
+    cluster: &ClusterId,
+    entries: &[InventoryEntry],
+    served: &dyn Fn(Kind) -> bool,
+) -> Vec<InventoryRow> {
     let mut rows: Vec<InventoryRow> = entries
         .iter()
         .map(|e| {
@@ -83,9 +92,13 @@ pub fn rows(store: &Store, cluster: &ClusterId, entries: &[InventoryEntry]) -> V
             let key = ObjectKey::new(cluster.clone(), kind, ns, &e.name);
             let state = match store.get(&key) {
                 Some(o) => EntryState::Found(o),
+                None if !served(kind) => EntryState::NotWatched,
                 None => match store.status(cluster, kind) {
                     Some(s) if s.synced && s.error.is_none() => EntryState::Missing,
-                    Some(_) => EntryState::Loading,
+                    Some(s) => match s.error {
+                        Some(e) => EntryState::Failed(e),
+                        None => EntryState::Loading,
+                    },
                     None => EntryState::Loading,
                 },
             };
@@ -159,7 +172,7 @@ mod tests {
             entry("ns_gone__Pod"),
             entry("ns_bad__Pod"),
         ];
-        let rows = rows(&store, &c, &entries);
+        let rows = rows(&store, &c, &entries, &|_| true);
         let names: Vec<&str> = rows.iter().map(|r| r.entry.name.as_str()).collect();
         // bad (problem), gone (missing), wait (pending), web (deployments not
         // loaded), ok (healthy), x (unknown kind).
@@ -170,5 +183,23 @@ mod tests {
         assert!(rows[5].key.is_none());
         assert_eq!(rows.iter().filter(|r| r.unhealthy()).count(), 2);
         assert_eq!(kinds(&entries), [Kind::Pod, Kind::Deployment]);
+    }
+
+    #[test]
+    fn unserved_and_failed_kinds_do_not_load_forever() {
+        let store = Store::new();
+        let c = ClusterId::new("a");
+        store.set_error(&c, Kind::Secret, Some("secrets is forbidden".into()));
+        let entries = vec![
+            entry("ns_repo_source.toolkit.fluxcd.io_HelmRepository"),
+            entry("ns_creds__Secret"),
+            entry("ns_web_apps_Deployment"),
+        ];
+        let served = |k: Kind| k != Kind::HelmRepository;
+        let rows = rows(&store, &c, &entries, &served);
+        let state = |name: &str| &rows.iter().find(|r| r.entry.name == name).unwrap().state;
+        assert!(matches!(state("repo"), EntryState::NotWatched));
+        assert!(matches!(state("creds"), EntryState::Failed(e) if e.contains("forbidden")));
+        assert!(matches!(state("web"), EntryState::Loading));
     }
 }

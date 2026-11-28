@@ -66,6 +66,8 @@ pub struct GraphPanel {
     viewport: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The laid-out graph, keyed by the open nodes.
     graph: Throttled<HashSet<String>, Option<Rc<Graph>>>,
+    /// A nested object was just opened: bring what it added into view.
+    reveal: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -82,6 +84,7 @@ impl GraphPanel {
             dragged: false,
             viewport: Rc::new(Cell::new(None)),
             graph: Throttled::new(REBUILD_EVERY),
+            reveal: None,
             _subs: subs,
         }
     }
@@ -180,6 +183,7 @@ impl GraphPanel {
         // Nested Kustomizations / HelmReleases open in place from a strip on the right.
         let toggle = n.nested.filter(|n| n.objects > 0).map(|nested| {
             let open_id = format!("{}{}", graph::OPEN_PREFIX, n.id);
+            let node_id = n.id.clone();
             let (label, color) = if nested.open {
                 ("−".to_string(), c(MUTED))
             } else if nested.problems > 0 {
@@ -209,6 +213,7 @@ impl GraphPanel {
                     }
                     if !this.view.expanded.remove(&open_id) {
                         this.view.expanded.insert(open_id.clone());
+                        this.reveal = Some(node_id.clone());
                     }
                     cx.notify();
                 }))
@@ -309,6 +314,64 @@ fn extent(g: &Graph) -> (f32, f32) {
     (w.max(1.), h.max(1.))
 }
 
+/// The area (x, y, width, height at zoom 1) of node `id` and everything below it.
+fn subtree_area(g: &Graph, id: &str) -> Option<(f32, f32, f32, f32)> {
+    let root = g.nodes.iter().position(|n| n.id == id)?;
+    let under = |mut i: usize| loop {
+        if i == root {
+            return true;
+        }
+        match g.nodes[i].parent {
+            Some(p) => i = p,
+            None => return false,
+        }
+    };
+    let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for n in (0..g.nodes.len())
+        .filter(|&i| under(i))
+        .map(|i| &g.nodes[i])
+    {
+        let (x, y) = position(n);
+        x0 = x0.min(x);
+        y0 = y0.min(y);
+        x1 = x1.max(x + NODE_W);
+        y1 = y1.max(y + NODE_H);
+    }
+    Some((x0, y0, x1 - x0, y1 - y0))
+}
+
+/// The pan and zoom that bring `area` (at zoom 1) into a viewport of `size`
+/// with the least change: zoom out only as far as it needs to fit (never in),
+/// then pan the least distance, favouring its top-left corner when it cannot
+/// fit. `None` when it is already in view.
+fn reveal(
+    size: (f32, f32),
+    pan: (f32, f32),
+    zoom: f32,
+    area: (f32, f32, f32, f32),
+) -> Option<((f32, f32), f32)> {
+    let (ax, ay, aw, ah) = area;
+    let fit = ((size.0 - 2. * PAD) / aw).min((size.1 - 2. * PAD) / ah);
+    let z = fit.min(zoom).max(MIN_ZOOM.min(zoom));
+    // Keep the area's top-left corner where it is on screen while zooming.
+    let mut x = ax * zoom + pan.0 - ax * z;
+    let mut y = ay * zoom + pan.1 - ay * z;
+    let shift = |start: f32, len: f32, view: f32| {
+        let (lo, hi) = (start, start + len);
+        if lo < PAD {
+            PAD - lo
+        } else if hi > view - PAD {
+            (view - PAD - hi).max(PAD - lo)
+        } else {
+            0.
+        }
+    };
+    x += shift(ax * z + x, aw * z, size.0);
+    y += shift(ay * z + y, ah * z, size.1);
+    let moved = (x - pan.0).abs() > 0.5 || (y - pan.1).abs() > 0.5 || z != zoom;
+    moved.then_some(((x, y), z))
+}
+
 impl Render for GraphPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
@@ -354,6 +417,17 @@ impl Render for GraphPanel {
         };
         if !self.view.fitted && self.viewport.get().is_some() {
             self.fit(&g);
+        }
+        if let Some(id) = self.reveal.take()
+            && let Some(view) = self.viewport.get()
+            && let Some(area) = subtree_area(&g, &id)
+        {
+            let size = (f32::from(view.size.width), f32::from(view.size.height));
+            let pan = (f32::from(self.view.pan.x), f32::from(self.view.pan.y));
+            if let Some(((x, y), zoom)) = reveal(size, pan, self.view.zoom, area) {
+                self.view.pan = point(px(x), px(y));
+                self.view.zoom = zoom;
+            }
         }
         self.state
             .read(cx)
@@ -564,5 +638,41 @@ impl Render for GraphPanel {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PAD, reveal};
+
+    const VIEW: (f32, f32) = (800., 600.);
+
+    #[test]
+    fn reveal_leaves_visible_areas_alone() {
+        assert_eq!(reveal(VIEW, (24., 24.), 1., (0., 0., 300., 200.)), None);
+    }
+
+    #[test]
+    fn reveal_pans_the_least_to_show_an_area_that_fits() {
+        // Below the bottom edge: scrolled up just enough, zoom kept.
+        let ((x, y), z) = reveal(VIEW, (0., 0.), 1., (100., 500., 200., 200.)).unwrap();
+        assert_eq!((x, z), (0., 1.));
+        assert_eq!(500. + y + 200., VIEW.1 - PAD);
+    }
+
+    #[test]
+    fn reveal_zooms_out_only_as_far_as_needed_and_keeps_the_top_left_visible() {
+        // 1500 wide does not fit at 100%: zoomed out to fit the width.
+        let ((x, y), z) = reveal(VIEW, (0., 0.), 1., (200., 100., 1500., 100.)).unwrap();
+        assert!((z - (VIEW.0 - 2. * PAD) / 1500.).abs() < 1e-4);
+        assert!((200. * z + x - PAD).abs() < 0.01);
+        assert!(100. * z + y >= PAD);
+        // Too big even at the minimum zoom: its top-left corner is shown.
+        let ((x, y), z) = reveal(VIEW, (0., 0.), 1., (200., 300., 9000., 9000.)).unwrap();
+        assert_eq!(z, super::MIN_ZOOM);
+        assert!((200. * z + x - PAD).abs() < 0.01 && (300. * z + y - PAD).abs() < 0.01);
+        // Never zooms in, even when the area is small.
+        let (_, z) = reveal(VIEW, (0., 0.), 0.5, (2000., 0., 100., 100.)).unwrap();
+        assert_eq!(z, 0.5);
     }
 }

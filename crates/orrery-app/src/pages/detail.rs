@@ -741,8 +741,10 @@ impl DetailPage {
     ) -> Div {
         use orrery_core::inventory::EntryState;
         const LIMIT: usize = 100;
-        let store = self.state.read(cx).store.clone();
-        let rows = orrery_core::inventory::rows(&store, &o.key.cluster, inv);
+        let state = self.state.read(cx);
+        let info = state.clusters.iter().find(|c| c.id == o.key.cluster);
+        let served = |k: Kind| info.and_then(|c| c.serves(k)) != Some(false);
+        let rows = orrery_core::inventory::rows(&state.store, &o.key.cluster, inv, &served);
         let unhealthy = rows.iter().filter(|r| r.unhealthy()).count();
         let header = h_flex()
             .gap(px(8.))
@@ -820,6 +822,18 @@ impl DetailPage {
                     .text_color(c(MUTED))
                     .child("Loading…")
                     .into_any_element(),
+                EntryState::Failed(err) => {
+                    let tip = err.clone();
+                    div()
+                        .id(("inv-failed", i))
+                        .text_color(c(MUTED))
+                        .child("Couldn't load")
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                .build(window, cx)
+                        })
+                        .into_any_element()
+                }
                 EntryState::NotWatched => div()
                     .text_color(c(MUTED))
                     .child("Not watched")

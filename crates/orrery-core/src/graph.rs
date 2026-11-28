@@ -441,7 +441,7 @@ impl Builder<'_> {
     /// What a Kustomization applied.
     fn inventory_children(&self, entries: &[crate::object::InventoryEntry]) -> Vec<Pending> {
         let mut seen = HashSet::new();
-        inventory::rows(self.store, &self.cluster, entries)
+        inventory::rows(self.store, &self.cluster, entries, self.opts.served)
             .into_iter()
             .map(|r| match r.state {
                 EntryState::Found(o) => self.found(&o, &mut seen),
@@ -449,11 +449,7 @@ impl Builder<'_> {
                     let e = r.entry;
                     let state = match state {
                         EntryState::Missing => NodeState::Missing,
-                        EntryState::Loading
-                            if r.key.as_ref().is_none_or(|k| (self.opts.served)(k.kind)) =>
-                        {
-                            NodeState::Loading
-                        }
+                        EntryState::Loading => NodeState::Loading,
                         _ => NodeState::NotWatched,
                     };
                     let missing = matches!(state, NodeState::Missing);
