@@ -287,7 +287,10 @@ fn images(spec: Option<&k8s_openapi::api::core::v1::PodTemplateSpec>) -> Vec<Str
         .unwrap_or_default()
 }
 
-/// The ConfigMaps, Secrets and claims a pod template refers to, and its labels.
+/// The ConfigMaps, Secrets and claims a pod template refers to, and its labels:
+/// volumes (projected ones too), env and envFrom of every container, and image
+/// pull Secrets (optional: public images pull without them). CSI volume
+/// Secrets and generic ephemeral volume claims are left out.
 pub fn pod_refs(t: Option<&k8s_openapi::api::core::v1::PodTemplateSpec>) -> PodRefs {
     let mut r = PodRefs::default();
     let Some(t) = t else {
@@ -303,6 +306,9 @@ pub fn pod_refs(t: Option<&k8s_openapi::api::core::v1::PodTemplateSpec>) -> PodR
         return r;
     };
     let opt = |o: Option<bool>| o.unwrap_or(false);
+    for s in spec.image_pull_secrets.iter().flatten() {
+        r.add_secret(&s.name, true);
+    }
     for v in spec.volumes.iter().flatten() {
         if let Some(c) = &v.config_map {
             r.add_config_map(&c.name, opt(c.optional));
@@ -1074,6 +1080,7 @@ mod tests {
                 "template": {
                     "metadata": {"labels": {"app": "db"}},
                     "spec": {
+                        "imagePullSecrets": [{"name": "regcred"}],
                         "volumes": [
                             {"name": "a", "configMap": {"name": "conf"}},
                             {"name": "b", "secret": {"secretName": "tls", "optional": true}},
@@ -1109,7 +1116,11 @@ mod tests {
         );
         assert_eq!(
             refs(&r.secrets),
-            [("tls".into(), false), ("creds".into(), false)]
+            [
+                ("regcred".into(), true),
+                ("tls".into(), false),
+                ("creds".into(), false)
+            ]
         );
         assert_eq!(r.claims, ["shared"]);
         assert_eq!(r.claim_templates, ["data"]);

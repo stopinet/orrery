@@ -73,11 +73,19 @@ view across clusters.
   as needed. While kinds the graph needs are still loading, the problem count reads
   "N+" with *Loading…*. Tab, zoom, pan and opened nodes are remembered when you go
   back.
-- **Why it's not ready**: a Kustomization or HelmRelease with something broken below
-  it lists the causes on its Summary: failed Flux objects and otherwise the deepest
-  unhealthy object on each red path (the crashing pod, not the Deployment above
-  it), each with the way down to it, what is wrong (a crash loop's last exit code,
-  an image pull error, a missing applied object) and its latest Warning event.
+- **Workload graphs**: Deployments, StatefulSets, DaemonSets, Jobs and CronJobs get
+  the same *Graph* tab: their ReplicaSets and pods, the ConfigMaps, Secrets and
+  claims their pods use (a missing one is flagged; optional ones, and any while no
+  pods run, only warned about), a StatefulSet's template claims, and the Services
+  selecting their pods with the Ingresses routing to those. An Ingress graphs the
+  Services it routes to and their pods (a missing backend is flagged), a Service its
+  pods and the Ingresses in front of it. Blue edges are selectors, routes and
+  references rather than ownership.
+- **Why it's not ready**: any object with a graph that has something broken below it
+  lists the causes on its Summary: failed Flux objects and otherwise the deepest
+  unhealthy object on each red path (the crashing pod, not the Deployment above it),
+  each with the way down to it, what is wrong (a crash loop's last exit code, an image
+  pull error, a missing applied or referenced object) and its latest Warning event.
 - **CPU and memory bars** from metrics.k8s.io (polled every 15 s while pods or nodes
   are visible): usage with a request tick and a limit tick; blue, yellow above the
   request or at 80 % of the limit, red at 90 % of the limit; exact numbers on hover;
@@ -204,8 +212,10 @@ Unit tests cover the store, filtering and sorting, status tabs, gauge colour rul
 quantities, health ranking, the log buffer, fuzzy search, YAML output, kubeconfig and
 context parsing (multiple files, merge order), object conversion (including the
 generic kinds, Helm releases and CRD printer columns), the JSONPath subset, the custom
-kind registry and navigation, and the Flux graph: its tree and layout, groups, nested
-objects, causes, loading state and the Flux overview rows.
+kind registry and navigation, and the resource graphs: the Flux tree and layout,
+groups, nested objects, causes, loading state and the Flux overview rows, and the
+workload, Service and Ingress graphs (references, StatefulSet claims, Services in
+front, Ingress backends).
 
 Integration tests run against the kind clusters (sessions and discovery, combined
 pod watch with problem pods, watch latency, log streaming across replicas, Secret

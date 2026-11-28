@@ -277,12 +277,14 @@ pub fn watch_kinds(store: &Store, root: &Object) -> Vec<Kind> {
 }
 
 fn needed_kinds(store: &Store, root: Arc<Object>) -> Vec<Kind> {
+    // A Service's or an Ingress's graph has no owner references to follow.
+    if matches!(root.key.kind, Kind::Service | Kind::Ingress) {
+        return vec![Kind::Pod, Kind::Service, Kind::Ingress];
+    }
     let mut kinds: Vec<Kind> = OWNED_KINDS.to_vec();
     kinds.push(Kind::Service);
-    match root.key.kind {
-        k if WORKLOAD_KINDS.contains(&k) => kinds.extend(WORKLOAD_LINKED),
-        Kind::Service | Kind::Ingress => kinds.push(Kind::Ingress),
-        _ => {}
+    if WORKLOAD_KINDS.contains(&root.key.kind) {
+        kinds.extend(WORKLOAD_LINKED);
     }
     let mut seen: HashSet<ObjectKey> = HashSet::new();
     let mut todo: Vec<Arc<Object>> = vec![root];
@@ -647,25 +649,37 @@ impl Builder<'_> {
     fn workload_children(&self, o: &Arc<Object>) -> Vec<Pending> {
         let mut seen = HashSet::from([o.uid.clone()]);
         let mut out = self.owned_children(o, 0, &mut seen);
+        let mut pods = Vec::new();
+        pods_in(&out, &mut pods);
         if let Some(w) = o.workload() {
-            out.extend(self.used(o, &w.refs));
-            out.extend(self.services_in_front(o, &w.refs.labels));
+            out.extend(self.used(o, &w.refs, !pods.is_empty()));
+            out.extend(self.services_in_front(o, &w.refs.labels, &pods));
         }
         out
     }
 
-    /// The ConfigMaps, Secrets and claims a workload's pods use.
-    fn used(&self, o: &Object, refs: &PodRefs) -> Vec<Pending> {
+    /// The ConfigMaps, Secrets and claims a workload's pods use. A missing one
+    /// is a problem only while there are pods to need it.
+    fn used(&self, o: &Object, refs: &PodRefs, running: bool) -> Vec<Pending> {
         let ns = o.key.namespace.as_deref();
+        let excuse = |optional: bool| {
+            if optional {
+                Some("Missing (optional)")
+            } else if !running {
+                Some("Missing, no pods now")
+            } else {
+                None
+            }
+        };
         let mut out: Vec<Pending> = Vec::new();
         for r in &refs.config_maps {
-            out.push(self.referenced(Kind::ConfigMap, ns, &r.name, r.optional));
+            out.push(self.referenced(Kind::ConfigMap, ns, &r.name, excuse(r.optional)));
         }
         for r in &refs.secrets {
-            out.push(self.referenced(Kind::Secret, ns, &r.name, r.optional));
+            out.push(self.referenced(Kind::Secret, ns, &r.name, excuse(r.optional)));
         }
         for c in &refs.claims {
-            out.push(self.referenced(Kind::PersistentVolumeClaim, ns, c, false));
+            out.push(self.referenced(Kind::PersistentVolumeClaim, ns, c, excuse(false)));
         }
         // Claims a StatefulSet's templates made: `<template>-<set>-<ordinal>`.
         if !refs.claim_templates.is_empty() {
@@ -692,8 +706,15 @@ impl Builder<'_> {
         out
     }
 
-    /// An object referred to by name: found, or why not.
-    fn referenced(&self, kind: Kind, ns: Option<&str>, name: &str, optional: bool) -> Pending {
+    /// An object referred to by name: found, or why not. Missing is a problem
+    /// unless `excuse` says why not (shown instead, as a warning).
+    fn referenced(
+        &self,
+        kind: Kind,
+        ns: Option<&str>,
+        name: &str,
+        excuse: Option<&str>,
+    ) -> Pending {
         let key = ObjectKey::new(self.cluster.clone(), kind, ns, name);
         let mut n = match self.store.get(&key) {
             Some(o) => self.object_node(&o),
@@ -714,12 +735,15 @@ impl Builder<'_> {
                 );
                 n.namespace = ns.map(str::to_string);
                 if matches!(n.state, NodeState::Missing) {
-                    if optional {
-                        n.note = Some("Missing (optional)".into());
-                        n.warning = true;
-                    } else {
-                        n.problem = true;
-                        n.problem_below = true;
+                    match excuse {
+                        Some(why) => {
+                            n.note = Some(why.to_string());
+                            n.warning = true;
+                        }
+                        None => {
+                            n.problem = true;
+                            n.problem_below = true;
+                        }
                     }
                 }
                 n
@@ -729,12 +753,21 @@ impl Builder<'_> {
         Pending::leaf(n)
     }
 
-    /// Services in `o`'s namespace that select pods with `labels`, each with
-    /// the Ingresses routing to it.
-    fn services_in_front(&self, o: &Object, labels: &[(String, String)]) -> Vec<Pending> {
-        if labels.is_empty() {
-            return Vec::new();
-        }
+    /// Services in `o`'s namespace that select its pods (or, when they are not
+    /// there, pods with its template's `labels`), each with the Ingresses
+    /// routing to it.
+    fn services_in_front(
+        &self,
+        o: &Object,
+        labels: &[(String, String)],
+        pods: &[Arc<Object>],
+    ) -> Vec<Pending> {
+        let selects = |selector: &[(String, String)]| {
+            selector.iter().all(|sel| labels.contains(sel))
+                || pods
+                    .iter()
+                    .any(|p| selector.iter().all(|(k, v)| p.label(k) == Some(v.as_str())))
+        };
         let clusters = std::slice::from_ref(&self.cluster);
         let ns = o.key.namespace.as_deref();
         self.store
@@ -743,8 +776,7 @@ impl Builder<'_> {
             .filter(|svc| {
                 svc.key.namespace.as_deref() == ns
                     && matches!(&svc.data, ObjectData::Service(s)
-                        if !s.selector.is_empty()
-                            && s.selector.iter().all(|sel| labels.contains(sel)))
+                        if !s.selector.is_empty() && selects(&s.selector))
             })
             .map(|svc| {
                 let mut node = self.object_node(&svc);
@@ -787,7 +819,7 @@ impl Builder<'_> {
         info.backends
             .iter()
             .map(|name| {
-                let mut p = self.referenced(Kind::Service, ns, name, false);
+                let mut p = self.referenced(Kind::Service, ns, name, None);
                 if let NodeState::Found(svc) = &p.node.state {
                     let svc = svc.clone();
                     p.children = self.selected_pods(&svc, &mut p.node);
@@ -878,6 +910,18 @@ impl Builder<'_> {
             (!kinds[i].2, i)
         });
         out
+    }
+}
+
+/// The pods in `p` and below.
+fn pods_in(p: &[Pending], out: &mut Vec<Arc<Object>>) {
+    for c in p {
+        if let NodeState::Found(o) = &c.node.state
+            && o.key.kind == Kind::Pod
+        {
+            out.push(o.clone());
+        }
+        pods_in(&c.children, out);
     }
 }
 
@@ -1741,6 +1785,65 @@ pub(crate) mod tests {
                 s(1, "Ingress site", true),
             ]
         );
+    }
+
+    #[test]
+    fn without_pods_a_missing_reference_is_only_a_warning() {
+        let store = Store::new();
+        let c = ClusterId::new("a");
+        // A CronJob between runs needs its Secret only when it next runs.
+        let mut cron = obj(&c, Kind::CronJob, "ns", "nightly", workload(0, 0));
+        if let ObjectData::Workload(w) = &mut cron.data {
+            w.refs.add_secret("token", false);
+        }
+        store.replace_all(&c, Kind::CronJob, vec![cron.clone()]);
+        store.replace_all(&c, Kind::Job, vec![]);
+        store.replace_all(&c, Kind::Pod, vec![]);
+        store.replace_all(&c, Kind::Secret, vec![]);
+        let g = build(&store, &cron.key, &opts(&HashSet::new(), &|_| true)).unwrap();
+        let token = g.nodes.iter().find(|n| n.name == "token").unwrap();
+        assert!(matches!(token.state, NodeState::Missing));
+        assert!(token.warning && !token.problem);
+        assert_eq!(token.note.as_deref(), Some("Missing, no pods now"));
+        assert!(causes(&g).is_empty());
+    }
+
+    #[test]
+    fn services_selecting_pod_only_labels_front_the_workload() {
+        let store = Store::new();
+        let c = ClusterId::new("a");
+        web(&store, &c);
+        // The template has no labels; a controller labelled the pods.
+        let mut pods = store.list(std::slice::from_ref(&c), Kind::Pod);
+        let pods: Vec<Object> = pods
+            .drain(..)
+            .map(|p| {
+                let mut p = (*p).clone();
+                p.labels.push(("pod-template-hash".into(), "new".into()));
+                p
+            })
+            .collect();
+        store.replace_all(&c, Kind::Pod, pods);
+        store.replace_all(
+            &c,
+            Kind::Service,
+            vec![service(&c, "by-hash", &[("pod-template-hash", "new")])],
+        );
+        let d = ObjectKey::new(c.clone(), Kind::Deployment, Some("ns"), "web");
+        let g = build(&store, &d, &opts(&HashSet::new(), &|_| true)).unwrap();
+        assert!(g.nodes.iter().any(|n| n.name == "by-hash" && n.depth == 1));
+
+        // A Service's graph watches no owner kinds.
+        let svc = store
+            .get(&ObjectKey::new(
+                c.clone(),
+                Kind::Service,
+                Some("ns"),
+                "by-hash",
+            ))
+            .unwrap();
+        let kinds = watch_kinds(&store, &svc);
+        assert_eq!(kinds, [Kind::Pod, Kind::Service, Kind::Ingress]);
     }
 
     #[test]
