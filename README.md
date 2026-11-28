@@ -108,6 +108,9 @@ view across clusters.
   values never shown).
 - **Logs**: follow, container picker (or all containers), previous instance, all
   replicas merged and colour-coded per pod, search, wrap, error lines highlighted.
+  Search keeps lines that contain every word, in any order and ignoring case;
+  `-word` drops lines that contain it, and `"quoted text"` (or `-"quoted text"`)
+  matches a phrase with spaces. Matches are highlighted in each line.
   Deployments, StatefulSets, DaemonSets, ReplicaSets, Jobs, CronJobs and Services have
   a *Logs* tab too: all their pods (up to 20) merged, with new pods picked up while
   following and deleted ones marked *gone*; a chip per pod hides or shows its lines.
@@ -229,7 +232,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 Unit tests cover the store, filtering and sorting, status tabs, gauge colour rules,
-quantities, health ranking, the log buffer and which pods a page's logs show, fuzzy search, YAML output, kubeconfig and
+quantities, health ranking, the log buffer, log search (words, exclusions, phrases, highlights) and which pods a page's logs show, fuzzy search, YAML output, kubeconfig and
 context parsing (multiple files, merge order), object conversion (including the
 generic kinds, Helm releases and CRD printer columns), the JSONPath subset, the custom
 kind registry and navigation, and the resource graphs: the Flux tree and layout,

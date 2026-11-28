@@ -358,6 +358,99 @@ impl LogBuffer {
     }
 }
 
+/// A log search: words that must all appear (in any order, ignoring case),
+/// `-word` for words that must not, and `"quoted phrases"` (also `-"..."`)
+/// for text with spaces.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LogQuery {
+    include: Vec<String>,
+    exclude: Vec<String>,
+}
+
+impl LogQuery {
+    pub fn parse(query: &str) -> Self {
+        let mut q = Self::default();
+        let mut rest = query.trim_start();
+        while !rest.is_empty() {
+            let (negated, body) = match rest.strip_prefix('-') {
+                // A lone `-` (or one before a space) is searched for as is.
+                Some(after) if !after.is_empty() && !after.starts_with(char::is_whitespace) => {
+                    (true, after)
+                }
+                _ => (false, rest),
+            };
+            let (term, after) = match body.strip_prefix('"') {
+                // An unclosed quote runs to the end.
+                Some(inner) => inner.split_once('"').unwrap_or((inner, "")),
+                None => body.split_once(char::is_whitespace).unwrap_or((body, "")),
+            };
+            if !term.is_empty() {
+                let term = term.to_lowercase();
+                if negated {
+                    q.exclude.push(term);
+                } else {
+                    q.include.push(term);
+                }
+            }
+            rest = after.trim_start();
+        }
+        q
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.include.is_empty() && self.exclude.is_empty()
+    }
+
+    /// Whether `text` has every included term and none of the excluded ones.
+    pub fn matches(&self, text: &str) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        let lower = text.to_lowercase();
+        self.include.iter().all(|t| lower.contains(t.as_str()))
+            && !self.exclude.iter().any(|t| lower.contains(t.as_str()))
+    }
+
+    /// Where the included terms occur in `text`: sorted, merged byte ranges
+    /// on character boundaries of `text` itself.
+    pub fn highlights(&self, text: &str) -> Vec<std::ops::Range<usize>> {
+        if self.include.is_empty() {
+            return Vec::new();
+        }
+        // Lowercasing can change a character's length: map each byte of the
+        // lowercased text back to the character it came from.
+        let mut lower = String::with_capacity(text.len());
+        let mut origin: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+        for (at, ch) in text.char_indices() {
+            let before = lower.len();
+            lower.extend(ch.to_lowercase());
+            origin.extend(std::iter::repeat_n(
+                (at, at + ch.len_utf8()),
+                lower.len() - before,
+            ));
+        }
+        let mut ranges: Vec<std::ops::Range<usize>> = self
+            .include
+            .iter()
+            .flat_map(|t| {
+                lower
+                    .match_indices(t.as_str())
+                    .map(|(i, m)| origin[i].0..origin[i + m.len() - 1].1)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        ranges.sort_by_key(|r| (r.start, r.end));
+        let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            match merged.last_mut() {
+                Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+                _ => merged.push(r),
+            }
+        }
+        merged
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,5 +648,40 @@ mod tests {
         assert!(buf.scan_since(50, |_| true).is_empty());
         buf.push_lines(0, ["next".to_string()]);
         assert_eq!(buf.range(100..101)[0].text, "next");
+    }
+
+    #[test]
+    fn log_queries_take_several_words_exclusions_and_phrases() {
+        let q = LogQuery::parse("  ledger  -healthz \"upstream timeout\" -\"GET /ready\" ");
+        assert_eq!(q.include, ["ledger", "upstream timeout"]);
+        assert_eq!(q.exclude, ["healthz", "get /ready"]);
+        assert!(q.matches("Upstream TIMEOUT calling LEDGER"));
+        assert!(q.matches("ledger: upstream timeout"), "any order");
+        assert!(!q.matches("ledger only"));
+        assert!(!q.matches("ledger upstream timeout /healthz"));
+        assert!(!q.matches("ledger upstream timeout get /ready"));
+        // A lone dash is a word; an unclosed quote runs to the end.
+        let q = LogQuery::parse("a - \"b c");
+        assert_eq!(q.include, ["a", "-", "b c"]);
+        assert!(q.exclude.is_empty());
+        assert!(LogQuery::parse("   ").is_empty());
+        assert!(LogQuery::parse("").matches("anything"));
+        // Only exclusions: everything else matches.
+        assert!(LogQuery::parse("-debug").matches("info line"));
+        assert!(!LogQuery::parse("-debug").matches("DEBUG line"));
+    }
+
+    #[test]
+    fn highlights_cover_every_included_word_in_the_original_text() {
+        let q = LogQuery::parse("err -x rro");
+        // Overlapping and repeated matches merge; exclusions are not marked.
+        assert_eq!(q.highlights("Error, then err again"), [0..4, 12..15]);
+        // Lowercasing that changes length maps back to whole characters:
+        // "İ" (2 bytes) lowercases to 3 bytes.
+        let q = LogQuery::parse("i̇d");
+        let text = "İD=7";
+        assert_eq!(q.highlights(text), vec![std::ops::Range { start: 0, end: 3 }]);
+        assert_eq!(&text[0..3], "İD");
+        assert!(LogQuery::parse("-only").highlights("only").is_empty());
     }
 }

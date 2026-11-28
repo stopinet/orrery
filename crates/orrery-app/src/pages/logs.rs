@@ -18,7 +18,7 @@ use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use orrery_core::logs::{LogBuffer, LogLevel, LogLine};
+use orrery_core::logs::{LogBuffer, LogLevel, LogLine, LogQuery};
 use orrery_core::object::OwnerRef;
 use orrery_core::{Kind, Object, ObjectKey};
 use orrery_kube::{LogRequest, LogSession, LogSource};
@@ -68,7 +68,8 @@ pub struct LogsPanel {
     wrap: bool,
     container_open: bool,
     search: Entity<InputState>,
-    query: String,
+    /// The parsed search: words, `-exclusions` and `"phrases"`.
+    query: LogQuery,
     session: Option<LogSession>,
     buffer: Option<Arc<LogBuffer>>,
     /// Sequence number of item 0 in the list (unfiltered mode).
@@ -182,7 +183,9 @@ impl LogsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search logs"));
+        let search = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search logs: words, -exclude, \"phrase\"")
+        });
         let list = ListState::new(0, ListAlignment::Top, px(400.));
         list.set_follow_mode(FollowMode::Tail);
         let poll = cx.spawn(async move |this, cx| {
@@ -198,7 +201,7 @@ impl LogsPanel {
         let subs = vec![
             cx.subscribe(&search, |this: &mut Self, s, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
-                    this.query = s.read(cx).value().to_string();
+                    this.query = LogQuery::parse(&s.read(cx).value());
                     this.rebuild(cx);
                 }
             }),
@@ -221,7 +224,7 @@ impl LogsPanel {
             wrap: false,
             container_open: false,
             search,
-            query: String::new(),
+            query: LogQuery::default(),
             session: None,
             buffer: None,
             base_seq: 0,
@@ -503,7 +506,7 @@ impl LogsPanel {
             if pushed <= self.scanned_to {
                 return;
             }
-            let needle = self.query.to_lowercase();
+            let query = self.query.clone();
             let hidden: Vec<bool> = self
                 .session
                 .as_ref()
@@ -515,8 +518,7 @@ impl LogsPanel {
                 })
                 .unwrap_or_default();
             let new = buf.scan_since(self.scanned_to, |l| {
-                !hidden.get(l.source as usize).copied().unwrap_or(false)
-                    && (needle.is_empty() || l.text.to_lowercase().contains(&needle))
+                !hidden.get(l.source as usize).copied().unwrap_or(false) && query.matches(&l.text)
             });
             self.scanned_to = pushed;
             if !new.is_empty() {
@@ -611,7 +613,21 @@ impl LogsPanel {
                     .when(!self.wrap, |d| {
                         d.whitespace_nowrap().overflow_hidden().text_ellipsis()
                     })
-                    .child(line.message().to_string()),
+                    .child({
+                        let message = line.message();
+                        let mark = HighlightStyle {
+                            color: Some(c(TEXT)),
+                            background_color: Some(c(WARNING).opacity(0.32)),
+                            ..Default::default()
+                        };
+                        let marks: Vec<_> = self
+                            .query
+                            .highlights(message)
+                            .into_iter()
+                            .map(|r| (r, mark))
+                            .collect();
+                        StyledText::new(message.to_string()).with_highlights(marks)
+                    }),
             )
             .into_any_element()
     }
