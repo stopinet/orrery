@@ -159,7 +159,15 @@ impl GraphPanel {
             .unwrap_or(point(px(300.), px(200.)))
     }
 
-    fn render_node(&self, i: usize, n: &Node, cx: &mut Context<Self>) -> AnyElement {
+    /// `parent_ns`: whether `n`'s parent (if any) is namespaced, and so shares
+    /// its namespace with the pods and ReplicaSets below it.
+    fn render_node(
+        &self,
+        i: usize,
+        n: &Node,
+        parent_ns: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let z = self.view.zoom;
         let (x, y) = position(n);
         let tone = match (&n.state, n.class()) {
@@ -213,9 +221,10 @@ impl GraphPanel {
         };
         let name = match (&n.namespace, &n.state) {
             (_, NodeState::Group { .. }) => n.name.clone(),
-            // Pods and ReplicaSets share their parent's namespace.
+            // Pods and ReplicaSets share their parent's namespace (not a
+            // node's: it has none).
             (Some(_), NodeState::Found(o))
-                if matches!(o.key.kind, Kind::Pod | Kind::ReplicaSet) =>
+                if parent_ns && matches!(o.key.kind, Kind::Pod | Kind::ReplicaSet) =>
             {
                 n.name.clone()
             }
@@ -611,7 +620,14 @@ impl Render for GraphPanel {
             .nodes
             .iter()
             .enumerate()
-            .map(|(i, n)| self.render_node(i, n, cx))
+            .map(|(i, n)| {
+                // The root (no parent) is named as before.
+                let parent_ns = n
+                    .parent
+                    .and_then(|p| g.nodes.get(p))
+                    .is_none_or(|p| p.namespace.is_some());
+                self.render_node(i, n, parent_ns, cx)
+            })
             .collect();
         let zoom_btn = |id: &'static str, label: &'static str| {
             btn(id, label).h(px(28.)).px(px(10.)).text_size(px(12.5))

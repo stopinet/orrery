@@ -482,6 +482,15 @@ impl Store {
             .unwrap_or_default()
     }
 
+    /// The cluster's usage history: its nodes' readings summed per poll.
+    pub fn cluster_history(&self, cluster: &ClusterId) -> Vec<Sample> {
+        let metrics = self.metrics.read().unwrap();
+        metrics
+            .get(cluster)
+            .map(|m| m.history.nodes_total(self.history_now()))
+            .unwrap_or_default()
+    }
+
     /// The summed history of the pods in `namespace` owned by any of `owners`.
     pub fn owned_history(
         &self,

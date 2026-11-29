@@ -82,8 +82,12 @@ view across clusters.
   pods and the Ingresses in front of it. A pod graphs its owners to its left (up to
   the Deployment or CronJob), the ConfigMaps, Secrets and claims it uses, and the
   Services selecting it with their Ingresses; its "why it's not ready" card lists
-  only what it depends on. Blue edges are selectors, routes and references rather
-  than ownership.
+  only what it depends on. A node graphs the pods scheduled on it, each under the
+  workload it belongs to (a Deployment rather than its ReplicaSet; static pods and
+  pods without owners sit right below the node), workloads with an unhealthy pod
+  here first; only those pods count as problems, not a workload short of ready pods
+  elsewhere, so its "needs attention" card answers what on this node is broken.
+  Blue edges are selectors, routes and references rather than ownership.
 - **Why it's not ready**: any object with a graph that has something broken below it
   lists the causes on its Summary: failed Flux objects and otherwise the deepest
   unhealthy object on each red path (the crashing pod, not the Deployment above it),
@@ -117,7 +121,8 @@ view across clusters.
   a *Logs* tab too: all their pods (up to 20) merged, with new pods picked up while
   following and deleted ones marked *gone*; a chip per pod hides or shows its lines.
 - **Health**: per-cluster pod status, nodes ready, warning events (1 h), CPU/memory
-  used vs allocatable with a requested marker; pod status by namespace (by cluster or
+  used vs allocatable with a requested marker and, once nodes are polled, a
+  15-minute sparkline of the cluster's summed node usage; pod status by namespace (by cluster or
   combined); a "Needs attention" list ranked by severity.
 - **Command palette** (Ctrl+K / ⌘K): fuzzy search over resources in every connected
   cluster plus commands; clusters that could not be searched are listed with the reason.
@@ -240,7 +245,7 @@ generic kinds, Helm releases and CRD printer columns), the JSONPath subset, the 
 kind registry and navigation, and the resource graphs: the Flux tree and layout,
 groups, nested objects, causes, loading state and the Flux overview rows, and the
 workload, Service and Ingress graphs (references, StatefulSet claims, Services in
-front, Ingress backends, a pod's owners), when derived views rebuild in the background and when
+front, Ingress backends, a pod's owners, a node's pods under their workloads), the cluster usage history, when derived views rebuild in the background and when
 pages declare their watches again, and usage history (the window, polls too close
 together, a workload summing replaced pods and its bounds, gaps in polling).
 

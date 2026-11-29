@@ -58,7 +58,12 @@ const WORKLOAD_LINKED: [Kind; 5] = [
 pub fn has_graph(kind: Kind) -> bool {
     matches!(
         kind,
-        Kind::Kustomization | Kind::HelmRelease | Kind::Service | Kind::Ingress | Kind::Pod
+        Kind::Kustomization
+            | Kind::HelmRelease
+            | Kind::Service
+            | Kind::Ingress
+            | Kind::Pod
+            | Kind::Node
     ) || WORKLOAD_KINDS.contains(&kind)
 }
 
@@ -321,6 +326,12 @@ fn needed_kinds(store: &Store, root: Arc<Object>) -> Vec<Kind> {
     // A Service's or an Ingress's graph has no owner references to follow.
     if matches!(root.key.kind, Kind::Service | Kind::Ingress) {
         return vec![Kind::Pod, Kind::Service, Kind::Ingress];
+    }
+    // A node's pods and the workloads they belong to.
+    if root.key.kind == Kind::Node {
+        let mut kinds = OWNED_KINDS.to_vec();
+        kinds.extend(WORKLOAD_KINDS);
+        return dedup(kinds);
     }
     let mut kinds: Vec<Kind> = OWNED_KINDS.to_vec();
     kinds.push(Kind::Service);
@@ -746,6 +757,45 @@ impl Builder<'_> {
         out
     }
 
+    /// Below a node: the pods scheduled on it, each under the workload it
+    /// belongs to (static pods, owned by the node, sit right below it).
+    fn node_children(&self, node: &Arc<Object>) -> Vec<Pending> {
+        if !self.index.pods_loaded {
+            return Vec::new();
+        }
+        let mut out: Vec<Pending> = Vec::new();
+        let mut owners: HashMap<String, usize> = HashMap::new();
+        for pod in self.index.pods.values().flatten() {
+            if pod.pod().and_then(|p| p.node.as_deref()) != Some(node.name()) {
+                continue;
+            }
+            let leaf = Pending::leaf(self.object_node(pod));
+            // The top of the pod's owner chain (a Deployment, not its
+            // ReplicaSet), as far as it is loaded.
+            let top = self.owner_chain(pod).pop();
+            match top.filter(|t| t.key.as_ref() != Some(&node.key)) {
+                Some(mut owner) => {
+                    let at = *owners.entry(owner.id.clone()).or_insert_with(|| {
+                        // Its status covers pods on other nodes too: only
+                        // what runs here counts.
+                        owner.problem = false;
+                        owner.problem_below = false;
+                        out.push(Pending {
+                            node: Box::new(owner),
+                            children: Vec::new(),
+                            arranged: false,
+                            hidden: HashSet::new(),
+                        });
+                        out.len() - 1
+                    });
+                    out[at].children.push(leaf);
+                }
+                None => out.push(leaf),
+            }
+        }
+        out
+    }
+
     /// A pod's owners, nearest first, up to the first that is not loaded
     /// (shown as missing, loading or not watched).
     fn owner_chain(&self, pod: &Arc<Object>) -> Vec<Node> {
@@ -1154,6 +1204,7 @@ pub fn build_with(store: &Store, index: &Index, root: &ObjectKey, opts: &Options
         }
         Kind::Ingress => b.ingress_children(&obj),
         Kind::Pod => b.pod_children(&obj),
+        Kind::Node => b.node_children(&obj),
         k if WORKLOAD_KINDS.contains(&k) => b.workload_children(&obj),
         _ => b.flux_children(&obj),
     };
@@ -1927,6 +1978,104 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn node_graph_shows_its_pods_under_their_workloads() {
+        use crate::object::NodeInfo;
+        let store = Store::new();
+        let c = ClusterId::new("a");
+        web(&store, &c);
+        let node = |name: &str| Object {
+            key: ObjectKey::new(c.clone(), Kind::Node, None, name),
+            uid: format!("uid-{name}"),
+            resource_version: "1".into(),
+            created: None,
+            labels: vec![],
+            owners: vec![],
+            data: ObjectData::Node(NodeInfo {
+                ready: true,
+                ..Default::default()
+            }),
+        };
+        store.replace_all(&c, Kind::Node, vec![node("n1"), node("n2")]);
+        store.replace_all(
+            &c,
+            Kind::DaemonSet,
+            vec![obj(&c, Kind::DaemonSet, "ns", "proxy", workload(2, 2))],
+        );
+        let on = |mut p: Object, n: &str| {
+            if let ObjectData::Pod(info) = &mut p.data {
+                info.node = Some(n.into());
+            }
+            p
+        };
+        let mut pods = vec![
+            on(pod_of(&c, "web-new-a", "Running", "web-new"), "n1"),
+            on(pod_of(&c, "web-new-b", "CrashLoopBackOff", "web-new"), "n1"),
+            // Elsewhere: not on this node's graph.
+            on(pod_of(&c, "web-new-c", "Running", "web-new"), "n2"),
+            on(
+                owned_by(pod("a", "ns", "proxy-x", "Running"), "DaemonSet", "proxy"),
+                "n1",
+            ),
+            // A static pod (owned by its node) and one without owners.
+            on(
+                owned_by(pod("a", "ns", "etcd-n1", "Running"), "Node", "n1"),
+                "n1",
+            ),
+            on(pod("a", "ns", "debug", "Running"), "n1"),
+            // Its ReplicaSet is gone.
+            on(pod_of(&c, "old-x", "Running", "old"), "n1"),
+        ];
+        // Static pods' owner reference has no namespace and the node's uid.
+        if let Some(r) = pods[4].owners.first_mut() {
+            r.group = String::new();
+        }
+        store.replace_all(&c, Kind::Pod, pods);
+        for k in [Kind::Job, Kind::StatefulSet, Kind::CronJob] {
+            store.replace_all(&c, k, vec![]);
+        }
+        let key = ObjectKey::new(c.clone(), Kind::Node, None, "n1");
+        let g = build(&store, &key, &opts(&HashSet::new(), &|_| true)).unwrap();
+        let s = |d: usize, n: &str| (d, n.to_string(), false);
+        assert_eq!(
+            shape(&g),
+            [
+                s(0, "Node n1"),
+                // The workload with a crashing pod here leads; its crashing
+                // pod comes first.
+                s(1, "Deployment web"),
+                s(2, "Pod web-new-b"),
+                s(2, "Pod web-new-a"),
+                s(1, "DaemonSet proxy"),
+                s(2, "Pod proxy-x"),
+                s(1, "Pod debug"),
+                s(1, "Pod etcd-n1"),
+                s(1, "ReplicaSet old"),
+                s(2, "Pod old-x"),
+            ]
+        );
+        // Only the crashing pod counts, not its Deployment (short of ready
+        // pods on any node) nor the missing ReplicaSet.
+        assert_eq!(g.problems(), 1);
+        let culprits: Vec<&str> = causes(&g)
+            .iter()
+            .map(|c| g.nodes[c.node].name.as_str())
+            .collect();
+        assert_eq!(culprits, ["web-new-b"]);
+        assert!(!g.nodes[1].problem && g.nodes[1].problem_below);
+        let kinds = watch_kinds(&store, &store.get(&key).unwrap());
+        for k in [
+            Kind::Pod,
+            Kind::ReplicaSet,
+            Kind::Deployment,
+            Kind::DaemonSet,
+            Kind::CronJob,
+        ] {
+            assert!(kinds.contains(&k), "{k:?}");
+        }
+        assert!(!kinds.contains(&Kind::Service));
+    }
+
+    #[test]
     fn workload_graph_shows_what_it_made_uses_and_sits_behind() {
         let store = Store::new();
         let c = ClusterId::new("a");
@@ -2148,7 +2297,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn only_flux_objects_workloads_pods_services_and_ingresses_have_graphs() {
+    fn only_flux_objects_workloads_pods_nodes_services_and_ingresses_have_graphs() {
         for k in [
             Kind::Kustomization,
             Kind::HelmRelease,
@@ -2160,10 +2309,11 @@ pub(crate) mod tests {
             Kind::Service,
             Kind::Ingress,
             Kind::Pod,
+            Kind::Node,
         ] {
             assert!(has_graph(k), "{k:?}");
         }
-        for k in [Kind::ReplicaSet, Kind::ConfigMap, Kind::Node] {
+        for k in [Kind::ReplicaSet, Kind::ConfigMap, Kind::Namespace] {
             assert!(!has_graph(k), "{k:?}");
         }
     }

@@ -119,6 +119,19 @@ impl History {
             .unwrap_or_default()
     }
 
+    /// The cluster's usage over time: every node's readings summed per poll.
+    pub fn nodes_total(&self, now: u32) -> Vec<Sample> {
+        let mut sums: BTreeMap<u32, Usage> = BTreeMap::new();
+        for s in self.nodes.values().flat_map(|s| recent(s, now)) {
+            let u = sums.entry(s.at).or_default();
+            u.cpu_milli += s.usage.cpu_milli;
+            u.mem_bytes += s.usage.mem_bytes;
+        }
+        sums.into_iter()
+            .map(|(at, usage)| Sample { at, usage })
+            .collect()
+    }
+
     /// The summed readings of the pods in `namespace` owned by any of
     /// `owners`, including pods that have since been replaced.
     pub fn owned(&self, now: u32, namespace: &str, owners: &HashSet<&str>) -> Vec<Sample> {
@@ -338,5 +351,26 @@ mod tests {
         assert_eq!(summed([Some(100), Some(250)]), Some(350));
         assert_eq!(summed([Some(500), None, None]), None);
         assert_eq!(summed([]), None);
+    }
+
+    #[test]
+    fn a_cluster_sums_its_nodes_per_poll() {
+        let mut h = History::default();
+        h.record_nodes(0, [("n1".into(), u(100, 10)), ("n2".into(), u(50, 5))]);
+        h.record_nodes(15, [("n1".into(), u(200, 10)), ("n2".into(), u(50, 5))]);
+        assert_eq!(
+            h.nodes_total(15),
+            [
+                Sample {
+                    at: 0,
+                    usage: u(150, 15)
+                },
+                Sample {
+                    at: 15,
+                    usage: u(250, 15)
+                },
+            ]
+        );
+        assert_eq!(h.nodes_total(WINDOW_SECS + 10).len(), 1);
     }
 }

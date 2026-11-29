@@ -8,6 +8,8 @@ use orrery_core::health::{
     Capacity, ClusterHealth, HealthReport, Issue, NamespaceRow, Severity, capacity_level,
     report_from_store,
 };
+use orrery_core::history::{Sample, line};
+use orrery_core::store::Usage;
 use orrery_core::{ClusterId, Kind, SessionState};
 
 use crate::nav::Page;
@@ -87,7 +89,14 @@ impl HealthPage {
         cx.notify();
     }
 
-    fn cluster_card(&self, h: &ClusterHealth, state: Option<SessionState>) -> impl IntoElement {
+    /// `history`: the cluster's summed node readings, for the sparklines.
+    fn cluster_card(
+        &self,
+        h: &ClusterHealth,
+        state: Option<SessionState>,
+        history: &[Sample],
+        now: u32,
+    ) -> impl IntoElement {
         let total = h.pods.total();
         let (fg, bg) = state_color(state.unwrap_or(SessionState::Connecting));
         let nodes_ok = h.nodes_ready == h.nodes_total;
@@ -193,8 +202,16 @@ impl HealthPage {
             .child(
                 v_flex()
                     .gap(px(10.))
-                    .child(capacity_bar("CPU", &h.cpu))
-                    .child(capacity_bar("Memory", &h.memory)),
+                    .child(capacity_bar("CPU", &h.cpu, history, now, |u| u.cpu_milli))
+                    .child(capacity_bar("Memory", &h.memory, history, now, |u| {
+                        u.mem_bytes
+                    }))
+                    .when(!history.is_empty(), |d| {
+                        d.child(caption(format!(
+                            "Last {} min · a line every 5 min · requested as a line",
+                            orrery_core::history::WINDOW_SECS / 60
+                        )))
+                    }),
             )
     }
 
@@ -376,7 +393,15 @@ impl HealthPage {
     }
 }
 
-fn capacity_bar(label: &'static str, cap: &Capacity) -> impl IntoElement {
+/// A cluster's usage bar (used vs allocatable, with the requested tick) and,
+/// once readings exist, its sparkline over the last minutes.
+fn capacity_bar(
+    label: &'static str,
+    cap: &Capacity,
+    history: &[Sample],
+    now: u32,
+    value: fn(&Usage) -> u64,
+) -> impl IntoElement {
     let used = cap.used_fraction();
     let req = cap.requested_fraction();
     let pct = |f: Option<f64>| {
@@ -393,6 +418,15 @@ fn capacity_bar(label: &'static str, cap: &Capacity) -> impl IntoElement {
     } else {
         format!("no metrics · {} requested", pct(req))
     };
+    let spark = (!history.is_empty()).then(|| {
+        line(
+            history,
+            now,
+            value,
+            Some(cap.requested),
+            Some(cap.allocatable),
+        )
+    });
     v_flex()
         .child(
             h_flex()
@@ -429,6 +463,9 @@ fn capacity_bar(label: &'static str, cap: &Capacity) -> impl IntoElement {
                     )
                 }),
         )
+        .when_some(spark, |d, l| {
+            d.child(div().mt(px(8.)).child(sparkline(l, 28., c(color))))
+        })
 }
 
 impl Render for HealthPage {
@@ -528,6 +565,8 @@ impl Render for HealthPage {
 
         let mut grid = v_flex().gap(px(14.));
         let clusters: Vec<ClusterHealth> = r.clusters.clone();
+        let store = self.state.read(cx).store.clone();
+        let now = store.history_now();
         for row in clusters.chunks(3) {
             let mut rr = h_flex().items_stretch().gap(px(14.));
             for h in row {
@@ -535,7 +574,7 @@ impl Render for HealthPage {
                     .iter()
                     .find(|(id, _)| id == &h.cluster)
                     .map(|(_, s)| *s);
-                rr = rr.child(self.cluster_card(h, st));
+                rr = rr.child(self.cluster_card(h, st, &store.cluster_history(&h.cluster), now));
             }
             for _ in row.len()..3 {
                 rr = rr.child(div().flex_1());
