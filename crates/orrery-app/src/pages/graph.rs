@@ -159,8 +159,8 @@ impl GraphPanel {
             .unwrap_or(point(px(300.), px(200.)))
     }
 
-    /// `parent_ns`: whether `n`'s parent (if any) is namespaced, and so shares
-    /// its namespace with the pods and ReplicaSets below it.
+    /// `parent_ns`: whether `n` is named without its namespace: its parent
+    /// shares it (a node's pods are not), or it is the root.
     fn render_node(
         &self,
         i: usize,
@@ -621,11 +621,12 @@ impl Render for GraphPanel {
             .iter()
             .enumerate()
             .map(|(i, n)| {
-                // The root (no parent) is named as before.
-                let parent_ns = n
-                    .parent
-                    .and_then(|p| g.nodes.get(p))
-                    .is_none_or(|p| p.namespace.is_some());
+                // The root keeps its short name whatever sits left of it
+                // (a static pod's owner is its node).
+                let parent_ns = i == g.root
+                    || n.parent
+                        .and_then(|p| g.nodes.get(p))
+                        .is_none_or(|p| p.namespace.is_some());
                 self.render_node(i, n, parent_ns, cx)
             })
             .collect();

@@ -82,11 +82,13 @@ view across clusters.
   pods and the Ingresses in front of it. A pod graphs its owners to its left (up to
   the Deployment or CronJob), the ConfigMaps, Secrets and claims it uses, and the
   Services selecting it with their Ingresses; its "why it's not ready" card lists
-  only what it depends on. A node graphs the pods scheduled on it, each under the
-  workload it belongs to (a Deployment rather than its ReplicaSet; static pods and
-  pods without owners sit right below the node), workloads with an unhealthy pod
-  here first; only those pods count as problems, not a workload short of ready pods
-  elsewhere, so its "needs attention" card answers what on this node is broken.
+  only what it depends on. A node graphs the pods running on it (finished ones no
+  longer use it), each under the workload it belongs to (a Deployment rather than
+  its ReplicaSet; static pods and pods without owners sit right below the node).
+  A workload there is coloured and ordered by its pods on this node ("3 pods here",
+  "1 of 3 unhealthy"), not by its own status, which covers other nodes too; only
+  those pods count as problems, so the "needs attention" card answers what on this
+  node is broken.
   Blue edges are selectors, routes and references rather than ownership.
 - **Why it's not ready**: any object with a graph that has something broken below it
   lists the causes on its Summary: failed Flux objects and otherwise the deepest
@@ -122,7 +124,8 @@ view across clusters.
   following and deleted ones marked *gone*; a chip per pod hides or shows its lines.
 - **Health**: per-cluster pod status, nodes ready, warning events (1 h), CPU/memory
   used vs allocatable with a requested marker and, once nodes are polled, a
-  15-minute sparkline of the cluster's summed node usage; pod status by namespace (by cluster or
+  15-minute sparkline of the cluster's summed node usage (a node missing from one
+  poll counts with its last reading, so the line does not dip); pod status by namespace (by cluster or
   combined); a "Needs attention" list ranked by severity.
 - **Command palette** (Ctrl+K / ⌘K): fuzzy search over resources in every connected
   cluster plus commands; clusters that could not be searched are listed with the reason.

@@ -120,12 +120,33 @@ impl History {
     }
 
     /// The cluster's usage over time: every node's readings summed per poll.
+    /// A node missing from one poll (a failed scrape) counts with its last
+    /// reading, so the sum does not dip; one gone for longer than
+    /// [`GAP_SECS`] has joined or left, and the step is real.
     pub fn nodes_total(&self, now: u32) -> Vec<Sample> {
-        let mut sums: BTreeMap<u32, Usage> = BTreeMap::new();
-        for s in self.nodes.values().flat_map(|s| recent(s, now)) {
-            let u = sums.entry(s.at).or_default();
-            u.cpu_milli += s.usage.cpu_milli;
-            u.mem_bytes += s.usage.mem_bytes;
+        let polls: std::collections::BTreeSet<u32> = self
+            .nodes
+            .values()
+            .flat_map(|s| recent(s, now).map(|x| x.at))
+            .collect();
+        let mut sums: BTreeMap<u32, Usage> =
+            polls.iter().map(|&at| (at, Usage::default())).collect();
+        for series in self.nodes.values() {
+            let readings: Vec<Sample> = recent(series, now).collect();
+            let mut next = 0;
+            let mut last: Option<Sample> = None;
+            for &at in &polls {
+                while readings.get(next).is_some_and(|r| r.at <= at) {
+                    last = Some(readings[next]);
+                    next += 1;
+                }
+                if let Some(r) = last.filter(|r| at - r.at <= GAP_SECS)
+                    && let Some(u) = sums.get_mut(&at)
+                {
+                    u.cpu_milli += r.usage.cpu_milli;
+                    u.mem_bytes += r.usage.mem_bytes;
+                }
+            }
         }
         sums.into_iter()
             .map(|(at, usage)| Sample { at, usage })
@@ -372,5 +393,11 @@ mod tests {
             ]
         );
         assert_eq!(h.nodes_total(WINDOW_SECS + 10).len(), 1);
+        // n2 is missing from one poll: its last reading stands in.
+        h.record_nodes(30, [("n1".into(), u(200, 10))]);
+        assert_eq!(h.nodes_total(30)[2].usage, u(250, 15));
+        // Gone for longer: it left, and the cluster's usage steps down.
+        h.record_nodes(90, [("n1".into(), u(200, 10))]);
+        assert_eq!(h.nodes_total(90)[3].usage, u(200, 10));
     }
 }

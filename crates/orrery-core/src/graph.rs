@@ -194,6 +194,9 @@ pub struct Node {
     pub selected: bool,
     /// Set for nested Kustomizations and HelmReleases.
     pub nested: Option<Nested>,
+    /// On a node's graph, a workload's status from its pods on that node
+    /// (its own covers pods elsewhere too); used for colour and order.
+    pub here: Option<StatusClass>,
 }
 
 impl Node {
@@ -215,11 +218,15 @@ impl Node {
             warning: false,
             selected: false,
             nested: None,
+            here: None,
         }
     }
 
     /// Status bucket for colouring; `None` when there is nothing to say.
     pub fn class(&self) -> Option<StatusClass> {
+        if self.here.is_some() {
+            return self.here;
+        }
         match &self.state {
             NodeState::Found(o) => Some(o.status_class()),
             NodeState::Missing => Some(StatusClass::Problem),
@@ -757,27 +764,36 @@ impl Builder<'_> {
         out
     }
 
-    /// Below a node: the pods scheduled on it, each under the workload it
-    /// belongs to (static pods, owned by the node, sit right below it).
+    /// Below a node: the pods running on it (finished ones no longer use it),
+    /// each under the workload it belongs to; static pods, owned by the node,
+    /// sit right below it.
     fn node_children(&self, node: &Arc<Object>) -> Vec<Pending> {
+        use crate::object::PodPhase;
         if !self.index.pods_loaded {
             return Vec::new();
         }
         let mut out: Vec<Pending> = Vec::new();
         let mut owners: HashMap<String, usize> = HashMap::new();
         for pod in self.index.pods.values().flatten() {
-            if pod.pod().and_then(|p| p.node.as_deref()) != Some(node.name()) {
+            let Some(p) = pod.pod() else { continue };
+            if p.node.as_deref() != Some(node.name())
+                || matches!(p.phase, PodPhase::Succeeded | PodPhase::Failed)
+            {
                 continue;
             }
             let leaf = Pending::leaf(self.object_node(pod));
+            // By the reference itself: a node that registered again has a
+            // new uid its mirror pods' references do not have yet.
+            let static_pod = owner_ref(pod)
+                .is_some_and(|r| owner_kind(r) == Some(Kind::Node) && r.name == node.name());
             // The top of the pod's owner chain (a Deployment, not its
             // ReplicaSet), as far as it is loaded.
-            let top = self.owner_chain(pod).pop();
-            match top.filter(|t| t.key.as_ref() != Some(&node.key)) {
+            let top = (!static_pod).then(|| self.owner_chain(pod).pop()).flatten();
+            match top {
                 Some(mut owner) => {
                     let at = *owners.entry(owner.id.clone()).or_insert_with(|| {
                         // Its status covers pods on other nodes too: only
-                        // what runs here counts.
+                        // what runs here counts (set below).
                         owner.problem = false;
                         owner.problem_below = false;
                         out.push(Pending {
@@ -792,6 +808,35 @@ impl Builder<'_> {
                 }
                 None => out.push(leaf),
             }
+        }
+        for o in out.iter_mut().filter(|o| !o.children.is_empty()) {
+            let classes: Vec<StatusClass> =
+                o.children.iter().filter_map(|c| c.node.class()).collect();
+            let worst = [StatusClass::Problem, StatusClass::Pending, StatusClass::Ok]
+                .into_iter()
+                .find(|w| classes.contains(w))
+                .unwrap_or(StatusClass::Completed);
+            let bad = o.children.iter().filter(|c| c.node.problem).count();
+            let pods = match o.children.len() {
+                1 => "1 pod here".to_string(),
+                n => format!("{n} pods here"),
+            };
+            let state = match o.node.state {
+                NodeState::Found(_) => None,
+                NodeState::Missing => Some("Missing"),
+                NodeState::Loading => Some("Loading"),
+                NodeState::NotWatched => Some("Not watched"),
+                _ => None,
+            };
+            // Short: it has to fit the node's status corner.
+            let here = if bad > 0 {
+                format!("{bad} of {} unhealthy", o.children.len())
+            } else {
+                pods
+            };
+            let note = state.map(|s| format!("{s} · {here}")).unwrap_or(here);
+            o.node.here = Some(worst);
+            o.node.note = Some(note);
         }
         out
     }
@@ -2001,6 +2046,26 @@ pub(crate) mod tests {
             Kind::DaemonSet,
             vec![obj(&c, Kind::DaemonSet, "ns", "proxy", workload(2, 2))],
         );
+        // Unavailable for want of pods elsewhere; its pod here is fine.
+        store.replace_all(
+            &c,
+            Kind::Deployment,
+            vec![
+                obj(&c, Kind::Deployment, "ns", "web", workload(2, 1)),
+                obj(&c, Kind::Deployment, "ns", "api", workload(3, 0)),
+            ],
+        );
+        let mut rs = store.list(std::slice::from_ref(&c), Kind::ReplicaSet);
+        rs.push(Arc::new(owned_by(
+            obj(&c, Kind::ReplicaSet, "ns", "api-1", workload(3, 0)),
+            "Deployment",
+            "api",
+        )));
+        store.replace_all(
+            &c,
+            Kind::ReplicaSet,
+            rs.iter().map(|o| (**o).clone()).collect(),
+        );
         let on = |mut p: Object, n: &str| {
             if let ObjectData::Pod(info) = &mut p.data {
                 info.node = Some(n.into());
@@ -2024,10 +2089,15 @@ pub(crate) mod tests {
             on(pod("a", "ns", "debug", "Running"), "n1"),
             // Its ReplicaSet is gone.
             on(pod_of(&c, "old-x", "Running", "old"), "n1"),
+            on(pod_of(&c, "api-1-a", "Running", "api-1"), "n1"),
+            // Finished: no longer uses the node.
+            on(pod_of(&c, "web-new-done", "Completed", "web-new"), "n1"),
         ];
-        // Static pods' owner reference has no namespace and the node's uid.
+        // A static pod's reference names the node, here by an older uid
+        // (the node registered again).
         if let Some(r) = pods[4].owners.first_mut() {
             r.group = String::new();
+            r.uid = "uid-n1-before".into();
         }
         store.replace_all(&c, Kind::Pod, pods);
         for k in [Kind::Job, Kind::StatefulSet, Kind::CronJob] {
@@ -2045,6 +2115,9 @@ pub(crate) mod tests {
                 s(1, "Deployment web"),
                 s(2, "Pod web-new-b"),
                 s(2, "Pod web-new-a"),
+                // Unavailable, but fine here: after the one broken here.
+                s(1, "Deployment api"),
+                s(2, "Pod api-1-a"),
                 s(1, "DaemonSet proxy"),
                 s(2, "Pod proxy-x"),
                 s(1, "Pod debug"),
@@ -2062,6 +2135,14 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(culprits, ["web-new-b"]);
         assert!(!g.nodes[1].problem && g.nodes[1].problem_below);
+        // Owners take their colour from their pods here, and say so.
+        let named = |name: &str| g.nodes.iter().find(|n| n.name == name).unwrap();
+        assert_eq!(named("web").class(), Some(StatusClass::Problem));
+        assert_eq!(named("web").note.as_deref(), Some("1 of 2 unhealthy"));
+        assert_eq!(named("api").class(), Some(StatusClass::Ok));
+        assert_eq!(named("api").note.as_deref(), Some("1 pod here"));
+        assert_eq!(named("old").class(), Some(StatusClass::Ok));
+        assert_eq!(named("old").note.as_deref(), Some("Missing · 1 pod here"));
         let kinds = watch_kinds(&store, &store.get(&key).unwrap());
         for k in [
             Kind::Pod,

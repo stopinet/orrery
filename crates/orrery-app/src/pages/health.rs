@@ -206,7 +206,7 @@ impl HealthPage {
                     .child(capacity_bar("Memory", &h.memory, history, now, |u| {
                         u.mem_bytes
                     }))
-                    .when(!history.is_empty(), |d| {
+                    .when(!history.is_empty() && h.cpu.used.is_some(), |d| {
                         d.child(caption(format!(
                             "Last {} min · a line every 5 min · requested as a line",
                             orrery_core::history::WINDOW_SECS / 60
@@ -418,7 +418,9 @@ fn capacity_bar(
     } else {
         format!("no metrics · {} requested", pct(req))
     };
-    let spark = (!history.is_empty()).then(|| {
+    // Not under a bar that has no current reading (old readings would read
+    // as current).
+    let spark = (!history.is_empty() && cap.used.is_some()).then(|| {
         line(
             history,
             now,
