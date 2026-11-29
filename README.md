@@ -178,6 +178,22 @@ Orrery reads `~/.kube/config`, or every file listed in `KUBECONFIG` (merged like
 kubectl). Exec credential plugins (aws, gcloud, kubelogin) run as they do for kubectl;
 Orrery never writes tokens to disk.
 
+Logs go to stderr and to a file (no colour codes, no tokens: only Orrery's own
+events and errors, plus any panic with its location):
+
+| Platform | Log folder |
+|---|---|
+| macOS | `~/Library/Logs/Orrery/` |
+| Windows | `%LOCALAPPDATA%\Orrery\logs\` |
+| Linux | `$XDG_STATE_HOME/orrery/` (default `~/.local/state/orrery/`) |
+
+`ORRERY_LOG_DIR` sets another folder, `RUST_LOG` the level (default
+`orrery=info,orrery_kube=info,warn`). Each launch starts a new `orrery.log` and keeps
+the previous ones as `orrery.log.1` to `.3` (a launch that logged nothing replaces
+none); a file rolls over at 5 MB and an event longer than 16 KB is cut, so the folder
+never holds more than 20 MB. If the folder cannot be written Orrery logs to stderr
+only. Windows release builds open no console window.
+
 Keyboard: Ctrl+K / ⌘K palette, Alt+←/→ or Ctrl/⌘+[ ] back and forward, Esc closes the palette.
 
 ## Architecture
@@ -267,7 +283,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 Unit tests cover the store, filtering and sorting, status tabs, gauge colour rules,
-quantities, health ranking, the log buffer, log search (words, exclusions, phrases, highlights) and which pods a page's logs show, fuzzy search, YAML output, kubeconfig and
+quantities, health ranking, the log buffer, the log file (folder per platform, size cap, roll-over), log search (words, exclusions, phrases, highlights) and which pods a page's logs show, fuzzy search, YAML output, kubeconfig and
 context parsing (multiple files, merge order), object conversion (including the
 generic kinds, Helm releases and CRD printer columns), the JSONPath subset, the custom
 kind registry and navigation, and the resource graphs: the Flux tree and layout,

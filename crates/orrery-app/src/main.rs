@@ -1,7 +1,11 @@
 //! Orrery: a native, multi-cluster Kubernetes desktop client.
 
+// Release builds on Windows open no console window; logs go to the log file.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod app;
 mod assets;
+mod logfile;
 mod nav;
 mod pace;
 mod pages;
@@ -22,12 +26,7 @@ pub static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock:
 
 fn main() {
     START.get_or_init(std::time::Instant::now);
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "orrery=info,orrery_kube=info,warn".into()),
-        )
-        .init();
+    init_logging();
 
     gpui_kit::application()
         .with_assets(assets::OrreryAssets)
@@ -69,4 +68,57 @@ fn main() {
             .expect("failed to open the Orrery window");
             cx.activate(true);
         });
+}
+
+/// Logs to stderr and, when the platform's log folder can be written, to a
+/// size-capped file there (see [`logfile`]). Panics are logged too, so a crash
+/// leaves its message in the file.
+fn init_logging() {
+    use tracing_subscriber::prelude::*;
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "orrery=info,orrery_kube=info,warn".into());
+    let opened =
+        logfile::default_dir().map(|dir| logfile::RollingFile::open(&dir).map_err(|e| (dir, e)));
+    let (file, failed) = match opened {
+        Some(Ok(f)) => (Some(f), None),
+        Some(Err(err)) => (None, Some(err)),
+        None => (None, None),
+    };
+    let path = file.as_ref().map(|f| f.current());
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(file.map(|f| {
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(f)
+        }))
+        .init();
+    match (path, failed) {
+        (Some(path), _) => tracing::info!(path = %path.display(), "logging to file"),
+        (None, Some((dir, e))) => {
+            tracing::warn!(dir = %dir.display(), "cannot write the log file: {e}")
+        }
+        (None, None) => tracing::warn!("no home directory: logging to stderr only"),
+    }
+
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let at = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_default();
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("(no message)");
+        tracing::error!(
+            at,
+            thread = std::thread::current().name().unwrap_or("?"),
+            "panic: {msg}"
+        );
+        previous(info);
+    }));
 }
