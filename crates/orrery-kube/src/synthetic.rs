@@ -241,6 +241,26 @@ fn populate_apps(store: &Store, id: &ClusterId, now: i64) {
         );
         rs.uid = format!("rs-{app}");
         rs.owners = vec![owner("Deployment", &app, &dep.uid)];
+        // Every tenth app has rolled out twice before: its earlier
+        // ReplicaSets are scaled to zero (see `revisions_json`).
+        if a % 10 == 0 {
+            for (rev, suffix) in OLD_REVISIONS {
+                let mut old = obj(
+                    Kind::ReplicaSet,
+                    Some(&ns),
+                    &format!("{app}-{suffix}"),
+                    ObjectData::Workload(WorkloadInfo {
+                        images: vec![format!("registry.example.com/{app}:0.{rev}")],
+                        selector: workload_selector(&app),
+                        ..WorkloadInfo::default()
+                    }),
+                );
+                old.uid = format!("rs-{app}-{suffix}");
+                old.created = Some(now - 86_400 * (4 - rev));
+                old.owners = vec![owner("Deployment", &app, &dep.uid)];
+                rss.push(old);
+            }
+        }
         deps.push(dep);
         rss.push(rs);
         svcs.push(obj(
@@ -386,6 +406,141 @@ fn populate_apps(store: &Store, id: &ClusterId, now: i64) {
     ] {
         store.replace_all(id, kind, vec![]);
     }
+}
+
+/// Revision number and name suffix of the earlier ReplicaSets of every tenth
+/// app; the current one (`-7d4b9`) is revision 3.
+const OLD_REVISIONS: [(i64, &str); 2] = [(1, "5c8f2"), (2, "6a1e3")];
+
+fn workload_selector(app: &str) -> Vec<(String, String)> {
+    vec![("app".to_string(), app.to_string())]
+}
+
+fn rfc3339(t: i64) -> String {
+    k8s_openapi::jiff::Timestamp::from_second(t)
+        .map(|t| t.to_string())
+        .unwrap_or_default()
+}
+
+/// The full object behind a synthetic row, made up from its summary: enough
+/// for the YAML view and for comparing it with another cluster's.
+pub fn object_json(store: &Store, key: &ObjectKey) -> Result<serde_json::Value, String> {
+    use serde_json::json;
+    let o = store
+        .get(key)
+        .ok_or("the synthetic cluster has no such object")?;
+    let labels: serde_json::Map<String, serde_json::Value> = o
+        .labels
+        .iter()
+        .map(|(k, v)| (k.clone(), json!(v)))
+        .collect();
+    let m = key.kind.meta();
+    // Flux kinds have their version picked by discovery; say v1 here.
+    let version = if m.version.is_empty() {
+        "v1"
+    } else {
+        m.version
+    };
+    let api_version = if m.group.is_empty() {
+        version.to_string()
+    } else {
+        format!("{}/{version}", m.group)
+    };
+    let mut v = json!({
+        "apiVersion": api_version,
+        "kind": m.kind,
+        "metadata": {
+            "name": o.name(),
+            "uid": o.uid,
+            "resourceVersion": o.resource_version,
+            "creationTimestamp": o.created.map(rfc3339),
+            "labels": labels,
+        },
+    });
+    if let Some(ns) = &key.namespace {
+        v["metadata"]["namespace"] = json!(ns.as_ref());
+    }
+    if !o.owners.is_empty() {
+        v["metadata"]["ownerReferences"] = o
+            .owners
+            .iter()
+            .map(|r| json!({"apiVersion": "apps/v1", "kind": r.kind, "name": r.name, "uid": r.uid, "controller": r.controller}))
+            .collect();
+    }
+    match &o.data {
+        ObjectData::Workload(w) => {
+            let rev = synthetic_revision(o.name());
+            if key.kind == Kind::ReplicaSet {
+                v["metadata"]["annotations"] =
+                    json!({orrery_core::rollout::REVISION_ANNOTATION: rev.to_string()});
+            }
+            let selector: serde_json::Map<String, serde_json::Value> = w
+                .selector
+                .iter()
+                .map(|(k, v)| (k.clone(), json!(v)))
+                .collect();
+            let containers: Vec<serde_json::Value> = w
+                .images
+                .iter()
+                .map(|image| {
+                    json!({
+                        "name": "app",
+                        "image": image,
+                        "env": [{"name": "LOG_LEVEL", "value": if rev < 3 { "debug" } else { "info" }}],
+                        "resources": {
+                            "requests": {"cpu": "100m", "memory": "128Mi"},
+                            "limits": {"memory": if rev < 2 { "128Mi" } else { "256Mi" }}
+                        }
+                    })
+                })
+                .collect();
+            v["spec"] = json!({
+                "replicas": w.desired,
+                "selector": {"matchLabels": selector.clone()},
+                "template": {
+                    "metadata": {"labels": selector},
+                    "spec": {"containers": containers}
+                }
+            });
+            v["status"] = json!({"replicas": w.current, "readyReplicas": w.ready});
+        }
+        ObjectData::Service(svc) => {
+            v["spec"] = json!({"type": svc.type_, "ports": [{"port": 80, "protocol": "TCP"}]});
+        }
+        _ if m.kind == "Secret" => {
+            v["type"] = json!("Opaque");
+            v["data"] = json!({"password": "c3ludGhldGlj", "username": "YXBw"});
+        }
+        _ if m.kind == "ConfigMap" => {
+            v["data"] = json!({"LOG_LEVEL": "info"});
+        }
+        _ => {}
+    }
+    Ok(v)
+}
+
+/// Revision of a synthetic ReplicaSet, from its name suffix.
+fn synthetic_revision(name: &str) -> i64 {
+    OLD_REVISIONS
+        .iter()
+        .find(|(_, suffix)| name.ends_with(suffix))
+        .map_or(3, |(rev, _)| *rev)
+}
+
+/// A synthetic Deployment and its ReplicaSets, for the rollout history.
+pub fn revisions_json(store: &Store, key: &ObjectKey) -> crate::manager::Revisions {
+    if key.kind != Kind::Deployment {
+        return Ok((object_json(store, key)?, Vec::new()));
+    }
+    let owner = object_json(store, key)?;
+    let uid = store.get(key).map(|o| o.uid.clone()).unwrap_or_default();
+    let items = store
+        .list(std::slice::from_ref(&key.cluster), Kind::ReplicaSet)
+        .into_iter()
+        .filter(|rs| rs.namespace() == key.namespace() && rs.owners.iter().any(|o| o.uid == uid))
+        .map(|rs| object_json(store, &rs.key))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((owner, items))
 }
 
 /// A metrics poll on the synthetic cluster: each running pod's usage drifts
@@ -611,6 +766,22 @@ mod tests {
             graph::flux_watch_kinds(&store, std::slice::from_ref(&id));
         }
         eprintln!("flux overview watch kinds: {:.2} ms", ms(t, 10));
+    }
+
+    #[test]
+    fn every_tenth_synthetic_deployment_has_three_revisions() {
+        let store = Store::new();
+        let info = populate(&store, 100);
+        let key = ObjectKey::new(info.id.clone(), Kind::Deployment, Some("team-00"), "svc-0");
+        let (owner, items) = revisions_json(&store, &key).unwrap();
+        let revs = orrery_core::rollout::revisions(&owner, &items);
+        let numbers: Vec<(i64, bool)> = revs.iter().map(|r| (r.number, r.current)).collect();
+        assert_eq!(numbers, vec![(3, true), (2, false), (1, false)]);
+        let changes = orrery_core::rollout::changes(&revs[1].template, &revs[0].template);
+        assert!(!changes.is_empty());
+        let key = ObjectKey::new(info.id, Kind::Deployment, Some("team-01"), "svc-1");
+        let (owner, items) = revisions_json(&store, &key).unwrap();
+        assert_eq!(orrery_core::rollout::revisions(&owner, &items).len(), 1);
     }
 
     #[test]

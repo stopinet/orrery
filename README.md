@@ -112,6 +112,29 @@ view across clusters.
   codes, node, IP, owner, QoS, image, age, recent events), Events and a read-only,
   tree-sitter highlighted YAML view (`managedFields` hidden by default, Secret
   values never shown).
+- **Compare across clusters**: a *Compare* tab on detail pages while another cluster
+  is connected shows the same object (kind, namespace, name) there, dev against
+  prod, as a highlighted line diff of both YAMLs, long unchanged runs collapsed into
+  "N unchanged lines" rows that open on click, with a summary ("3 changes",
+  "Identical apart from status and metadata"). A picker chooses the other cluster
+  (by default the first that has the object). Per-cluster noise is dropped first:
+  status, server-set metadata (`managedFields`, `resourceVersion`, `uid`,
+  `creationTimestamp`, `generation`, owner reference uids), kubectl's
+  last-applied annotation, Deployment revision annotations, pod template hashes,
+  volume binding annotations and allocated cluster IPs (one list,
+  `orrery_core::compare::NOISE`). An object the other cluster lacks reads
+  *Missing*, *Loading…*, *Not watched* or *Couldn't load* as elsewhere. Secrets
+  are compared key by key (same, differs, only in one cluster) by fingerprints
+  taken where they are fetched; their values are never shown.
+- **Rollout history**: Deployments, StatefulSets and DaemonSets have a *Revisions*
+  tab listing their ReplicaSets (by the `deployment.kubernetes.io/revision`
+  annotation, each linked) or ControllerRevisions, newest first: revision, age,
+  images, ready replicas, `kubernetes.io/change-cause`, which one is current, and
+  what changed since the one before (images, env vars, resources, command and
+  args, other container and pod template fields). *Show diff* opens the pod
+  template diff, normalised as in Compare. Revisions are fetched when the tab
+  opens and again when the workload changes (at most every 2 s), not watched:
+  they carry whole pod templates. Read-only: there is no rollback.
 - **Logs**: follow, container picker (or all containers), previous instance, all
   replicas merged and colour-coded per pod, search, wrap, error lines highlighted.
   Search keeps lines that contain every word, in any order and ignoring case;
@@ -250,11 +273,15 @@ groups, nested objects, causes, loading state and the Flux overview rows, and th
 workload, Service and Ingress graphs (references, StatefulSet claims, Services in
 front, Ingress backends, a pod's owners, a node's pods under their workloads), the cluster usage history, when derived views rebuild in the background and when
 pages declare their watches again, and usage history (the window, polls too close
-together, a workload summing replaced pods and its bounds, gaps in polling).
+together, a workload summing replaced pods and its bounds, gaps in polling), the
+line diff (minimal against a reference LCS on random texts, collapsed rows,
+thousands of lines), what comparing across clusters ignores and how Secret keys
+compare without their values, and rollout history (ordering, templates from
+ReplicaSets and ControllerRevisions, which revision is current, what changed).
 
 Integration tests run against the kind clusters (sessions and discovery, combined
 pod watch with problem pods, watch latency, log streaming across replicas, Secret
-redaction, offline and auth-expired contexts, generic kinds, Helm releases and custom
+redaction and fingerprinting for Compare, a Deployment's revisions, offline and auth-expired contexts, generic kinds, Helm releases and custom
 resource discovery with printer columns):
 
 ```bash
@@ -281,8 +308,8 @@ Vulkan), release build. Numbers that depend on the renderer are marked.
 | Watch event to screen < 100 ms | API write → watch → store: **median 3.6 ms** (5 samples, kind); the UI adds at most one 16 ms coalescing frame. |
 
 Reproduce: `ORRERY_SYNTHETIC_PODS=10000` adds a synthetic 10k-pod cluster (with the
-Deployments, Services, Ingresses and Flux objects above, and pod metrics that
-change every 15 s),
+Deployments, Services, Ingresses and Flux objects above, pod metrics that
+change every 15 s, and three revisions on every tenth Deployment),
 `ORRERY_FRAME_STATS=1` logs frame-interval percentiles, and
 `RUST_LOG=orrery::perf=debug` logs startup timings, log throughput and graph build times.
 `cargo test --release -p orrery-kube --lib synthetic::tests::query_10k -- --ignored --nocapture`

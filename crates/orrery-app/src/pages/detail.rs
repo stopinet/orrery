@@ -1,5 +1,6 @@
 //! Object detail (matches `PodDetail.dc.html`): breadcrumb, header, and tabs
-//! Summary, Logs (pods), YAML (read-only) and Events.
+//! Summary, Logs (pods), Graph, Revisions (workloads), YAML (read-only),
+//! Compare (with another cluster) and Events.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -14,8 +15,10 @@ use orrery_core::view::{Tone, class_tone};
 use orrery_core::{Kind, Object, ObjectKey};
 
 use crate::nav::Page;
+use crate::pages::compare::ComparePanel;
 use crate::pages::graph::GraphPanel;
 use crate::pages::logs::LogsPanel;
+use crate::pages::revisions::RevisionsPanel;
 use crate::rewatch::Rewatch;
 use crate::state::{AppState, StoreTick};
 use crate::theme::*;
@@ -27,7 +30,9 @@ pub enum Tab {
     Summary,
     Logs,
     Graph,
+    Revisions,
     Yaml,
+    Compare,
     Events,
 }
 
@@ -51,6 +56,8 @@ pub struct DetailPage {
     tab: Tab,
     logs: Option<Entity<LogsPanel>>,
     graph: Option<Entity<GraphPanel>>,
+    revisions: Option<Entity<RevisionsPanel>>,
+    compare: Option<Entity<ComparePanel>>,
     yaml: YamlState,
     show_managed: bool,
     editor: Entity<EditorState>,
@@ -90,6 +97,8 @@ impl DetailPage {
             tab: if is_pod { Tab::Logs } else { Tab::Summary },
             logs: None,
             graph: None,
+            revisions: None,
+            compare: None,
             yaml: YamlState::Idle,
             show_managed: false,
             editor,
@@ -158,6 +167,10 @@ impl DetailPage {
             );
         }
         // A Kustomization shows the status of everything it applied.
+        // The Compare tab needs to know whether other clusters have it.
+        if let Some(compare) = &self.compare {
+            compare.read(cx).touch(cx);
+        }
         if let Some(o) = s.store.get(&self.key)
             && let ObjectData::Flux(f) = &o.data
             && let Some(inv) = &f.inventory
@@ -197,6 +210,18 @@ impl DetailPage {
                     self.graph = Some(cx.new(|cx| GraphPanel::new(key, state, cx)));
                 }
                 self.touch(cx);
+            }
+            Tab::Revisions => {
+                if self.revisions.is_none() {
+                    let (key, state) = (self.key.clone(), self.state.clone());
+                    self.revisions = Some(cx.new(|cx| RevisionsPanel::new(key, state, cx)));
+                }
+            }
+            Tab::Compare => {
+                if self.compare.is_none() {
+                    let (key, state) = (self.key.clone(), self.state.clone());
+                    self.compare = Some(cx.new(|cx| ComparePanel::new(key, state, cx)));
+                }
             }
             Tab::Yaml if matches!(self.yaml, YamlState::Idle | YamlState::Failed(_)) => {
                 self.fetch_yaml(window, cx)
@@ -1651,7 +1676,18 @@ impl Render for DetailPage {
         if orrery_core::graph::has_graph(self.key.kind) {
             tab_list.push((Tab::Graph, "Graph"));
         }
+        if orrery_core::rollout::has_revisions(self.key.kind) {
+            tab_list.push((Tab::Revisions, "Revisions"));
+        }
         tab_list.push((Tab::Yaml, "YAML"));
+        // Compare is offered while another cluster is connected (and stays
+        // while it is open, should that cluster drop).
+        let can_compare = crate::pages::compare::comparable(self.key.kind)
+            && !crate::pages::compare::other_clusters(self.state.read(cx), &self.key.cluster)
+                .is_empty();
+        if can_compare || self.tab == Tab::Compare {
+            tab_list.push((Tab::Compare, "Compare"));
+        }
         tab_list.push((Tab::Events, "Events"));
         for (tab, label) in tab_list {
             let on = self.tab == tab;
@@ -1710,6 +1746,14 @@ impl Render for DetailPage {
             Tab::Graph => div()
                 .size_full()
                 .children(self.graph.clone())
+                .into_any_element(),
+            Tab::Revisions => div()
+                .size_full()
+                .children(self.revisions.clone())
+                .into_any_element(),
+            Tab::Compare => div()
+                .size_full()
+                .children(self.compare.clone())
                 .into_any_element(),
             Tab::Yaml => self.render_yaml_tab(cx),
             Tab::Events => self.render_events_tab(cx).into_any_element(),

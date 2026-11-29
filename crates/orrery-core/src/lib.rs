@@ -5,7 +5,9 @@
 //! `orrery-app` reads the store through the view models here.
 
 pub mod cluster;
+pub mod compare;
 pub mod custom;
+pub mod diff;
 pub mod fluxview;
 pub mod gauge;
 pub mod generic;
@@ -18,6 +20,7 @@ pub mod kind;
 pub mod logs;
 pub mod object;
 pub mod quantity;
+pub mod rollout;
 pub mod search;
 pub mod store;
 pub mod time;

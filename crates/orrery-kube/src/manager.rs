@@ -176,7 +176,36 @@ impl ClusterManager {
         &self,
         key: &ObjectKey,
     ) -> oneshot::Receiver<Result<serde_json::Value, String>> {
+        self.fetch(key, orrery_core::yaml::redact_secret)
+    }
+
+    /// Fetches the full object for comparing it with another cluster's: a
+    /// Secret's values are replaced by keyed fingerprints (see
+    /// [`orrery_core::compare::fingerprint_secret`]) before they leave this
+    /// call, so they can be compared but never shown.
+    pub fn fetch_for_compare(
+        &self,
+        key: &ObjectKey,
+    ) -> oneshot::Receiver<Result<serde_json::Value, String>> {
+        self.fetch(key, orrery_core::compare::fingerprint_secret)
+    }
+
+    fn fetch(
+        &self,
+        key: &ObjectKey,
+        secret: fn(&mut serde_json::Value),
+    ) -> oneshot::Receiver<Result<serde_json::Value, String>> {
         let (tx, rx) = oneshot::channel();
+        if self.is_synthetic(&key.cluster) {
+            let mut result = crate::synthetic::object_json(&self.shared.store, key);
+            if key.kind.meta().kind == "Secret"
+                && let Ok(v) = &mut result
+            {
+                secret(v);
+            }
+            let _ = tx.send(result);
+            return rx;
+        }
         let Some(session) = self.session(&key.cluster).cloned() else {
             let _ = tx.send(Err("unknown cluster".into()));
             return rx;
@@ -184,28 +213,83 @@ impl ClusterManager {
         let key = key.clone();
         self.runtime.spawn(async move {
             let result = async {
-                let client = session.client().ok_or("cluster is not connected")?;
-                let ar = builtin_resource(key.kind)
-                    .or_else(|| {
-                        let d = session.discovered();
-                        d.flux.get(&key.kind).or(d.custom.get(&key.kind)).cloned()
-                    })
-                    .ok_or("resource kind not served by this cluster")?;
-                let api: Api<DynamicObject> = match &key.namespace {
-                    Some(ns) => Api::namespaced_with(client, ns, &ar),
-                    None => Api::all_with(client, &ar),
-                };
+                let api = dynamic_api(&session, key.kind, key.namespace.as_deref())?;
                 let obj = api.get(&key.name).await.map_err(|e| e.to_string())?;
                 let mut v = serde_json::to_value(&obj).map_err(|e| e.to_string())?;
                 if key.kind.meta().kind == "Secret" {
-                    orrery_core::yaml::redact_secret(&mut v);
+                    secret(&mut v);
                 }
                 Ok::<_, String>(v)
             }
             .await;
-            let _ = tx.send(result.map_err(|e: String| e));
+            let _ = tx.send(result);
         });
         rx
+    }
+
+    /// Fetches a Deployment, StatefulSet or DaemonSet and what holds its
+    /// rollout history: the ReplicaSets or ControllerRevisions of its
+    /// namespace that match its selector (callers keep the ones it owns, see
+    /// [`orrery_core::rollout::revisions`]). Fetched on demand rather than
+    /// watched: revisions carry whole pod templates, which the store's
+    /// compact summaries leave out.
+    pub fn fetch_revisions(&self, key: &ObjectKey) -> oneshot::Receiver<Revisions> {
+        let (tx, rx) = oneshot::channel();
+        if self.is_synthetic(&key.cluster) {
+            let _ = tx.send(crate::synthetic::revisions_json(&self.shared.store, key));
+            return rx;
+        }
+        let Some(session) = self.session(&key.cluster).cloned() else {
+            let _ = tx.send(Err("unknown cluster".into()));
+            return rx;
+        };
+        let key = key.clone();
+        self.runtime.spawn(async move {
+            let result = async {
+                let ns = key.namespace.as_deref();
+                let owner = dynamic_api(&session, key.kind, ns)?
+                    .get(&key.name)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let owner = serde_json::to_value(&owner).map_err(|e| e.to_string())?;
+                let kind = orrery_core::rollout::revision_kind(key.kind)
+                    .ok_or("this kind has no rollout history")?;
+                let ar = kube::discovery::ApiResource::from_gvk_with_plural(
+                    &kube::api::GroupVersionKind::gvk("apps", "v1", kind),
+                    &format!("{}s", kind.to_lowercase()),
+                );
+                let client = session.client().ok_or("cluster is not connected")?;
+                let api: Api<DynamicObject> = match ns {
+                    Some(ns) => Api::namespaced_with(client, ns, &ar),
+                    None => Api::all_with(client, &ar),
+                };
+                let mut params = kube::api::ListParams::default();
+                if let Some(sel) = match_labels(&owner) {
+                    params = params.labels(&sel);
+                }
+                let list = api.list(&params).await.map_err(|e| e.to_string())?;
+                let items = list
+                    .items
+                    .iter()
+                    .map(|o| {
+                        let mut v = serde_json::to_value(o).map_err(|e| e.to_string())?;
+                        // Listed items carry no kind; the history needs it.
+                        if let Some(m) = v.as_object_mut() {
+                            m.insert("kind".into(), kind.into());
+                        }
+                        Ok(v)
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
+                Ok::<_, String>((owner, items))
+            }
+            .await;
+            let _ = tx.send(result);
+        });
+        rx
+    }
+
+    fn is_synthetic(&self, id: &ClusterId) -> bool {
+        self.synthetic.as_ref().is_some_and(|s| &s.id == id)
     }
 
     /// Starts streaming logs. Dropping the session stops the streams.
@@ -236,6 +320,38 @@ impl ClusterManager {
             })
             .collect()
     }
+}
+
+/// A workload and the ReplicaSets or ControllerRevisions next to it.
+pub type Revisions = Result<(serde_json::Value, Vec<serde_json::Value>), String>;
+
+/// An untyped API for `kind` in `namespace` (all namespaces when `None`).
+fn dynamic_api(
+    session: &ClusterSession,
+    kind: Kind,
+    namespace: Option<&str>,
+) -> Result<Api<DynamicObject>, String> {
+    let client = session.client().ok_or("cluster is not connected")?;
+    let ar = builtin_resource(kind)
+        .or_else(|| {
+            let d = session.discovered();
+            d.flux.get(&kind).or(d.custom.get(&kind)).cloned()
+        })
+        .ok_or("resource kind not served by this cluster")?;
+    Ok(match namespace {
+        Some(ns) => Api::namespaced_with(client, ns, &ar),
+        None => Api::all_with(client, &ar),
+    })
+}
+
+/// `spec.selector.matchLabels` as a label selector (`a=b,c=d`).
+fn match_labels(owner: &serde_json::Value) -> Option<String> {
+    let m = owner.pointer("/spec/selector/matchLabels")?.as_object()?;
+    let parts: Vec<String> = m
+        .iter()
+        .filter_map(|(k, v)| Some(format!("{k}={}", v.as_str()?)))
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(","))
 }
 
 impl Drop for ClusterManager {

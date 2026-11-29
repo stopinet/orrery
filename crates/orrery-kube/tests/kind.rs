@@ -271,6 +271,59 @@ fn yaml_fetch_redacts_secrets() {
 
 #[test]
 #[ignore]
+fn compare_fetch_fingerprints_secret_values() {
+    let m = manager();
+    let key = ObjectKey::new(dev(), Kind::Secret, Some("payments"), "payment-api-db");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let a = rt
+        .block_on(m.fetch_for_compare(&key))
+        .unwrap()
+        .expect("secret fetched");
+    let b = rt
+        .block_on(m.fetch_for_compare(&key))
+        .unwrap()
+        .expect("secret fetched");
+    let text = a.to_string();
+    assert!(!text.contains("not-a-real-password"));
+    assert!(
+        !text.contains("bm90LWEtcmVhbC1wYXNzd29yZA"),
+        "base64 value must not leak"
+    );
+    let c = orrery_core::compare::Comparison::new(Kind::Secret, &a, &b);
+    assert!(
+        c.identical(),
+        "the same Secret compares equal: {:?}",
+        c.secret_keys
+    );
+    assert!(c.diff.left.iter().all(|l| !l.contains("fingerprint")));
+}
+
+#[test]
+#[ignore]
+fn deployment_revisions_come_from_its_replica_sets() {
+    let m = manager();
+    let key = ObjectKey::new(dev(), Kind::Deployment, Some("payments"), "web");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (owner, items) = rt
+        .block_on(m.fetch_revisions(&key))
+        .unwrap()
+        .expect("revisions fetched");
+    let revs = orrery_core::rollout::revisions(&owner, &items);
+    assert!(!revs.is_empty());
+    assert!(revs.iter().all(|r| r.replica_set && r.number > 0));
+    assert_eq!(revs.iter().filter(|r| r.current).count(), 1);
+    assert!(revs[0].current, "the newest revision is current");
+    assert!(revs.windows(2).all(|w| w[0].number > w[1].number));
+}
+
+#[test]
+#[ignore]
 fn broken_contexts_report_offline_and_auth_expired() {
     // Reuse the dev cluster's server with a bad token, plus an unroutable server.
     let kc = kubeconfig::load();
