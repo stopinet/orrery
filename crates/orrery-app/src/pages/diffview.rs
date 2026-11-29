@@ -54,6 +54,14 @@ impl DiffView {
         &self.rows
     }
 
+    /// Keeps the runs opened in `old`, the view this one replaces after a
+    /// refetch, when the text is the same (see
+    /// [`orrery_core::compare::carry_expanded`]).
+    pub fn carry_from(&mut self, old: &DiffView) {
+        self.expanded = orrery_core::compare::carry_expanded(&old.diff, &old.expanded, &self.diff);
+        self.rebuild();
+    }
+
     /// Opens the collapsed run starting at old line `old`.
     pub fn expand(&mut self, old: usize) {
         self.expanded.insert(old);

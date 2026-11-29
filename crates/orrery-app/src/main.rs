@@ -3,6 +3,7 @@
 mod app;
 mod assets;
 mod nav;
+mod pace;
 mod pages;
 mod palette;
 mod rewatch;

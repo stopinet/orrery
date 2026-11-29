@@ -166,11 +166,11 @@ impl DetailPage {
                 &[Kind::Pod, Kind::ReplicaSet, Kind::Job],
             );
         }
-        // A Kustomization shows the status of everything it applied.
         // The Compare tab needs to know whether other clusters have it.
         if let Some(compare) = &self.compare {
             compare.read(cx).touch(cx);
         }
+        // A Kustomization shows the status of everything it applied.
         if let Some(o) = s.store.get(&self.key)
             && let ObjectData::Flux(f) = &o.data
             && let Some(inv) = &f.inventory

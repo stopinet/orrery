@@ -205,6 +205,9 @@ pub enum Change {
     },
     /// A container's command or args.
     Command { container: String },
+    /// The same containers in another order (init containers and the rest
+    /// each keep their own order).
+    ContainerOrder,
     /// Any other field of a container (`livenessProbe`, `ports`, ...).
     ContainerField { container: String, field: String },
     /// A pod template field outside the containers (`spec.volumes`,
@@ -236,7 +239,12 @@ impl Change {
                 parts.extend(added.iter().map(|n| format!("+{n}")));
                 parts.extend(changed.iter().map(|n| format!("~{n}")));
                 parts.extend(removed.iter().map(|n| format!("−{n}")));
-                format!("{container}: env {}", parts.join(" "))
+                if parts.is_empty() {
+                    // The same variables in another order.
+                    format!("{container}: env reordered")
+                } else {
+                    format!("{container}: env {}", parts.join(" "))
+                }
             }
             Change::Resources { container, fields } => {
                 let parts: Vec<String> = fields
@@ -253,6 +261,7 @@ impl Change {
             }
             Change::Command { container } => format!("{container}: command or args"),
             Change::ContainerField { container, field } => format!("{container}: {field}"),
+            Change::ContainerOrder => "containers reordered".into(),
             Change::Other(path) => path.clone(),
         }
     }
@@ -323,6 +332,16 @@ pub fn changes(old: &Value, new: &Value) -> Vec<Change> {
             .map(|(n, _)| n.clone())
             .filter(|n| !nc.iter().any(|(m, _)| m == n)),
     );
+    // The containers both have, in each one's order.
+    let common = |a: &[(String, Value)], b: &[(String, Value)]| -> Vec<String> {
+        a.iter()
+            .map(|(n, _)| n.clone())
+            .filter(|n| b.iter().any(|(m, _)| m == n))
+            .collect()
+    };
+    if common(&oc, &nc) != common(&nc, &oc) {
+        out.push(Change::ContainerOrder);
+    }
     for name in names {
         let (a, b) = (find(&oc, &name), find(&nc, &name));
         let image = |c: &Option<Value>| {
@@ -471,6 +490,30 @@ pub fn changes(old: &Value, new: &Value) -> Vec<Change> {
         }
     }
     out
+}
+
+/// A revision and what changed in it since the one before (`None` for the
+/// oldest kept).
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub revision: Revision,
+    pub changes: Option<Vec<Change>>,
+}
+
+/// [`revisions`] (newest first) with each one's [`changes`] against the next
+/// older one, worked out once.
+pub fn history(owner: &Value, items: &[Value]) -> Vec<Entry> {
+    let revs = revisions(owner, items);
+    let changes: Vec<Option<Vec<Change>>> = (0..revs.len())
+        .map(|i| {
+            revs.get(i + 1)
+                .map(|prev| changes(&prev.template, &revs[i].template))
+        })
+        .collect();
+    revs.into_iter()
+        .zip(changes)
+        .map(|(revision, changes)| Entry { revision, changes })
+        .collect()
 }
 
 /// The line diff of two revisions' templates.
@@ -645,6 +688,56 @@ mod tests {
         assert!(changes(&a, &a).is_empty());
         let removed: Vec<String> = changes(&b, &a).iter().map(Change::text).collect();
         assert_eq!(removed[0], "sidecar: removed");
+    }
+
+    #[test]
+    fn reordered_env_vars_and_containers_are_named_not_blank() {
+        let c = |name: &str, env: Value| json!({"name": name, "image": "x", "env": env});
+        let a = json!({"spec": {"containers": [
+            c("web", json!([{"name": "A", "value": "1"}, {"name": "B", "value": "2"}])),
+            c("sidecar", json!([]))
+        ]}});
+        let b = json!({"spec": {"containers": [
+            c("sidecar", json!([])),
+            c("web", json!([{"name": "B", "value": "2"}, {"name": "A", "value": "1"}]))
+        ]}});
+        let texts: Vec<String> = changes(&a, &b).iter().map(Change::text).collect();
+        assert_eq!(texts, vec!["containers reordered", "web: env reordered"]);
+        // An added container alone is not a reordering.
+        let added = json!({"spec": {"containers": [
+            c("web", json!([{"name": "A", "value": "1"}, {"name": "B", "value": "2"}])),
+            c("debug", json!([])),
+            c("sidecar", json!([]))
+        ]}});
+        let texts: Vec<String> = changes(&a, &added).iter().map(Change::text).collect();
+        assert_eq!(texts, vec!["debug: added (x)"]);
+    }
+
+    #[test]
+    fn history_pairs_each_revision_with_its_changes_since_the_one_before() {
+        let owner = json!({"metadata": {"uid": "d1"}});
+        let items = vec![
+            rs(
+                "web-a",
+                "1",
+                "d1",
+                template("web:1", json!([]), "128Mi"),
+                "2026-01-01T00:00:00Z",
+            ),
+            rs(
+                "web-b",
+                "2",
+                "d1",
+                template("web:2", json!([]), "128Mi"),
+                "2026-01-02T00:00:00Z",
+            ),
+        ];
+        let h = history(&owner, &items);
+        assert_eq!(h.len(), 2);
+        assert_eq!(h[0].revision.name, "web-b");
+        let texts: Vec<String> = h[0].changes.iter().flatten().map(Change::text).collect();
+        assert_eq!(texts, vec!["web: image web:1 → web:2"]);
+        assert!(h[1].changes.is_none(), "the oldest has nothing before it");
     }
 
     #[test]

@@ -4,41 +4,40 @@
 //! pod template. Read-only: there is no rollback.
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use orrery_core::rollout::{self, Revision};
+use orrery_core::rollout::{self, Entry};
 use orrery_core::time::{ago, now_unix};
 use orrery_core::view::Tone;
 use orrery_core::{Kind, ObjectKey};
 
 use crate::nav::Page;
+use crate::pace::{Pace, REFETCH_EVERY};
 use crate::pages::diffview::DiffView;
 use crate::state::{AppState, StoreTick};
 use crate::theme::*;
 use crate::widgets::*;
 
-/// The least time between two fetches while the workload keeps changing.
-const REFETCH_EVERY: Duration = Duration::from_secs(2);
 /// Diff rows shown under a revision before the rest is cut off.
 const MAX_DIFF_ROWS: usize = 400;
 
 pub struct RevisionsPanel {
     key: ObjectKey,
     state: Entity<AppState>,
-    revisions: Option<Result<Vec<Revision>, String>>,
+    /// Each revision with its changes, worked out once per fetch.
+    revisions: Option<Result<Arc<Vec<Entry>>, String>>,
     /// The workload's resource version the shown history was fetched at.
     fetched_rv: Option<String>,
     loading: bool,
-    last_fetch: Option<Instant>,
+    pace: Pace,
     /// Revisions whose template diff is open, by name.
     open: Vec<String>,
     /// Template diffs against the previous revision, by revision name.
     diffs: HashMap<String, DiffView>,
     _fetch: Option<Task<()>>,
-    _wake: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
@@ -52,11 +51,10 @@ impl RevisionsPanel {
             revisions: None,
             fetched_rv: None,
             loading: false,
-            last_fetch: None,
+            pace: Pace::new(REFETCH_EVERY),
             open: Vec::new(),
             diffs: HashMap::new(),
             _fetch: None,
-            _wake: None,
             _subs: subs,
         }
     }
@@ -73,39 +71,31 @@ impl RevisionsPanel {
         if self.loading || (rv == self.fetched_rv && self.revisions.is_some()) {
             return;
         }
-        if let Some(wait) = self
-            .last_fetch
-            .map(|t| REFETCH_EVERY.saturating_sub(t.elapsed()))
-            .filter(|w| !w.is_zero())
-        {
-            if self._wake.is_none() {
-                self._wake = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(wait).await;
-                    let _ = this.update(cx, |p, cx| {
-                        p._wake = None;
-                        cx.notify();
-                    });
-                }));
-            }
-            return;
+        if self.pace.start(cx, |p| &mut p.pace) {
+            self.fetch(rv, cx);
         }
-        self.fetch(rv, cx);
     }
 
     fn fetch(&mut self, rv: Option<String>, cx: &mut Context<Self>) {
         self.loading = true;
-        self.last_fetch = Some(Instant::now());
         let rx = self.state.read(cx).manager.fetch_revisions(&self.key);
         self._fetch = Some(cx.spawn(async move |this, cx| {
             let result = rx
                 .await
                 .unwrap_or_else(|_| Err("request cancelled".into()))
-                .map(|(owner, items)| rollout::revisions(&owner, &items));
+                .map(|(owner, items)| Arc::new(rollout::history(&owner, &items)));
             let _ = this.update(cx, |p, cx| {
                 p.loading = false;
                 p.fetched_rv = rv;
-                // Diffs are rebuilt from the new templates when shown.
-                p.diffs.clear();
+                // A diff stays (with the runs opened in it) while its two
+                // templates are unchanged: most refetches follow status
+                // writes. Others are rebuilt when shown.
+                match &result {
+                    Ok(entries) => p.diffs.retain(|name, view| {
+                        template_diff(entries, name).is_some_and(|d| view.diff.same_text(&d))
+                    }),
+                    Err(_) => p.diffs.clear(),
+                }
                 p.revisions = Some(result);
                 cx.notify();
             });
@@ -120,22 +110,20 @@ impl RevisionsPanel {
         }
     }
 
-    /// The template diff of revision `i` against revision `i + 1`.
-    fn diff_view(&mut self, i: usize, cx: &App) -> Option<&DiffView> {
-        let revs = self.revisions.as_ref()?.as_ref().ok()?;
-        let (rev, prev) = (revs.get(i)?, revs.get(i + 1)?);
-        if !self.diffs.contains_key(&rev.name) {
-            let diff = rollout::template_diff(&prev.template, &rev.template);
-            let view = DiffView::new(diff, cx);
-            self.diffs.insert(rev.name.clone(), view);
+    /// The template diff of revision `name` against the one before it.
+    fn diff_view(&mut self, name: &str, cx: &App) -> Option<&DiffView> {
+        let entries = self.revisions.as_ref()?.as_ref().ok()?;
+        if !self.diffs.contains_key(name) {
+            let view = DiffView::new(template_diff(entries, name)?, cx);
+            self.diffs.insert(name.to_string(), view);
         }
-        self.diffs.get(&rev.name)
+        self.diffs.get(name)
     }
 
-    fn render_diff(&mut self, i: usize, name: &str, cx: &mut Context<Self>) -> Div {
+    fn render_diff(&mut self, name: &str, cx: &mut Context<Self>) -> Div {
         let entity = cx.entity().downgrade();
         let name = name.to_string();
-        let Some(view) = self.diff_view(i, cx) else {
+        let Some(view) = self.diff_view(&name, cx) else {
             return div()
                 .text_size(px(12.))
                 .text_color(c(MUTED))
@@ -172,13 +160,15 @@ impl RevisionsPanel {
             .child(list)
     }
 
-    fn render_revision(&mut self, i: usize, cx: &mut Context<Self>) -> Option<Div> {
-        let revs = self.revisions.as_ref()?.as_ref().ok()?;
-        let rev = revs.get(i)?.clone();
-        let changes = revs
-            .get(i + 1)
-            .map(|prev| rollout::changes(&prev.template, &rev.template));
-        let prev_number = revs.get(i + 1).map(|p| p.number);
+    fn render_revision(
+        &mut self,
+        entries: &[Entry],
+        i: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let rev = &entries.get(i)?.revision;
+        let changes = &entries[i].changes;
+        let prev_number = entries.get(i + 1).map(|p| p.revision.number);
         let open = self.open.contains(&rev.name);
         let now = now_unix();
         let name_el: AnyElement = if rev.replica_set {
@@ -283,7 +273,7 @@ impl RevisionsPanel {
                     ),
             );
         }
-        match (&changes, prev_number) {
+        match (changes, prev_number) {
             (Some(changes), Some(prev)) => {
                 let mut list = v_flex().gap(px(2.));
                 if changes.is_empty() {
@@ -342,10 +332,20 @@ impl RevisionsPanel {
             .child(body);
         if open && changes.is_some() {
             let name = rev.name.clone();
-            row = row.child(self.render_diff(i, &name, cx));
+            row = row.child(self.render_diff(&name, cx));
         }
         Some(row)
     }
+}
+
+/// The template diff of revision `name` against the one before it.
+fn template_diff(entries: &[Entry], name: &str) -> Option<orrery_core::compare::TextDiff> {
+    let i = entries.iter().position(|e| e.revision.name == name)?;
+    let prev = &entries.get(i + 1)?.revision;
+    Some(rollout::template_diff(
+        &prev.template,
+        &entries[i].revision.template,
+    ))
 }
 
 impl Render for RevisionsPanel {
@@ -401,10 +401,12 @@ impl Render for RevisionsPanel {
             Some(Ok(revs)) if revs.is_empty() => {
                 col = col.child(caption(format!("No {source} yet.")));
             }
-            Some(Ok(revs)) => {
-                let n = revs.len();
-                for i in 0..n {
-                    if let Some(row) = self.render_revision(i, cx) {
+            Some(Ok(entries)) => {
+                // A cheap clone of the list, so rows can borrow it while the
+                // panel builds diffs.
+                let entries = entries.clone();
+                for i in 0..entries.len() {
+                    if let Some(row) = self.render_revision(&entries, i, cx) {
                         col = col.child(row);
                     }
                 }

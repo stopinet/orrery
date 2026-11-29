@@ -121,17 +121,19 @@ view across clusters.
   status, server-set metadata (`managedFields`, `resourceVersion`, `uid`,
   `creationTimestamp`, `generation`, owner reference uids), kubectl's
   last-applied annotation, Deployment revision annotations, pod template hashes,
-  volume binding annotations and allocated cluster IPs (one list,
-  `orrery_core::compare::NOISE`). An object the other cluster lacks reads
-  *Missing*, *Loading…*, *Not watched* or *Couldn't load* as elsewhere. Secrets
-  are compared key by key (same, differs, only in one cluster) by fingerprints
-  taken where they are fetched; their values are never shown.
+  volume binding annotations, a Service's cluster IPs and node ports (one list,
+  `orrery_core::compare::NOISE`). Both sides are fetched again when either
+  changes (at most every 2 s); runs you opened stay open while the text is the
+  same. An object the other cluster lacks reads *Missing*, *Loading…*, *Not
+  watched* or *Couldn't load* as elsewhere. A Secret's data is left out of the
+  YAML and compared key by key instead (same, differs, only in one cluster), by
+  fingerprints taken where it is fetched; its values are never shown.
 - **Rollout history**: Deployments, StatefulSets and DaemonSets have a *Revisions*
   tab listing their ReplicaSets (by the `deployment.kubernetes.io/revision`
   annotation, each linked) or ControllerRevisions, newest first: revision, age,
   images, ready replicas, `kubernetes.io/change-cause`, which one is current, and
   what changed since the one before (images, env vars, resources, command and
-  args, other container and pod template fields). *Show diff* opens the pod
+  args, container order, other container and pod template fields). *Show diff* opens the pod
   template diff, normalised as in Compare. Revisions are fetched when the tab
   opens and again when the workload changes (at most every 2 s), not watched:
   they carry whole pod templates. Read-only: there is no rollback.

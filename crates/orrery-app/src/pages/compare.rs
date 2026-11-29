@@ -12,6 +12,7 @@ use orrery_core::inventory::{EntryState, absent};
 use orrery_core::view::Tone;
 use orrery_core::{ClusterId, Kind, ObjectKey};
 
+use crate::pace::{Pace, REFETCH_EVERY};
 use crate::pages::diffview::{DiffView, ROW_H};
 use crate::state::{AppState, StoreTick};
 use crate::theme::*;
@@ -49,6 +50,8 @@ pub struct ComparePanel {
     picked: Option<ClusterId>,
     result: Option<(FetchKey, Result<Compared, String>)>,
     loading: Option<FetchKey>,
+    /// Refetches after either object changed, at most every two seconds.
+    pace: Pace,
     _fetch: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
@@ -66,6 +69,7 @@ impl ComparePanel {
             picked: None,
             result: None,
             loading: None,
+            pace: Pace::new(REFETCH_EVERY),
             _fetch: None,
             _subs: subs,
         };
@@ -119,7 +123,14 @@ impl ComparePanel {
                 let result = match (l, r) {
                     (Ok(l), Ok(r)) => {
                         let comparison = Comparison::new(kind, &l, &r);
-                        let view = DiffView::new(comparison.diff.clone(), cx);
+                        let mut view = DiffView::new(comparison.diff.clone(), cx);
+                        // Most refetches follow a status write and leave the
+                        // text alone: keep the runs the user opened.
+                        if let Some((k, Ok(old))) = &p.result
+                            && k.0 == other
+                        {
+                            view.carry_from(&old.view);
+                        }
                         Ok(Compared { comparison, view })
                     }
                     (Err(e), _) => Err(format!("{this_cluster}: {e}")),
@@ -307,8 +318,12 @@ impl Render for ComparePanel {
             right.resource_version.clone(),
         );
         let current = self.result.as_ref().filter(|(k, _)| k.0 == other);
-        if current.is_none_or(|(k, _)| k != &key) && self.loading.as_ref() != Some(&key) {
-            self.fetch(key, cx);
+        let stale = current.is_none_or(|(k, _)| k != &key);
+        if stale && self.loading.as_ref() != Some(&key) {
+            // A first fetch for this cluster goes at once; refetches are paced.
+            if current.is_none() || self.pace.start(cx, |p| &mut p.pace) {
+                self.fetch(key, cx);
+            }
         }
         let Some((_, result)) = self.result.as_ref().filter(|(k, _)| k.0 == other) else {
             return col.child(note(
@@ -353,7 +368,7 @@ impl Render for ComparePanel {
                 )
                 .child(div().flex_1())
                 .child(caption(
-                    "Status, server-set metadata and allocated addresses are ignored",
+                    "Status, server-set metadata and per-cluster IPs and node ports are ignored",
                 )),
         );
         if let Some(keys) = &cmp.secret_keys {

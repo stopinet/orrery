@@ -28,8 +28,14 @@ pub enum Noise {
     Annotation(&'static str),
     /// A label (on the object and on its pod template).
     Label(&'static str),
+    /// A field of every item of the array at this path, only in objects of
+    /// this kind.
+    KindEach(Kind, &'static [&'static str], &'static str),
     /// The `uid` of every owner reference.
     OwnerUids,
+    /// A Secret's `data` and `stringData`: compared key by key instead (see
+    /// [`secret_keys`]), so the YAML neither shows nor double-counts them.
+    SecretValues,
 }
 
 /// Everything [`normalize`] drops: per-cluster noise that says nothing about
@@ -64,8 +70,13 @@ pub const NOISE: &[Noise] = &[
     // Addresses and volumes allocated by each cluster.
     Noise::KindField(Kind::Service, &["spec", "clusterIP"]),
     Noise::KindField(Kind::Service, &["spec", "clusterIPs"]),
+    // Ports allocated per cluster for NodePort and LoadBalancer Services (an
+    // explicitly chosen node port is ignored as well).
+    Noise::KindEach(Kind::Service, &["spec", "ports"], "nodePort"),
+    Noise::KindField(Kind::Service, &["spec", "healthCheckNodePort"]),
     Noise::KindField(Kind::PersistentVolumeClaim, &["spec", "volumeName"]),
     Noise::KindField(Kind::Pod, &["spec", "nodeName"]),
+    Noise::SecretValues,
 ];
 
 /// Drops [`NOISE`] from `v`, an object of `kind` (`None` for a bare pod
@@ -77,6 +88,27 @@ pub fn normalize(kind: Option<Kind>, v: &mut Value) {
             Noise::Field(path) => remove_path(v, path),
             Noise::KindField(k, path) if Some(k) == kind => remove_path(v, path),
             Noise::KindField(..) => {}
+            Noise::KindEach(k, path, field) if Some(k) == kind => {
+                let mut cur = Some(&mut *v);
+                for p in path {
+                    cur = cur.and_then(|c| c.get_mut(*p));
+                }
+                if let Some(items) = cur.and_then(Value::as_array_mut) {
+                    for item in items.iter_mut().filter_map(Value::as_object_mut) {
+                        item.remove(field);
+                    }
+                }
+            }
+            Noise::KindEach(..) => {}
+            Noise::SecretValues => {
+                // Helm release Secrets too: anything served as a Secret.
+                if kind.is_some_and(|k| k.kind_name() == "Secret")
+                    && let Some(m) = v.as_object_mut()
+                {
+                    m.remove("data");
+                    m.remove("stringData");
+                }
+            }
             Noise::Metadata(field) => {
                 for meta in metadatas(v) {
                     meta.remove(field);
@@ -103,9 +135,6 @@ pub fn normalize(kind: Option<Kind>, v: &mut Value) {
                 }
             }
         }
-    }
-    if kind.is_some_and(|k| k.kind_name() == "Secret") {
-        redact_values(v);
     }
 }
 
@@ -159,19 +188,6 @@ fn remove_entry(meta: &mut serde_json::Map<String, Value>, field: &str, name: &s
     map.remove(name);
     if map.is_empty() {
         meta.remove(field);
-    }
-}
-
-/// What a Secret's value is replaced with in a compared YAML.
-pub const HIDDEN: &str = "(hidden)";
-
-fn redact_values(v: &mut Value) {
-    for field in ["data", "stringData"] {
-        if let Some(map) = v.get_mut(field).and_then(Value::as_object_mut) {
-            for val in map.values_mut() {
-                *val = Value::String(HIDDEN.into());
-            }
-        }
     }
 }
 
@@ -290,6 +306,28 @@ impl TextDiff {
             Edit::Equal(i, _) | Edit::Delete(i) => &self.left[i],
             Edit::Insert(j) => &self.right[j],
         }
+    }
+
+    /// Whether both sides read the same as `other`'s (so its edits and
+    /// collapsed rows are the same too).
+    pub fn same_text(&self, other: &TextDiff) -> bool {
+        self.left == other.left && self.right == other.right
+    }
+}
+
+/// The collapsed runs to keep open in `new` after a refetch: the ones open
+/// in `old` when the text did not change (a status write fetches again but
+/// leaves the normalised YAML alone), none otherwise, since the run starts
+/// (old line numbers) may now point elsewhere.
+pub fn carry_expanded(
+    old: &TextDiff,
+    expanded: &std::collections::HashSet<usize>,
+    new: &TextDiff,
+) -> std::collections::HashSet<usize> {
+    if old.same_text(new) {
+        expanded.clone()
+    } else {
+        Default::default()
     }
 }
 
@@ -434,6 +472,50 @@ mod tests {
     }
 
     #[test]
+    fn services_ignore_node_ports_each_cluster_allocates() {
+        let svc = |node_port: u32, health: u32, ip: &str| {
+            json!({"kind": "Service", "spec": {
+                "type": "LoadBalancer",
+                "clusterIP": ip,
+                "healthCheckNodePort": health,
+                "ports": [{"port": 80, "nodePort": node_port}, {"port": 443, "nodePort": node_port + 1}]
+            }})
+        };
+        let c = Comparison::new(
+            Kind::Service,
+            &svc(30080, 31000, "10.0.0.1"),
+            &svc(32111, 30555, "10.9.9.9"),
+        );
+        assert!(c.identical(), "{:?}", c.diff.left);
+        let mut v = svc(30080, 31000, "10.0.0.1");
+        normalize(Some(Kind::Service), &mut v);
+        assert_eq!(
+            v,
+            json!({"kind": "Service", "spec": {"type": "LoadBalancer", "ports": [{"port": 80}, {"port": 443}]}})
+        );
+        // Only Services: another kind's `ports` keep their fields.
+        let mut pod = json!({"spec": {"ports": [{"nodePort": 1}]}});
+        normalize(Some(Kind::Pod), &mut pod);
+        assert_eq!(pod["spec"]["ports"][0]["nodePort"], 1);
+    }
+
+    #[test]
+    fn expanded_runs_survive_a_refetch_only_while_the_text_is_unchanged() {
+        let a = deployment("web:1", 2, "17");
+        let b = deployment("web:2", 2, "18");
+        let first = Comparison::new(Kind::Deployment, &a, &b).diff;
+        let open: std::collections::HashSet<usize> = [0, 12].into_iter().collect();
+        // A status write: new resource versions, same normalised text.
+        let mut b2 = deployment("web:2", 2, "19");
+        b2["status"]["replicas"] = json!(7);
+        let again = Comparison::new(Kind::Deployment, &a, &b2).diff;
+        assert_eq!(carry_expanded(&first, &open, &again), open);
+        // A real change: run starts may have moved.
+        let changed = Comparison::new(Kind::Deployment, &a, &deployment("web:3", 4, "20")).diff;
+        assert!(carry_expanded(&first, &open, &changed).is_empty());
+    }
+
+    #[test]
     fn a_cronjobs_pod_template_metadata_is_normalised_too() {
         let mut v = json!({"spec": {"jobTemplate": {"spec": {"template": {
             "metadata": {"creationTimestamp": null, "labels": {"controller-revision-hash": "x"}}
@@ -516,14 +598,15 @@ mod tests {
                 ][..]
             )
         );
-        // One changed line: dev-only replaced by prod-only.
-        assert_eq!(c.summary(), "1 change · 3 Secret keys differ");
-        // The YAML shows which keys exist, never values or fingerprints.
+        // Each key counts once: in the table, not again as a YAML change.
+        assert_eq!(c.summary(), "3 Secret keys differ");
+        // The YAML never shows values or fingerprints.
         for line in c.diff.left.iter().chain(&c.diff.right) {
             assert!(!line.contains(FINGERPRINT), "{line}");
             assert!(!line.contains("last-applied"), "{line}");
         }
-        assert!(c.diff.left.contains(&"  password: (hidden)".to_string()));
+        // Keys are in the table only; the YAML has no data at all.
+        assert!(c.diff.left.iter().all(|l| !l.contains("password")));
     }
 
     #[test]

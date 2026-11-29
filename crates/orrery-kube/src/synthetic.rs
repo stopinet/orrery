@@ -464,7 +464,14 @@ pub fn object_json(store: &Store, key: &ObjectKey) -> Result<serde_json::Value, 
         v["metadata"]["ownerReferences"] = o
             .owners
             .iter()
-            .map(|r| json!({"apiVersion": "apps/v1", "kind": r.kind, "name": r.name, "uid": r.uid, "controller": r.controller}))
+            .map(|r| {
+                let api_version = if r.group.is_empty() {
+                    "v1".to_string()
+                } else {
+                    format!("{}/v1", r.group)
+                };
+                json!({"apiVersion": api_version, "kind": r.kind, "name": r.name, "uid": r.uid, "controller": r.controller})
+            })
             .collect();
     }
     match &o.data {

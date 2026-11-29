@@ -64,37 +64,47 @@ pub fn ago(ts: Option<i64>, now: i64) -> String {
 /// An RFC 3339 timestamp as Kubernetes writes them (`2026-03-01T12:30:00Z`,
 /// optionally with fractional seconds or an offset) to unix seconds.
 pub fn parse_rfc3339(t: &str) -> Option<i64> {
+    // Bytes throughout: slicing the `str` could split a multi-byte character.
     let b = t.as_bytes();
-    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') {
+    let num = |r: std::ops::Range<usize>| -> Option<i64> {
+        let digits = b.get(r)?;
+        digits.iter().try_fold(0i64, |n, c| {
+            c.is_ascii_digit().then(|| n * 10 + i64::from(c - b'0'))
+        })
+    };
+    let at = |i: usize| b.get(i).copied();
+    if at(4) != Some(b'-')
+        || at(7) != Some(b'-')
+        || !matches!(at(10), Some(b'T' | b't' | b' '))
+        || at(13) != Some(b':')
+        || at(16) != Some(b':')
+    {
         return None;
     }
-    let num = |r: std::ops::Range<usize>| -> Option<i64> {
-        let s = t.get(r)?;
-        s.bytes()
-            .all(|c| c.is_ascii_digit())
-            .then(|| s.parse().ok())
-            .flatten()
-    };
     let (y, mo, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
     let (h, mi, sec) = (num(11..13)?, num(14..16)?, num(17..19)?);
-    if b[13] != b':' || b[16] != b':' || !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
+    // A leap second (`:60`) is accepted and counts as the next second.
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h >= 24 || mi >= 60 || sec > 60 {
         return None;
     }
-    let mut rest = &t[19..];
-    if let Some(frac) = rest.strip_prefix('.') {
-        let digits = frac.bytes().take_while(u8::is_ascii_digit).count();
+    let mut rest = &b[19..];
+    if let Some(frac) = rest.strip_prefix(b".") {
+        let digits = frac.iter().take_while(|c| c.is_ascii_digit()).count();
         rest = &frac[digits..];
     }
     let offset = match rest {
-        "Z" | "z" => 0,
-        _ if rest.len() == 6 && matches!(&rest[3..4], ":") => {
-            let sign = match &rest[..1] {
-                "+" => 1,
-                "-" => -1,
-                _ => return None,
+        b"Z" | b"z" => 0,
+        [sign @ (b'+' | b'-'), _, _, b':', _, _] => {
+            let digits = |r: std::ops::Range<usize>| -> Option<i64> {
+                rest[r].iter().try_fold(0i64, |n, c| {
+                    c.is_ascii_digit().then(|| n * 10 + i64::from(c - b'0'))
+                })
             };
-            let oh: i64 = rest[1..3].parse().ok()?;
-            let om: i64 = rest[4..6].parse().ok()?;
+            let (oh, om) = (digits(1..3)?, digits(4..6)?);
+            if oh >= 24 || om >= 60 {
+                return None;
+            }
+            let sign = if *sign == b'+' { 1 } else { -1 };
             sign * (oh * 3600 + om * 60)
         }
         _ => return None,
@@ -137,5 +147,26 @@ mod tests {
         assert_eq!(parse_rfc3339("2024-02-29"), None);
         assert_eq!(parse_rfc3339("2024-13-01T00:00:00Z"), None);
         assert_eq!(parse_rfc3339("not a timestamp at all"), None);
+    }
+
+    #[test]
+    fn malformed_timestamps_are_rejected_without_panicking() {
+        // Multi-byte characters where digits or separators belong.
+        assert_eq!(parse_rfc3339("2024-01-01T00:00:00+0é00"), None);
+        assert_eq!(parse_rfc3339("2024-01-01T00:00:00+é:00"), None);
+        assert_eq!(parse_rfc3339("2024-01-01T00:00:00éZ"), None);
+        assert_eq!(parse_rfc3339("2024-01-01T0é:00:00Z"), None);
+        assert_eq!(parse_rfc3339("éééééééééééééééééééé"), None);
+        assert_eq!(parse_rfc3339("2024-01-01T00:00:00.12é"), None);
+        // Out of range clock fields and offsets.
+        assert_eq!(parse_rfc3339("2024-01-01T99:00:00Z"), None);
+        assert_eq!(parse_rfc3339("2024-01-01T24:00:00Z"), None);
+        assert_eq!(parse_rfc3339("2024-01-01T00:75:00Z"), None);
+        assert_eq!(parse_rfc3339("2024-01-01T00:00:61Z"), None);
+        assert_eq!(parse_rfc3339("2024-01-01T00:00:00+24:00"), None);
+        assert_eq!(parse_rfc3339("2024-01-01T00:00:00+01:60"), None);
+        // The edges that are valid.
+        assert_eq!(parse_rfc3339("1970-01-01T23:59:60Z"), Some(86400));
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00-23:59"), Some(86340));
     }
 }
