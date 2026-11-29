@@ -1,27 +1,37 @@
 //! The log file: the same events as stderr, without colour, in the platform's log
-//! folder, so they survive when there is no terminal (a macOS app bundle, a Windows
-//! release build).
+//! folder, so they survive when there is no terminal (a macOS app bundle, or a
+//! launch from a desktop shortcut).
 //!
 //! Size is bounded: a file is rolled over at [`MAX_FILE_BYTES`] and [`KEEP`] older
-//! files are kept, so the folder never holds more than `MAX_FILE_BYTES * (KEEP + 1)`.
-//! Each launch starts a new file and keeps the previous launch's as `orrery.log.1`,
-//! which is the one wanted after a crash. One event is cut at [`MAX_EVENT_BYTES`] so
-//! a single huge error body cannot push out everything before it.
+//! files are kept, so one running copy never holds more than
+//! `MAX_FILE_BYTES * (KEEP + 1)`. Each launch starts a new file and keeps the
+//! previous launches' as `orrery.log.1` (newest) and up, the one wanted after a
+//! crash. One event is cut at [`MAX_EVENT_BYTES`] so a single huge error body
+//! cannot push out everything before it.
+//!
+//! A copy of Orrery holds a lock on its set of files for as long as it runs. A
+//! second copy started meanwhile uses `orrery-2.log` and its own older files, a
+//! third `orrery-3.log`; more than [`SLOTS`] at once log to stderr only. So no copy
+//! rolls over or deletes a file another one is writing.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use tracing_subscriber::fmt::MakeWriter;
 
-pub const FILE_NAME: &str = "orrery.log";
+/// Copies of Orrery that can each have their own files at the same time.
+pub const SLOTS: usize = 3;
 /// A file is rolled over before it would grow past this.
-pub const MAX_FILE_BYTES: u64 = 5 * 1024 * 1024;
-/// Older files kept next to the current one (`orrery.log.1` is the newest).
-pub const KEEP: usize = 3;
+pub const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Older files kept next to the current one (`.1` is the newest).
+pub const KEEP: usize = 5;
 /// One event longer than this is cut, keeping its start.
 pub const MAX_EVENT_BYTES: usize = 16 * 1024;
+/// After a failed write, how long to wait before opening the file again.
+const RETRY_AFTER: Duration = Duration::from_secs(30);
 const CUT: &[u8] = "…\n".as_bytes();
 
 /// Where the log folder is on this platform, or `None` without a home directory.
@@ -49,43 +59,77 @@ fn dir_for(os: &str, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option
 }
 
 /// A size-capped, rolling log file. Writing never fails the caller: if the file
-/// cannot be written (disk full, folder removed) logging to it stops quietly and
-/// stderr keeps working.
+/// cannot be written (disk full, folder removed, a rename refused) file logging
+/// pauses, says so once on stderr, and tries again after [`RETRY_AFTER`].
 pub struct RollingFile {
     dir: PathBuf,
+    /// `orrery`, or `orrery-N` for a later slot.
+    stem: String,
     max_bytes: u64,
+    retry_after: Duration,
+    /// Held for the copy's lifetime; dropping it frees the slot.
+    _lock: File,
     state: Mutex<State>,
 }
 
 struct State {
     file: Option<File>,
     len: u64,
+    /// When to try opening the file again after a failure.
+    retry_at: Option<Instant>,
+    /// Whether the current failure was already reported on stderr.
+    reported: bool,
 }
 
 impl RollingFile {
-    /// Opens a new log file in `dir`, creating the folder and rolling over the
-    /// previous launch's file.
+    /// Opens a new log file in `dir` in the first free slot, creating the folder
+    /// and rolling over that slot's previous file.
     pub fn open(dir: &Path) -> io::Result<Self> {
-        Self::with_limit(dir, MAX_FILE_BYTES)
+        Self::with_limits(dir, MAX_FILE_BYTES, RETRY_AFTER)
     }
 
-    fn with_limit(dir: &Path, max_bytes: u64) -> io::Result<Self> {
-        fs::create_dir_all(dir)?;
-        let this = Self {
-            dir: dir.to_path_buf(),
-            max_bytes,
-            state: Mutex::new(State { file: None, len: 0 }),
-        };
-        let current = this.path(0);
-        if fs::metadata(&current).is_ok_and(|m| m.len() > 0) {
-            this.shift()?;
+    fn with_limits(dir: &Path, max_bytes: u64, retry_after: Duration) -> io::Result<Self> {
+        create_dir(dir)?;
+        for slot in 1..=SLOTS {
+            let stem = match slot {
+                1 => "orrery".to_string(),
+                n => format!("orrery-{n}"),
+            };
+            let lock = OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(dir.join(format!("{stem}.lock")))?;
+            match lock.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => continue,
+                Err(TryLockError::Error(e)) => return Err(e),
+            }
+            let this = Self {
+                dir: dir.to_path_buf(),
+                stem,
+                max_bytes,
+                retry_after,
+                _lock: lock,
+                state: Mutex::new(State {
+                    file: None,
+                    len: 0,
+                    retry_at: None,
+                    reported: false,
+                }),
+            };
+            let current = this.path(0);
+            // A launch that wrote nothing (RUST_LOG=off) does not push one out.
+            if fs::metadata(&current).is_ok_and(|m| m.len() > 0) {
+                this.shift()?;
+            }
+            let file = open_file(&current, true)?;
+            this.state.lock().unwrap().file = Some(file);
+            return Ok(this);
         }
-        let file = create(&current)?;
-        *this.state.lock().unwrap() = State {
-            file: Some(file),
-            len: 0,
-        };
-        Ok(this)
+        Err(io::Error::other(format!(
+            "{SLOTS} other copies of Orrery are logging there"
+        )))
     }
 
     /// The file being written.
@@ -93,12 +137,12 @@ impl RollingFile {
         self.path(0)
     }
 
-    /// `orrery.log` for 0, `orrery.log.N` for N.
+    /// `orrery.log` for 0, `orrery.log.N` for N (with this slot's stem).
     fn path(&self, n: usize) -> PathBuf {
         if n == 0 {
-            self.dir.join(FILE_NAME)
+            self.dir.join(format!("{}.log", self.stem))
         } else {
-            self.dir.join(format!("{FILE_NAME}.{n}"))
+            self.dir.join(format!("{}.log.{n}", self.stem))
         }
     }
 
@@ -118,25 +162,52 @@ impl RollingFile {
         Ok(())
     }
 
+    /// Stops writing until [`Self::retry_after`] has passed, saying why once.
+    fn pause(&self, st: &mut State, err: &io::Error) {
+        st.file = None;
+        st.retry_at = Some(Instant::now() + self.retry_after);
+        if !st.reported {
+            st.reported = true;
+            // Not through tracing: this runs inside its writer.
+            eprintln!(
+                "orrery: cannot write the log file {}: {err}; trying again every {} s",
+                self.path(0).display(),
+                self.retry_after.as_secs()
+            );
+        }
+    }
+
     fn write_event(&self, buf: &[u8]) {
         // A panic while the lock was held must not stop logging.
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.file.is_none() {
-            return;
+            if st.retry_at.is_none_or(|t| Instant::now() < t) {
+                return;
+            }
+            // Append to whatever is there: a failed roll-over may have left the
+            // current file in place, and its size still counts.
+            let reopened = create_dir(&self.dir).and_then(|()| open_file(&self.path(0), false));
+            match reopened.and_then(|f| Ok((f.metadata()?.len(), f))) {
+                Ok((len, f)) => {
+                    st.file = Some(f);
+                    st.len = len;
+                    st.retry_at = None;
+                    st.reported = false;
+                }
+                Err(e) => return self.pause(&mut st, &e),
+            }
         }
         let (body, cut) = clip(buf);
         let n = (body.len() + if cut { CUT.len() } else { 0 }) as u64;
         if st.len > 0 && st.len + n > self.max_bytes {
             // Close before renaming: Windows cannot rename an open file.
             st.file = None;
-            match self.shift().and_then(|()| create(&self.path(0))) {
+            match self.shift().and_then(|()| open_file(&self.path(0), true)) {
                 Ok(f) => {
-                    *st = State {
-                        file: Some(f),
-                        len: 0,
-                    }
+                    st.file = Some(f);
+                    st.len = 0;
                 }
-                Err(_) => return,
+                Err(e) => return self.pause(&mut st, &e),
             }
         }
         let Some(file) = st.file.as_mut() else { return };
@@ -145,7 +216,7 @@ impl RollingFile {
             .and_then(|()| if cut { file.write_all(CUT) } else { Ok(()) });
         match written {
             Ok(()) => st.len += n,
-            Err(_) => st.file = None,
+            Err(e) => self.pause(&mut st, &e),
         }
     }
 }
@@ -164,16 +235,36 @@ fn clip(buf: &[u8]) -> (&[u8], bool) {
     (&buf[..end], true)
 }
 
-fn create(path: &Path) -> io::Result<File> {
-    let mut o = OpenOptions::new();
-    o.create(true).write(true).truncate(true);
+/// Creates the log folder, private to the user on Unix.
+fn create_dir(dir: &Path) -> io::Result<()> {
+    let mut b = fs::DirBuilder::new();
+    b.recursive(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Cluster names and errors are nobody else's business.
-        o.mode(0o600);
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
     }
-    o.open(path)
+    b.create(dir)
+}
+
+/// Opens a log file, emptied (`fresh`) or for appending, readable only by the
+/// user on Unix: cluster names and errors are nobody else's business. The mode is
+/// set on an existing file too, which `create` alone would leave as it was.
+fn open_file(path: &Path, fresh: bool) -> io::Result<File> {
+    let mut o = OpenOptions::new();
+    o.create(true);
+    if fresh {
+        o.write(true).truncate(true);
+    } else {
+        o.append(true);
+    }
+    let f = o.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(f)
 }
 
 /// What the fmt layer writes one event through.
@@ -278,23 +369,24 @@ mod tests {
         assert_eq!(dir_for("linux", env(&[])), None);
     }
 
+    fn names(dir: &Path) -> Vec<String> {
+        files(dir).into_iter().map(|(n, _)| n).collect()
+    }
+
     #[test]
     fn the_folder_stays_under_its_cap_and_keeps_the_newest_lines() {
         let dir = temp_dir("cap");
-        let f = RollingFile::with_limit(&dir, 1000).unwrap();
-        let line = [b'x'; 99];
+        let f = RollingFile::with_limits(&dir, 1000, RETRY_AFTER).unwrap();
         for i in 0..200u32 {
-            let mut l = format!("{i:05} ").into_bytes();
-            l.extend_from_slice(&line[..93]);
-            l.push(b'\n'); // 100 bytes
-            f.make_writer().write_all(&l).unwrap();
+            // 100 bytes each.
+            let l = format!("{i:05} {}\n", "x".repeat(93));
+            f.make_writer().write_all(l.as_bytes()).unwrap();
         }
+        let mut want = vec!["orrery.lock".to_string(), "orrery.log".into()];
+        want.extend((1..=KEEP).map(|n| format!("orrery.log.{n}")));
+        want.sort();
+        assert_eq!(names(&dir), want);
         let fs_ = files(&dir);
-        let names: Vec<_> = fs_.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(
-            names,
-            ["orrery.log", "orrery.log.1", "orrery.log.2", "orrery.log.3"]
-        );
         assert!(fs_.iter().all(|(_, len)| *len <= 1000), "{fs_:?}");
         // Whole events only: 10 per file, the newest in the current file.
         let current = fs::read_to_string(f.current()).unwrap();
@@ -308,32 +400,53 @@ mod tests {
     #[test]
     fn each_launch_starts_a_new_file_and_keeps_the_last_ones() {
         let dir = temp_dir("launch");
-        for run in 0..6 {
+        let runs = KEEP + 3;
+        for run in 0..runs {
             let f = RollingFile::open(&dir).unwrap();
-            f.make_writer()
-                .write_all(format!("run {run}\n").as_bytes())
-                .unwrap();
+            let line = format!("run {run}\n");
+            f.make_writer().write_all(line.as_bytes()).unwrap();
         }
+        let read = |n: &str| fs::read_to_string(dir.join(n)).unwrap();
+        assert_eq!(read("orrery.log"), format!("run {}\n", runs - 1));
+        assert_eq!(read("orrery.log.1"), format!("run {}\n", runs - 2));
         assert_eq!(
-            fs::read_to_string(dir.join("orrery.log")).unwrap(),
-            "run 5\n"
+            read(&format!("orrery.log.{KEEP}")),
+            format!("run {}\n", runs - 1 - KEEP)
         );
-        assert_eq!(
-            fs::read_to_string(dir.join("orrery.log.1")).unwrap(),
-            "run 4\n"
-        );
-        assert_eq!(
-            fs::read_to_string(dir.join("orrery.log.3")).unwrap(),
-            "run 2\n"
-        );
-        assert!(!dir.join("orrery.log.4").exists());
+        assert!(!dir.join(format!("orrery.log.{}", KEEP + 1)).exists());
         // A launch that logged nothing does not push out a useful file.
         drop(RollingFile::open(&dir).unwrap());
         drop(RollingFile::open(&dir).unwrap());
+        assert_eq!(read("orrery.log.1"), format!("run {}\n", runs - 1));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn copies_running_at_once_each_get_their_own_files() {
+        let dir = temp_dir("slots");
+        let a = RollingFile::open(&dir).unwrap();
+        a.make_writer().write_all(b"a\n").unwrap();
+        // While A runs, B must neither move nor delete A's file.
+        let b = RollingFile::open(&dir).unwrap();
+        let c = RollingFile::open(&dir).unwrap();
+        assert_eq!(b.current(), dir.join("orrery-2.log"));
+        assert_eq!(c.current(), dir.join("orrery-3.log"));
+        let err = RollingFile::open(&dir).err().expect("every slot is taken");
+        assert!(err.to_string().contains("other copies"), "{err}");
+        a.make_writer().write_all(b"still a\n").unwrap();
+        b.make_writer().write_all(b"b\n").unwrap();
+        assert_eq!(fs::read_to_string(a.current()).unwrap(), "a\nstill a\n");
+        assert_eq!(fs::read_to_string(b.current()).unwrap(), "b\n");
+        assert!(!dir.join("orrery.log.1").exists());
+        // When A exits its slot is free again, and the next launch rolls A's over.
+        drop(a);
+        let d = RollingFile::open(&dir).unwrap();
+        assert_eq!(d.current(), dir.join("orrery.log"));
         assert_eq!(
             fs::read_to_string(dir.join("orrery.log.1")).unwrap(),
-            "run 5\n"
+            "a\nstill a\n"
         );
+        drop((b, c, d));
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -356,15 +469,40 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    // Removing a folder with an open file in it is Unix-only.
+    #[cfg(unix)]
     #[test]
-    fn a_vanished_folder_stops_file_logging_without_failing() {
+    fn file_logging_pauses_on_failure_and_comes_back() {
         let dir = temp_dir("gone");
-        let f = RollingFile::with_limit(&dir, 10).unwrap();
+        let f = RollingFile::with_limits(&dir, 10, Duration::ZERO).unwrap();
         f.make_writer().write_all(b"0123456789\n").unwrap();
         fs::remove_dir_all(&dir).unwrap();
         // Rolling over needs the folder: the write is dropped, not an error.
-        assert!(f.make_writer().write_all(b"more\n").is_ok());
+        assert!(f.make_writer().write_all(b"lost\n").is_ok());
         assert!(f.state.lock().unwrap().file.is_none());
-        assert!(f.make_writer().write_all(b"more\n").is_ok());
+        // The next event tries again, recreating the folder.
+        f.make_writer().write_all(b"back\n").unwrap();
+        assert_eq!(fs::read_to_string(f.current()).unwrap(), "back\n");
+        assert!(!f.state.lock().unwrap().reported);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_files_and_their_folder_are_private_even_if_they_existed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("mode");
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        // An empty file left world-readable is reused, not rolled over.
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("orrery.log"), "").unwrap();
+        fs::set_permissions(dir.join("orrery.log"), fs::Permissions::from_mode(0o644)).unwrap();
+        let f = RollingFile::open(&dir).unwrap();
+        assert_eq!(mode(&f.current()), 0o600);
+        let sub = dir.join("new");
+        let g = RollingFile::open(&sub).unwrap();
+        assert_eq!(mode(&sub), 0o700);
+        assert_eq!(mode(&g.current()), 0o600);
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

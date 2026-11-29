@@ -1,8 +1,5 @@
 //! Orrery: a native, multi-cluster Kubernetes desktop client.
 
-// Release builds on Windows open no console window; logs go to the log file.
-#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-
 mod app;
 mod assets;
 mod logfile;
@@ -73,6 +70,9 @@ fn main() {
 /// Logs to stderr and, when the platform's log folder can be written, to a
 /// size-capped file there (see [`logfile`]). Panics are logged too, so a crash
 /// leaves its message in the file.
+/// Panics logged by the hook, kept out of stderr where Rust prints them anyway.
+const PANIC_TARGET: &str = "orrery::panic";
+
 fn init_logging() {
     use tracing_subscriber::prelude::*;
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -87,7 +87,14 @@ fn init_logging() {
     let path = file.as_ref().map(|f| f.current());
     tracing_subscriber::registry()
         .with(filter)
-        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        // The default panic hook already prints panics to stderr.
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_filter(tracing_subscriber::filter::filter_fn(|m| {
+                    m.target() != PANIC_TARGET
+                })),
+        )
         .with(file.map(|f| {
             tracing_subscriber::fmt::layer()
                 .with_ansi(false)
@@ -115,6 +122,7 @@ fn init_logging() {
             .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
             .unwrap_or("(no message)");
         tracing::error!(
+            target: PANIC_TARGET,
             at,
             thread = std::thread::current().name().unwrap_or("?"),
             "panic: {msg}"
