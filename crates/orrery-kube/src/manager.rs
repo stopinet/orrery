@@ -35,10 +35,12 @@ pub struct ClusterManager {
 }
 
 /// One question to the cluster: may the user `verb` `resource` of `group`
-/// in `namespace`?
+/// in `namespace`? Asked per connection (`generation`): the account can be
+/// another one after any reconnect, a sign-in or a refreshed credential.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct AccessQuestion {
     cluster: ClusterId,
+    generation: u64,
     group: String,
     resource: String,
     namespace: Option<String>,
@@ -49,13 +51,14 @@ struct AccessQuestion {
 enum Answer {
     Allowed,
     Denied(String),
-    /// The question itself failed; the action will tell.
+    /// The question itself failed; asked again after [`ACCESS_TIMEOUT`], and
+    /// until then the action itself will tell.
     Unknown,
 }
 
 /// Answers are kept for [`ACCESS_TTL`] (roles change rarely, and a refusal
-/// still reports itself), and asked again after that or once a cluster
-/// reconnects or signs in again.
+/// still reports itself) and asked again after that; a new connection asks
+/// anew (see [`AccessQuestion`]).
 #[derive(Default)]
 struct AccessCache {
     entries: HashMap<AccessQuestion, Entry>,
@@ -78,10 +81,13 @@ impl AccessCache {
     /// (again). Records that asking started when it says to ask.
     fn lookup(&mut self, q: &AccessQuestion, now: Instant) -> (Option<Answer>, bool) {
         let entry = self.entries.entry(q.clone()).or_default();
-        let fresh = entry
-            .answer
-            .as_ref()
-            .is_some_and(|(at, _)| now.duration_since(*at) < ACCESS_TTL);
+        let fresh = entry.answer.as_ref().is_some_and(|(at, answer)| {
+            let keep = match answer {
+                Answer::Unknown => ACCESS_TIMEOUT,
+                _ => ACCESS_TTL,
+            };
+            now.duration_since(*at) < keep
+        });
         let asking = entry
             .asking
             .is_some_and(|at| now.duration_since(at) < ACCESS_TIMEOUT);
@@ -92,7 +98,11 @@ impl AccessCache {
         (entry.answer.as_ref().map(|(_, a)| a.clone()), ask)
     }
 
+    /// Records the answer to `q`; questions of the cluster's older
+    /// connections are dropped.
     fn answer(&mut self, q: AccessQuestion, answer: Answer, now: Instant) {
+        self.entries
+            .retain(|k, _| k.cluster != q.cluster || k.generation >= q.generation);
         self.entries.insert(
             q,
             Entry {
@@ -100,10 +110,6 @@ impl AccessCache {
                 asking: None,
             },
         );
-    }
-
-    fn forget(&mut self, cluster: &ClusterId) {
-        self.entries.retain(|q, _| &q.cluster != cluster);
     }
 }
 
@@ -226,14 +232,12 @@ impl ClusterManager {
     }
 
     pub fn retry(&self, id: &ClusterId) {
-        self.access.lock().unwrap().forget(id);
         if let Some(s) = self.session(id) {
             s.retry();
         }
     }
 
     pub fn sign_in(&self, id: &ClusterId) {
-        self.access.lock().unwrap().forget(id);
         if let Some(s) = self.session(id) {
             s.sign_in();
         }
@@ -415,29 +419,42 @@ impl ClusterManager {
         if self.is_synthetic(&key.cluster) {
             return None;
         }
-        let session = self.session(&key.cluster)?;
+        let session = self.session(&key.cluster)?.clone();
         if !session.info().state.is_usable() {
             return None;
         }
-        let ar = resource(session, key.kind)?;
+        // The generation before the client: a client of a newer connection
+        // than the question says is harmless, an older one is not.
+        let generation = session.generation();
+        let client = session.client()?;
+        let ar = resource(&session, key.kind)?;
         let q = AccessQuestion {
             cluster: key.cluster.clone(),
+            generation,
             group: ar.group.clone(),
             resource: ar.plural.clone(),
             namespace: key.namespace.as_deref().map(str::to_string),
             verb: action.verb(),
         };
         let (shown, ask) = self.access.lock().unwrap().lookup(&q, Instant::now());
-        if ask && let Some(client) = session.client() {
+        if ask {
             let cache = self.access.clone();
             let shared = self.shared.clone();
             self.runtime.spawn(async move {
                 let answer = review(client, &q).await;
                 if let Answer::Unknown = answer {
-                    tracing::debug!(target: "orrery::actions", cluster = %q.cluster, resource = %q.resource, "access review failed");
+                    tracing::debug!(
+                        target: "orrery::actions",
+                        cluster = %q.cluster, resource = %q.resource,
+                        "access review failed"
+                    );
                 }
-                cache.lock().unwrap().answer(q, answer, Instant::now());
-                shared.notify_info();
+                // An answer for a connection that has since been replaced is
+                // not the current account's.
+                if session.generation() == q.generation {
+                    cache.lock().unwrap().answer(q, answer, Instant::now());
+                    shared.notify_info();
+                }
             });
         }
         match shown {
@@ -682,6 +699,7 @@ mod tests {
     fn question(ns: &str) -> AccessQuestion {
         AccessQuestion {
             cluster: ClusterId::new("dev"),
+            generation: 1,
             group: "apps".into(),
             resource: "deployments".into(),
             namespace: Some(ns.into()),
@@ -717,10 +735,31 @@ mod tests {
         );
         // Other namespaces are separate questions.
         assert_eq!(cache.lookup(&question("web"), t0), (None, true));
-        // Reconnecting forgets the cluster's answers.
-        cache.answer(q.clone(), Answer::Allowed, t0);
-        cache.forget(&ClusterId::new("dev"));
-        assert_eq!(cache.lookup(&q, t0), (None, true));
+        // A failed question is asked again soon, not after the full TTL.
+        let other = question("other");
+        assert_eq!(cache.lookup(&other, t0), (None, true));
+        cache.answer(other.clone(), Answer::Unknown, t0);
+        assert_eq!(
+            cache.lookup(&other, t0 + Duration::from_secs(1)),
+            (Some(Answer::Unknown), false)
+        );
+        assert_eq!(
+            cache.lookup(&other, t0 + ACCESS_TIMEOUT),
+            (Some(Answer::Unknown), true)
+        );
+        // A new connection asks anew, and its first answer drops those of
+        // older connections.
+        let reconnected = AccessQuestion {
+            generation: 2,
+            ..q.clone()
+        };
+        assert_eq!(cache.lookup(&reconnected, t0), (None, true));
+        cache.answer(reconnected.clone(), Answer::Allowed, t0);
+        assert!(cache.entries.keys().all(|k| k.generation == 2));
+        assert_eq!(
+            cache.lookup(&reconnected, t0),
+            (Some(Answer::Allowed), false)
+        );
     }
 
     #[test]

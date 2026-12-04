@@ -250,6 +250,12 @@ impl ClusterSession {
         self.info.lock().unwrap().clone()
     }
 
+    /// Bumped on every (re)connect, also an automatic one after an outage or
+    /// a credential refresh.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
     pub fn client(&self) -> Option<Client> {
         self.client.read().unwrap().clone()
     }

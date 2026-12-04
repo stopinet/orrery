@@ -129,6 +129,9 @@ impl Palette {
             cx.observe(&tick, |this: &mut Self, _: Entity<StoreTick>, cx| {
                 this.refresh(cx)
             }),
+            // Cluster changes, and the cluster's answers on what the user may
+            // change (an action listed before the answer came is updated).
+            cx.observe(&state, |this: &mut Self, _, cx| this.refresh(cx)),
         ];
         let mut this = Self {
             state,
@@ -385,17 +388,23 @@ impl Palette {
             Entry::Command(cmd) => {
                 let cmd = cmd.command.clone();
                 let state = self.state.clone();
-                // Closed first, and the dialogs below opened once the page
-                // has the focus back: a dialog returns the focus to where it
-                // was when it opened (Escape closes it, Enter confirms).
-                cx.emit(PaletteEvent::Close);
                 match cmd {
+                    // Dialogs open once the palette has closed and the page
+                    // has the focus back: the close event is handled before
+                    // the deferred call. A dialog returns the focus to where
+                    // it was when it opened, and takes Escape and Enter.
                     Command::Act(key, action) => {
-                        window.defer(cx, move |window, cx| act(&state, &key, action, window, cx))
+                        cx.emit(PaletteEvent::Close);
+                        window.defer(cx, move |window, cx| act(&state, &key, action, window, cx));
+                        return;
                     }
-                    Command::AllowChanges(id) => window.defer(cx, move |window, cx| {
-                        crate::actions::open_unlock(state, id, window, cx)
-                    }),
+                    Command::AllowChanges(id) => {
+                        cx.emit(PaletteEvent::Close);
+                        window.defer(cx, move |window, cx| {
+                            crate::actions::open_unlock(state, id, window, cx)
+                        });
+                        return;
+                    }
                     cmd => state.update(cx, |s, cx| match cmd {
                         Command::Go(page) => s.navigate(page, cx),
                         Command::ScopeOnly(id) => s.select_only(&id, cx),
@@ -406,7 +415,6 @@ impl Palette {
                         Command::Act(..) | Command::AllowChanges(_) => {}
                     }),
                 }
-                return;
             }
         }
         cx.emit(PaletteEvent::Close);

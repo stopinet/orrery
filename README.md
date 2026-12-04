@@ -167,8 +167,9 @@ view across clusters.
   ("Your account may not change deployments in payments"). Orrery asks the cluster
   (a SelfSubjectAccessReview for the verb, resource and namespace, as
   `kubectl auth can-i` does) when a button first shows, keeps the answer for five
-  minutes and asks again after that or when the cluster reconnects or signs in
-  again; until the answer comes the button is enabled, and a refusal still reports
+  minutes and asks again after that, after any reconnect (also an automatic one, or
+  a refreshed credential that may be another account) and 30 s after a check that
+  failed; until the answer comes the button is enabled, and a refusal still reports
   itself. The cluster manager checks this again against the
   object as it is when the change is sent, so a Deployment paused while the dialog
   was open is refused. The delete dialog says, from the owner's current state,
