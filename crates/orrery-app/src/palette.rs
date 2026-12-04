@@ -1,14 +1,21 @@
 //! Command palette (⌘K / Ctrl+K, matches `Palette.dc.html`): fuzzy search over
 //! resources in every connected cluster, plus commands. Clusters that could not be
 //! searched are listed with the reason.
+//!
+//! The open object's actions are commands too, and a query that starts with an
+//! action ("restart web", "reconcile apps") lists the objects it can be made on.
+//! Each still asks in the same dialog as its button.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use orrery_core::actions::{self, Action};
 use orrery_core::search::{SearchHit, rank, search_store};
-use orrery_core::{ClusterId, Kind, SessionState};
+use orrery_core::{ClusterId, Kind, Object, ObjectKey, SessionState};
 
 use crate::nav::Page;
 use crate::state::{AppState, StoreTick};
@@ -22,6 +29,19 @@ enum Command {
     ScopeAll,
     Retry(ClusterId),
     SignIn(ClusterId),
+    Act(ObjectKey, Action),
+    AllowChanges(ClusterId),
+    Lock(ClusterId),
+}
+
+impl Command {
+    /// The cluster an action applies to.
+    fn cluster(&self) -> Option<&ClusterId> {
+        match self {
+            Command::Act(key, _) => Some(&key.cluster),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -29,6 +49,37 @@ struct CommandItem {
     label: String,
     hint: &'static str,
     command: Command,
+    /// Where an action applies (cluster / namespace).
+    place: Option<String>,
+    /// Why an action cannot be made right now; opening it says so.
+    why_not: Option<SharedString>,
+}
+
+impl CommandItem {
+    fn new(label: impl Into<String>, hint: &'static str, command: Command) -> Self {
+        Self {
+            label: label.into(),
+            hint,
+            command,
+            place: None,
+            why_not: None,
+        }
+    }
+
+    /// `action` on `obj`: "Restart Deployment web", "Delete pod web-1".
+    fn action(state: &Entity<AppState>, obj: &Object, action: Action, cx: &App) -> Self {
+        let place = match &obj.key.namespace {
+            Some(ns) => format!("{} / {ns}", obj.key.cluster),
+            None => obj.key.cluster.to_string(),
+        };
+        Self {
+            label: action.title(obj).trim_end_matches('?').to_string(),
+            hint: "action",
+            command: Command::Act(obj.key.clone(), action),
+            place: Some(place),
+            why_not: crate::actions::why_not(state, obj, action, cx),
+        }
+    }
 }
 
 enum Entry {
@@ -65,13 +116,13 @@ impl Palette {
             cx.subscribe_in(
                 &input,
                 window,
-                |this: &mut Self, s, ev: &InputEvent, _, cx| match ev {
+                |this: &mut Self, s, ev: &InputEvent, window, cx| match ev {
                     InputEvent::Change => {
                         this.query = s.read(cx).value().to_string();
                         this.selected = 0;
                         this.refresh(cx);
                     }
-                    InputEvent::PressEnter { .. } => this.confirm(cx),
+                    InputEvent::PressEnter { .. } => this.confirm(window, cx),
                     _ => {}
                 },
             ),
@@ -111,18 +162,25 @@ impl Palette {
 
     fn commands(&self, cx: &App) -> Vec<CommandItem> {
         let s = self.state.read(cx);
-        let mut out = vec![
-            CommandItem {
-                label: "Go to Health".into(),
-                hint: "page",
-                command: Command::Go(Page::Health),
-            },
-            CommandItem {
-                label: "Go to Clusters".into(),
-                hint: "page",
-                command: Command::Go(Page::Clusters),
-            },
-        ];
+        let mut out = Vec::new();
+        // The open object's actions first.
+        if let Page::Detail(key) = s.page()
+            && let Some(obj) = s.store.get(key)
+        {
+            for action in actions::available(&obj) {
+                out.push(CommandItem::action(&self.state, &obj, action, cx));
+            }
+        }
+        out.push(CommandItem::new(
+            "Go to Health",
+            "page",
+            Command::Go(Page::Health),
+        ));
+        out.push(CommandItem::new(
+            "Go to Clusters",
+            "page",
+            Command::Go(Page::Clusters),
+        ));
         // Every page in the sidebar: built-in kinds (one entry per merged page),
         // Flux and custom kinds only where a selected cluster serves them.
         let mut kinds: Vec<Kind> = Kind::ALL
@@ -130,58 +188,109 @@ impl Palette {
             .filter(|k| k.page_kind() == *k && !k.is_flux())
             .collect();
         if s.flux_available() {
-            out.push(CommandItem {
-                label: "Go to Flux overview".into(),
-                hint: "page",
-                command: Command::Go(Page::Flux),
-            });
+            out.push(CommandItem::new(
+                "Go to Flux overview",
+                "page",
+                Command::Go(Page::Flux),
+            ));
             kinds.extend(Kind::FLUX.into_iter().filter(|k| s.kind_served(*k)));
         }
         kinds.extend(s.custom_groups().into_iter().flat_map(|(_, k)| k));
         for k in kinds {
-            out.push(CommandItem {
-                label: match k.section() {
-                    orrery_core::Section::Helm => "Go to Releases (Helm)".to_string(),
-                    orrery_core::Section::CustomResources => {
-                        format!("Go to {} ({})", k.title(), k.group_kind().0)
-                    }
-                    _ => format!("Go to {}", k.title()),
-                },
-                hint: "page",
-                command: Command::Go(Page::Resources(k)),
-            });
+            let label = match k.section() {
+                orrery_core::Section::Helm => "Go to Releases (Helm)".to_string(),
+                orrery_core::Section::CustomResources => {
+                    format!("Go to {} ({})", k.title(), k.group_kind().0)
+                }
+                _ => format!("Go to {}", k.title()),
+            };
+            out.push(CommandItem::new(
+                label,
+                "page",
+                Command::Go(Page::Resources(k)),
+            ));
         }
-        out.push(CommandItem {
-            label: "Go to Connections".into(),
-            hint: "page",
-            command: Command::Go(Page::Connections),
-        });
-        out.push(CommandItem {
-            label: "Show all clusters (combined view)".into(),
-            hint: "scope",
-            command: Command::ScopeAll,
-        });
+        out.push(CommandItem::new(
+            "Go to Connections",
+            "page",
+            Command::Go(Page::Connections),
+        ));
+        out.push(CommandItem::new(
+            "Show all clusters (combined view)",
+            "scope",
+            Command::ScopeAll,
+        ));
         for c in &s.clusters {
-            out.push(CommandItem {
-                label: format!("Switch cluster: {}", c.id),
-                hint: "scope",
-                command: Command::ScopeOnly(c.id.clone()),
-            });
+            out.push(CommandItem::new(
+                format!("Switch cluster: {}", c.id),
+                "scope",
+                Command::ScopeOnly(c.id.clone()),
+            ));
             match c.state {
-                SessionState::AuthExpired => out.push(CommandItem {
-                    label: format!("Sign in again: {}", c.id),
-                    hint: "auth",
-                    command: Command::SignIn(c.id.clone()),
-                }),
-                SessionState::Offline | SessionState::Degraded => out.push(CommandItem {
-                    label: format!("Reconnect: {}", c.id),
-                    hint: "retry",
-                    command: Command::Retry(c.id.clone()),
-                }),
+                SessionState::AuthExpired => out.push(CommandItem::new(
+                    format!("Sign in again: {}", c.id),
+                    "auth",
+                    Command::SignIn(c.id.clone()),
+                )),
+                SessionState::Offline | SessionState::Degraded => out.push(CommandItem::new(
+                    format!("Reconnect: {}", c.id),
+                    "retry",
+                    Command::Retry(c.id.clone()),
+                )),
                 _ => {}
+            }
+            if actions::needs_unlock(&c.id) {
+                out.push(if s.manager.changes_allowed(&c.id) {
+                    CommandItem::new(
+                        format!("Lock production: {}", c.id),
+                        "prod",
+                        Command::Lock(c.id.clone()),
+                    )
+                } else {
+                    CommandItem::new(
+                        format!("Allow changes to production: {}", c.id),
+                        "prod",
+                        Command::AllowChanges(c.id.clone()),
+                    )
+                });
             }
         }
         out
+    }
+
+    /// "restart web": the objects of the searchable clusters `action` can be
+    /// made on, best match first. Their kinds are watched where served (the
+    /// Flux kinds are not among the palette's usual ones).
+    fn action_targets(
+        &self,
+        action: Action,
+        rest: &str,
+        searchable: &[ClusterId],
+        cx: &App,
+    ) -> Vec<CommandItem> {
+        let s = self.state.read(cx);
+        for id in searchable {
+            let kinds: Vec<Kind> = action
+                .kinds()
+                .iter()
+                .copied()
+                .filter(|k| s.info(id).and_then(|i| i.serves(*k)) == Some(true))
+                .collect();
+            s.manager.watch(std::slice::from_ref(id), &kinds);
+        }
+        if rest.is_empty() {
+            return Vec::new();
+        }
+        let mut items: Vec<CommandItem> =
+            search_store(&s.store, searchable, action.kinds(), rest, 40)
+                .into_iter()
+                .filter(|hit| actions::available(&hit.object).contains(&action))
+                .map(|hit| CommandItem::action(&self.state, &hit.object, action, cx))
+                .collect();
+        // Those that can be made now first, each group best match first.
+        items.sort_by_key(|item| item.why_not.is_some());
+        items.truncate(8);
+        items
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -212,7 +321,10 @@ impl Palette {
         self.unavailable = unavailable;
 
         let mut entries = Vec::new();
-        if !self.query.trim().is_empty() {
+        let mut targets = Vec::new();
+        if let Some((action, rest)) = actions::parse_command(&self.query) {
+            targets = self.action_targets(action, rest, &searchable, cx);
+        } else if !self.query.trim().is_empty() {
             // The watched kinds, plus whatever tables have already loaded
             // (roles, custom resources, ...); no extra watches are started.
             let mut kinds: Vec<Kind> = Kind::SEARCHABLE.to_vec();
@@ -228,7 +340,13 @@ impl Palette {
         let commands = self.commands(cx);
         let ranked = rank(&commands, &self.query, |c| c.label.clone());
         let limit = if self.query.trim().is_empty() { 8 } else { 6 };
-        entries.extend(ranked.into_iter().take(limit).map(Entry::Command));
+        // An action's matches first; the open object may be among them too.
+        let ranked: Vec<CommandItem> = ranked
+            .into_iter()
+            .filter(|c| !targets.iter().any(|t| t.command == c.command))
+            .take(limit)
+            .collect();
+        entries.extend(targets.into_iter().chain(ranked).map(Entry::Command));
         self.entries = entries;
         if self.selected >= self.entries.len() {
             self.selected = self.entries.len().saturating_sub(1);
@@ -246,11 +364,11 @@ impl Palette {
         cx.notify();
     }
 
-    fn confirm(&mut self, cx: &mut Context<Self>) {
-        self.open(self.selected, cx);
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(self.selected, window, cx);
     }
 
-    fn open(&mut self, ix: usize, cx: &mut Context<Self>) {
+    fn open(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.entries.get(ix) else {
             return;
         };
@@ -267,13 +385,28 @@ impl Palette {
             Entry::Command(cmd) => {
                 let cmd = cmd.command.clone();
                 let state = self.state.clone();
-                state.update(cx, |s, cx| match cmd {
-                    Command::Go(page) => s.navigate(page, cx),
-                    Command::ScopeOnly(id) => s.select_only(&id, cx),
-                    Command::ScopeAll => s.select_all(cx),
-                    Command::Retry(id) => s.manager.retry(&id),
-                    Command::SignIn(id) => s.manager.sign_in(&id),
-                });
+                // Closed first, and the dialogs below opened once the page
+                // has the focus back: a dialog returns the focus to where it
+                // was when it opened (Escape closes it, Enter confirms).
+                cx.emit(PaletteEvent::Close);
+                match cmd {
+                    Command::Act(key, action) => {
+                        window.defer(cx, move |window, cx| act(&state, &key, action, window, cx))
+                    }
+                    Command::AllowChanges(id) => window.defer(cx, move |window, cx| {
+                        crate::actions::open_unlock(state, id, window, cx)
+                    }),
+                    cmd => state.update(cx, |s, cx| match cmd {
+                        Command::Go(page) => s.navigate(page, cx),
+                        Command::ScopeOnly(id) => s.select_only(&id, cx),
+                        Command::ScopeAll => s.select_all(cx),
+                        Command::Retry(id) => s.manager.retry(&id),
+                        Command::SignIn(id) => s.manager.sign_in(&id),
+                        Command::Lock(id) => s.lock(&id, cx),
+                        Command::Act(..) | Command::AllowChanges(_) => {}
+                    }),
+                }
+                return;
             }
         }
         cx.emit(PaletteEvent::Close);
@@ -294,7 +427,7 @@ impl Palette {
             .when(on, |d| d.bg(c(SELECTED_BG)))
             .hover(|s| s.bg(c(0x161C24)))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.open(ix, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.open(ix, window, cx)))
             .child(
                 pill(o.key.kind.short(), c(PROVIDER_FG), c(PROVIDER_BG))
                     .min_w(px(74.))
@@ -343,7 +476,7 @@ impl Palette {
             .when(on, |d| d.bg(c(SELECTED_BG)))
             .hover(|s| s.bg(c(0x161C24)))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.open(ix, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.open(ix, window, cx)))
             .child(
                 div()
                     .w(px(74.))
@@ -352,9 +485,64 @@ impl Palette {
                     .text_color(c(LINK))
                     .child(Icon::new(IconName::ArrowRight).with_size(px(16.))),
             )
-            .child(div().flex_1().text_size(px(13.5)).child(item.label.clone()))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(div().text_size(px(13.5)).child(item.label.clone()))
+                    // An action's place, and why it cannot be made now.
+                    .when_some(item.place.clone(), |d, place| {
+                        d.child(
+                            h_flex()
+                                .min_w_0()
+                                .gap(px(6.))
+                                .text_size(px(12.))
+                                .text_color(c(MUTED))
+                                .when_some(item.command.cluster(), |d, id| {
+                                    d.child(cluster_dot(id, 8.))
+                                })
+                                .child(mono().flex_none().child(place))
+                                .when_some(item.why_not.clone(), |d, why| {
+                                    d.child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .text_ellipsis()
+                                            .whitespace_nowrap()
+                                            .text_color(c(WARNING))
+                                            .child(format!("· {why}")),
+                                    )
+                                }),
+                        )
+                    }),
+            )
             .child(kbd(item.hint))
             .into_any_element()
+    }
+}
+
+/// Asks to confirm `action` on the object as the store has it now, or says
+/// why it cannot be made.
+fn act(
+    state: &Entity<AppState>,
+    key: &ObjectKey,
+    action: Action,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(obj) = state.read(cx).store.get(key) else {
+        let note = Notification::warning(format!("{} {} is gone", key.kind.meta().kind, key.name));
+        window.push_notification(note, cx);
+        return;
+    };
+    match crate::actions::why_not(state, &obj, action, cx) {
+        Some(why) => {
+            let note = Notification::warning(why)
+                .title(format!("Cannot {}", action.label().to_lowercase()));
+            window.push_notification(note, cx);
+        }
+        None => crate::actions::open_confirm(state.clone(), obj, action, window, cx),
     }
 }
 
@@ -386,7 +574,11 @@ impl Render for Palette {
             .iter()
             .filter(|e| matches!(e, Entry::Resource(_)))
             .count();
-        if !self.query.trim().is_empty() && n_resources == 0 {
+        // An action query ("restart web") lists objects as actions instead.
+        if !self.query.trim().is_empty()
+            && n_resources == 0
+            && actions::parse_command(&self.query).is_none()
+        {
             list = list.child(group("RESOURCES", false)).child(
                 div()
                     .px(px(18.))

@@ -57,6 +57,32 @@ impl Action {
         }
     }
 
+    /// The API verb the action needs on the object's resource, for asking the
+    /// cluster beforehand whether the user may (see [`denial`]).
+    pub fn verb(self) -> &'static str {
+        match self {
+            Action::DeletePod => "delete",
+            _ => "patch",
+        }
+    }
+
+    /// The kinds the action can be offered for (see [`available`]).
+    pub fn kinds(self) -> &'static [Kind] {
+        match self {
+            Action::Reconcile | Action::Suspend | Action::Resume => &Kind::FLUX,
+            Action::Restart => &[Kind::Deployment, Kind::StatefulSet, Kind::DaemonSet],
+            Action::DeletePod => &[Kind::Pod],
+        }
+    }
+
+    pub const ALL: [Action; 5] = [
+        Action::Reconcile,
+        Action::Suspend,
+        Action::Resume,
+        Action::Restart,
+        Action::DeletePod,
+    ];
+
     /// Past tense, for the notification once the cluster accepted it.
     pub fn done(self) -> &'static str {
         match self {
@@ -275,6 +301,43 @@ pub fn available(obj: &Object) -> Vec<Action> {
         }
         _ => vec![],
     }
+}
+
+/// Why a button is greyed out when the cluster said the user may not `verb`
+/// `resource` (a plural such as "deployments") in `namespace`.
+pub fn denial(verb: &str, resource: &str, namespace: Option<&str>) -> String {
+    let what = match verb {
+        "delete" => "delete",
+        _ => "change",
+    };
+    match namespace {
+        Some(ns) => format!("Your account may not {what} {resource} in {ns}"),
+        None => format!("Your account may not {what} {resource}"),
+    }
+}
+
+/// A palette query that starts with an action ("restart web", "delete pod
+/// api-7f", "reconcile apps"): the action and what is left to search for.
+/// The whole word is needed, so a search for "res" stays a search.
+pub fn parse_command(query: &str) -> Option<(Action, &str)> {
+    let query = query.trim_start();
+    let (first, rest) = query.split_once(char::is_whitespace).unwrap_or((query, ""));
+    let action = Action::ALL.into_iter().find(|a| {
+        let verb = a.label().split(' ').next().unwrap_or_default();
+        first.eq_ignore_ascii_case(verb)
+    })?;
+    let mut rest = rest.trim_start();
+    if action == Action::DeletePod {
+        // "delete pod web" and "delete web" both work.
+        if let Some((word, after)) = rest.split_once(char::is_whitespace)
+            && word.eq_ignore_ascii_case("pod")
+        {
+            rest = after.trim_start();
+        } else if rest.eq_ignore_ascii_case("pod") {
+            rest = "";
+        }
+    }
+    Some((action, rest.trim_end()))
 }
 
 /// Whether changes to `cluster` need the user to allow them first.
@@ -551,5 +614,67 @@ mod tests {
         assert!(!unlock_matches(&prod, "kind-orrery-PROD"));
         assert!(!unlock_matches(&prod, "kind-orrery"));
         assert!(!unlock_matches(&prod, ""));
+    }
+
+    #[test]
+    fn palette_queries_starting_with_an_action_search_for_its_objects() {
+        assert_eq!(parse_command("restart web"), Some((Action::Restart, "web")));
+        assert_eq!(
+            parse_command("  Reconcile  apps/podinfo "),
+            Some((Action::Reconcile, "apps/podinfo"))
+        );
+        assert_eq!(parse_command("suspend"), Some((Action::Suspend, "")));
+        assert_eq!(parse_command("resume x"), Some((Action::Resume, "x")));
+        assert_eq!(
+            parse_command("delete pod web-1"),
+            Some((Action::DeletePod, "web-1"))
+        );
+        assert_eq!(
+            parse_command("delete web-1"),
+            Some((Action::DeletePod, "web-1"))
+        );
+        assert_eq!(parse_command("delete pod"), Some((Action::DeletePod, "")));
+        // "podinfo" is a name, not the word "pod".
+        assert_eq!(
+            parse_command("delete podinfo-1"),
+            Some((Action::DeletePod, "podinfo-1"))
+        );
+        assert_eq!(parse_command("res"), None);
+        assert_eq!(parse_command("restarts"), None);
+        assert_eq!(parse_command("web restart"), None);
+        assert_eq!(parse_command(""), None);
+    }
+
+    #[test]
+    fn each_action_is_offered_only_for_its_kinds() {
+        for action in Action::ALL {
+            for kind in Kind::ALL {
+                let data = match kind {
+                    k if Kind::FLUX.contains(&k) => flux(action == Action::Resume),
+                    _ => ObjectData::Meta,
+                };
+                let offered = available(&obj(kind, data)).contains(&action);
+                assert_eq!(
+                    offered,
+                    action.kinds().contains(&kind),
+                    "{action:?} on {kind:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn denials_name_the_change_and_the_namespace() {
+        assert_eq!(Action::DeletePod.verb(), "delete");
+        assert_eq!(Action::Restart.verb(), "patch");
+        assert_eq!(Action::Reconcile.verb(), "patch");
+        assert_eq!(
+            denial("patch", "deployments", Some("payments")),
+            "Your account may not change deployments in payments"
+        );
+        assert_eq!(
+            denial("delete", "pods", None),
+            "Your account may not delete pods"
+        );
     }
 }

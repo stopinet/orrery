@@ -1,6 +1,7 @@
-//! The detail page's action buttons (reconcile, suspend and resume a Flux
-//! object, restart a workload, delete a pod), the dialog that confirms each
-//! one and the switch that allows changes to a production cluster.
+//! The action buttons (reconcile, suspend and resume a Flux object, restart a
+//! workload, delete a pod) of the detail page and the Flux overview, the
+//! dialog that confirms each one and the switch that allows changes to a
+//! production cluster. The command palette opens the same dialog.
 //!
 //! What each action sends is decided in [`orrery_core::actions`]; this module
 //! asks the user and reports the outcome. Production clusters stay read-only
@@ -34,6 +35,12 @@ pub fn header_controls(
     let manager = state.read(cx).manager.clone();
     let offered = obj.map(|o| actions::available(o)).unwrap_or_default();
     let allowed = manager.changes_allowed(cluster);
+    // Allowing changes is offered only where one of them could then be made.
+    let could_act = obj.is_some_and(|o| {
+        offered
+            .iter()
+            .any(|a| a.blocked(o).is_none() && manager.denied(&o.key, *a).is_none())
+    });
 
     let mut row = h_flex().gap(px(8.)).flex_wrap();
     if actions::needs_unlock(cluster) {
@@ -42,7 +49,7 @@ pub fn header_controls(
         // offered where there is something to change.
         if allowed {
             row = row.child(lock_btn(state, cluster, "act-lock"));
-        } else if !offered.is_empty() {
+        } else if could_act {
             let state = state.clone();
             let id = cluster.clone();
             row = row.child(
@@ -57,23 +64,49 @@ pub fn header_controls(
     };
     for action in offered {
         let id = SharedString::from(format!("act-{}", action.label()));
-        let why_not = manager
-            .change_blocked(cluster)
-            .or_else(|| action.blocked(obj));
-        row = row.child(match why_not {
-            Some(why) => disabled_btn(id, action.label()).tooltip(move |window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(why).build(window, cx)
-            }),
-            None => {
-                let state = state.clone();
-                let obj = obj.clone();
-                btn(id, action.label()).on_click(move |_, window, cx| {
-                    open_confirm(state.clone(), obj.clone(), action, window, cx);
-                })
-            }
-        });
+        row = row.child(action_btn(state, obj, action, id, cx));
     }
     row
+}
+
+/// Why `action` cannot be made on `obj` right now, if so: the cluster is
+/// read-only or not connected, the object cannot take it, or the user's
+/// account may not (asked of the cluster in the background).
+pub fn why_not(
+    state: &Entity<AppState>,
+    obj: &Object,
+    action: Action,
+    cx: &App,
+) -> Option<SharedString> {
+    let manager = &state.read(cx).manager;
+    manager
+        .change_blocked(&obj.key.cluster)
+        .or_else(|| action.blocked(obj))
+        .map(SharedString::from)
+        .or_else(|| manager.denied(&obj.key, action).map(SharedString::from))
+}
+
+/// A button that asks to confirm `action` on `obj`, or greyed out with the
+/// reason as its tooltip.
+pub fn action_btn(
+    state: &Entity<AppState>,
+    obj: &Arc<Object>,
+    action: Action,
+    id: impl Into<ElementId>,
+    cx: &App,
+) -> Stateful<Div> {
+    match why_not(state, obj, action, cx) {
+        Some(why) => disabled_btn(id, action.label()).tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(why.clone()).build(window, cx)
+        }),
+        None => {
+            let state = state.clone();
+            let obj = obj.clone();
+            btn(id, action.label()).on_click(move |_, window, cx| {
+                open_confirm(state.clone(), obj.clone(), action, window, cx);
+            })
+        }
+    }
 }
 
 /// The cluster hub's production badge, with Lock while changes are allowed.
@@ -117,7 +150,7 @@ fn lock_btn(
 }
 
 /// Asks before sending `action`: what it does, where, and the exact change.
-fn open_confirm(
+pub fn open_confirm(
     state: Entity<AppState>,
     obj: Arc<Object>,
     action: Action,
@@ -237,7 +270,7 @@ fn send(state: &Entity<AppState>, obj: &Object, action: Action, window: &mut Win
 }
 
 /// Allows changes to a production cluster once its context name is typed.
-fn open_unlock(state: Entity<AppState>, cluster: ClusterId, window: &mut Window, cx: &mut App) {
+pub fn open_unlock(state: Entity<AppState>, cluster: ClusterId, window: &mut Window, cx: &mut App) {
     let form = cx.new(|cx| UnlockForm::new(state, cluster, window, cx));
     let first = Cell::new(true);
     window.open_dialog(cx, move |dialog, window, cx| {

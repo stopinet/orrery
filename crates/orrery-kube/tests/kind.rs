@@ -755,3 +755,137 @@ fn actions_restart_delete_and_flux_with_a_uid_guard() {
         std::panic::resume_unwind(e);
     }
 }
+
+#[test]
+#[ignore]
+fn permissions_are_asked_of_the_cluster_before_a_change() {
+    use k8s_openapi::api::core::v1::ServiceAccount;
+    use k8s_openapi::api::rbac::v1::{ClusterRoleBinding, RoleRef, Subject};
+    use orrery_core::actions::Action;
+
+    const SA: &str = "orrery-test-viewer";
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let client = dev_client(&rt);
+    // A service account that may read everything `view` covers and change
+    // nothing.
+    rt.block_on(async {
+        let sas: Api<ServiceAccount> = Api::namespaced(client.clone(), "default");
+        let bindings: Api<ClusterRoleBinding> = Api::all(client.clone());
+        let _ = sas.delete(SA, &DeleteParams::default()).await;
+        let _ = bindings.delete(SA, &DeleteParams::default()).await;
+        let sa = ServiceAccount {
+            metadata: ObjectMeta {
+                name: Some(SA.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        sas.create(&PostParams::default(), &sa).await.unwrap();
+        let binding = ClusterRoleBinding {
+            metadata: ObjectMeta {
+                name: Some(SA.into()),
+                ..Default::default()
+            },
+            role_ref: RoleRef {
+                api_group: "rbac.authorization.k8s.io".into(),
+                kind: "ClusterRole".into(),
+                name: "view".into(),
+            },
+            subjects: Some(vec![Subject {
+                kind: "ServiceAccount".into(),
+                name: SA.into(),
+                namespace: Some("default".into()),
+                ..Default::default()
+            }]),
+        };
+        bindings
+            .create(&PostParams::default(), &binding)
+            .await
+            .unwrap();
+    });
+
+    // The dev context as is, and as that account (impersonated).
+    let mut kc = kubeconfig::load().merged;
+    let ctx = kc
+        .contexts
+        .iter()
+        .find(|c| c.name == dev().as_str())
+        .expect("dev context")
+        .clone();
+    let user = ctx.context.as_ref().unwrap().user.clone().unwrap();
+    let mut viewer_user = kc
+        .auth_infos
+        .iter()
+        .find(|a| a.name == user)
+        .expect("dev user")
+        .clone();
+    viewer_user.name = "viewer".into();
+    viewer_user.auth_info.as_mut().unwrap().impersonate =
+        Some(format!("system:serviceaccount:default:{SA}"));
+    let mut viewer_ctx = ctx.clone();
+    viewer_ctx.name = "viewer".into();
+    viewer_ctx.context.as_mut().unwrap().user = Some("viewer".into());
+    kc.auth_infos = vec![
+        kc.auth_infos
+            .iter()
+            .find(|a| a.name == user)
+            .unwrap()
+            .clone(),
+        viewer_user,
+    ];
+    kc.contexts = vec![ctx, viewer_ctx];
+    kc.current_context = None;
+    // JSON is YAML.
+    let set =
+        kubeconfig::from_yaml(&serde_json::to_string(&kc).unwrap(), Path::new("inline")).unwrap();
+    let m = ClusterManager::start_with(set);
+    let viewer = ClusterId::new("viewer");
+    for id in [dev(), viewer.clone()] {
+        wait_for(&format!("{id} to be live"), Duration::from_secs(30), || {
+            m.clusters()
+                .iter()
+                .any(|c| c.id == id && c.state.is_usable())
+        });
+    }
+    let key = |cluster: &ClusterId, kind, name: &str| {
+        ObjectKey::new(cluster.clone(), kind, Some("payments"), name)
+    };
+
+    // Unknown until the cluster answers, then the answer.
+    let restart = key(&viewer, Kind::Deployment, "payment-api");
+    assert_eq!(m.denied(&restart, Action::Restart), None);
+    wait_for(
+        "the viewer's restart denied",
+        Duration::from_secs(10),
+        || m.denied(&restart, Action::Restart).is_some(),
+    );
+    assert_eq!(
+        m.denied(&restart, Action::Restart).unwrap(),
+        "Your account may not change deployments in payments"
+    );
+    let delete = key(&viewer, Kind::Pod, "anything");
+    wait_for(
+        "the viewer's delete denied",
+        Duration::from_secs(10),
+        || {
+            m.denied(&delete, Action::DeletePod).as_deref()
+                == Some("Your account may not delete pods in payments")
+        },
+    );
+
+    // The admin may; the answer stays "not denied" once it came.
+    let admin = key(&dev(), Kind::Deployment, "payment-api");
+    assert_eq!(m.denied(&admin, Action::Restart), None);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(m.denied(&admin, Action::Restart), None);
+
+    rt.block_on(async {
+        let sas: Api<ServiceAccount> = Api::namespaced(client.clone(), "default");
+        let bindings: Api<ClusterRoleBinding> = Api::all(client);
+        sas.delete(SA, &DeleteParams::default()).await.unwrap();
+        bindings.delete(SA, &DeleteParams::default()).await.unwrap();
+    });
+}

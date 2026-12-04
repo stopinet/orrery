@@ -4,9 +4,9 @@
 //! back through the shared `Store`, the cluster-info watch channel or oneshot
 //! receivers (all runtime-agnostic, so the GPUI executor can await them).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kube::api::{Api, DeleteParams, Patch, PatchParams, Preconditions};
 use kube::core::DynamicObject;
@@ -30,6 +30,81 @@ pub struct ClusterManager {
     /// Production clusters the user allowed changes to, until Orrery quits
     /// (see [`orrery_core::actions::needs_unlock`]). Never saved.
     writable: Mutex<BTreeSet<ClusterId>>,
+    /// What the cluster said the user may do (see [`Self::denied`]).
+    access: Arc<Mutex<AccessCache>>,
+}
+
+/// One question to the cluster: may the user `verb` `resource` of `group`
+/// in `namespace`?
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct AccessQuestion {
+    cluster: ClusterId,
+    group: String,
+    resource: String,
+    namespace: Option<String>,
+    verb: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Answer {
+    Allowed,
+    Denied(String),
+    /// The question itself failed; the action will tell.
+    Unknown,
+}
+
+/// Answers are kept for [`ACCESS_TTL`] (roles change rarely, and a refusal
+/// still reports itself), and asked again after that or once a cluster
+/// reconnects or signs in again.
+#[derive(Default)]
+struct AccessCache {
+    entries: HashMap<AccessQuestion, Entry>,
+}
+
+#[derive(Default)]
+struct Entry {
+    /// The latest answer and when it came.
+    answer: Option<(Instant, Answer)>,
+    /// When the question was last sent, while unanswered.
+    asking: Option<Instant>,
+}
+
+const ACCESS_TTL: Duration = Duration::from_secs(300);
+/// A question still unanswered after this is asked again.
+const ACCESS_TIMEOUT: Duration = Duration::from_secs(30);
+
+impl AccessCache {
+    /// The answer to show now (the latest, even when old) and whether to ask
+    /// (again). Records that asking started when it says to ask.
+    fn lookup(&mut self, q: &AccessQuestion, now: Instant) -> (Option<Answer>, bool) {
+        let entry = self.entries.entry(q.clone()).or_default();
+        let fresh = entry
+            .answer
+            .as_ref()
+            .is_some_and(|(at, _)| now.duration_since(*at) < ACCESS_TTL);
+        let asking = entry
+            .asking
+            .is_some_and(|at| now.duration_since(at) < ACCESS_TIMEOUT);
+        let ask = !fresh && !asking;
+        if ask {
+            entry.asking = Some(now);
+        }
+        (entry.answer.as_ref().map(|(_, a)| a.clone()), ask)
+    }
+
+    fn answer(&mut self, q: AccessQuestion, answer: Answer, now: Instant) {
+        self.entries.insert(
+            q,
+            Entry {
+                answer: Some((now, answer)),
+                asking: None,
+            },
+        );
+    }
+
+    fn forget(&mut self, cluster: &ClusterId) {
+        self.entries.retain(|q, _| &q.cluster != cluster);
+    }
 }
 
 impl ClusterManager {
@@ -107,6 +182,7 @@ impl ClusterManager {
             kubeconfig: set,
             synthetic,
             writable: Mutex::new(BTreeSet::new()),
+            access: Default::default(),
         })
     }
 
@@ -150,12 +226,14 @@ impl ClusterManager {
     }
 
     pub fn retry(&self, id: &ClusterId) {
+        self.access.lock().unwrap().forget(id);
         if let Some(s) = self.session(id) {
             s.retry();
         }
     }
 
     pub fn sign_in(&self, id: &ClusterId) {
+        self.access.lock().unwrap().forget(id);
         if let Some(s) = self.session(id) {
             s.sign_in();
         }
@@ -327,6 +405,47 @@ impl ClusterManager {
         }
     }
 
+    /// Why the cluster would refuse `action` on `key` for the user's account
+    /// (RBAC), if it said so: "Your account may not change deployments in
+    /// payments". Asks the cluster (a SelfSubjectAccessReview) the first time
+    /// and when the answer is old, and returns `None` until it answers or
+    /// when it cannot; the cluster-info channel fires once an answer comes.
+    /// Cheap to call on every frame.
+    pub fn denied(&self, key: &ObjectKey, action: Action) -> Option<String> {
+        if self.is_synthetic(&key.cluster) {
+            return None;
+        }
+        let session = self.session(&key.cluster)?;
+        if !session.info().state.is_usable() {
+            return None;
+        }
+        let ar = resource(session, key.kind)?;
+        let q = AccessQuestion {
+            cluster: key.cluster.clone(),
+            group: ar.group.clone(),
+            resource: ar.plural.clone(),
+            namespace: key.namespace.as_deref().map(str::to_string),
+            verb: action.verb(),
+        };
+        let (shown, ask) = self.access.lock().unwrap().lookup(&q, Instant::now());
+        if ask && let Some(client) = session.client() {
+            let cache = self.access.clone();
+            let shared = self.shared.clone();
+            self.runtime.spawn(async move {
+                let answer = review(client, &q).await;
+                if let Answer::Unknown = answer {
+                    tracing::debug!(target: "orrery::actions", cluster = %q.cluster, resource = %q.resource, "access review failed");
+                }
+                cache.lock().unwrap().answer(q, answer, Instant::now());
+                shared.notify_info();
+            });
+        }
+        match shown {
+            Some(Answer::Denied(why)) => Some(why),
+            _ => None,
+        }
+    }
+
     /// Sends one of the few changes Orrery makes (see [`orrery_core::actions`])
     /// and reports whether the cluster accepted it. Every attempt and its
     /// outcome is logged. The caller asks the user first; a change the
@@ -476,6 +595,49 @@ fn capitalized(text: &str) -> String {
     }
 }
 
+/// Asks the cluster whether the user may do what `q` asks.
+async fn review(client: kube::Client, q: &AccessQuestion) -> Answer {
+    use k8s_openapi::api::authorization::v1::{
+        ResourceAttributes, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec,
+    };
+    let review = SelfSubjectAccessReview {
+        spec: SelfSubjectAccessReviewSpec {
+            resource_attributes: Some(ResourceAttributes {
+                group: Some(q.group.clone()),
+                resource: Some(q.resource.clone()),
+                namespace: q.namespace.clone(),
+                verb: Some(q.verb.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let api: Api<SelfSubjectAccessReview> = Api::all(client);
+    match api.create(&Default::default(), &review).await {
+        Ok(r) => match r.status {
+            Some(st) if st.allowed => Answer::Allowed,
+            // Not allowed by any authorizer; `denied` alone is an explicit
+            // no, but both mean the request would fail.
+            Some(_) => Answer::Denied(orrery_core::actions::denial(
+                q.verb,
+                &q.resource,
+                q.namespace.as_deref(),
+            )),
+            None => Answer::Unknown,
+        },
+        Err(_) => Answer::Unknown,
+    }
+}
+
+/// The API resource serving `kind` on the session's cluster.
+fn resource(session: &ClusterSession, kind: Kind) -> Option<kube::discovery::ApiResource> {
+    builtin_resource(kind).or_else(|| {
+        let d = session.discovered();
+        d.flux.get(&kind).or(d.custom.get(&kind)).cloned()
+    })
+}
+
 /// An untyped API for `kind` in `namespace` (all namespaces when `None`).
 fn dynamic_api(
     session: &ClusterSession,
@@ -483,12 +645,7 @@ fn dynamic_api(
     namespace: Option<&str>,
 ) -> Result<Api<DynamicObject>, String> {
     let client = session.client().ok_or("cluster is not connected")?;
-    let ar = builtin_resource(kind)
-        .or_else(|| {
-            let d = session.discovered();
-            d.flux.get(&kind).or(d.custom.get(&kind)).cloned()
-        })
-        .ok_or("resource kind not served by this cluster")?;
+    let ar = resource(session, kind).ok_or("resource kind not served by this cluster")?;
     Ok(match namespace {
         Some(ns) => Api::namespaced_with(client, ns, &ar),
         None => Api::all_with(client, &ar),
@@ -520,7 +677,51 @@ impl Drop for ClusterManager {
 
 #[cfg(test)]
 mod tests {
-    use super::capitalized;
+    use super::*;
+
+    fn question(ns: &str) -> AccessQuestion {
+        AccessQuestion {
+            cluster: ClusterId::new("dev"),
+            group: "apps".into(),
+            resource: "deployments".into(),
+            namespace: Some(ns.into()),
+            verb: "patch",
+        }
+    }
+
+    #[test]
+    fn access_is_asked_once_kept_a_while_and_asked_again_when_old() {
+        let mut cache = AccessCache::default();
+        let t0 = Instant::now();
+        let q = question("payments");
+        // First look: nothing to show, ask.
+        assert_eq!(cache.lookup(&q, t0), (None, true));
+        // While asking: do not ask again.
+        assert_eq!(cache.lookup(&q, t0 + Duration::from_secs(1)), (None, false));
+        // An answer that never came is asked again.
+        assert_eq!(cache.lookup(&q, t0 + ACCESS_TIMEOUT), (None, true));
+        let denied = Answer::Denied("no".into());
+        cache.answer(q.clone(), denied.clone(), t0);
+        assert_eq!(
+            cache.lookup(&q, t0 + Duration::from_secs(60)),
+            (Some(denied.clone()), false)
+        );
+        // Old: still shown while it is asked again, and not asked twice.
+        assert_eq!(
+            cache.lookup(&q, t0 + ACCESS_TTL),
+            (Some(denied.clone()), true)
+        );
+        assert_eq!(
+            cache.lookup(&q, t0 + ACCESS_TTL),
+            (Some(denied.clone()), false)
+        );
+        // Other namespaces are separate questions.
+        assert_eq!(cache.lookup(&question("web"), t0), (None, true));
+        // Reconnecting forgets the cluster's answers.
+        cache.answer(q.clone(), Answer::Allowed, t0);
+        cache.forget(&ClusterId::new("dev"));
+        assert_eq!(cache.lookup(&q, t0), (None, true));
+    }
 
     #[test]
     fn refusals_read_as_sentences() {

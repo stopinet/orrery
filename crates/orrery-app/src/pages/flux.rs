@@ -193,6 +193,21 @@ impl FluxPage {
         }
 
         let graph_key = key.clone();
+        let mut buttons = h_flex().w(px(172.)).flex_none().gap(px(6.));
+        for action in orrery_core::actions::available(o) {
+            buttons = buttons.child(
+                crate::actions::action_btn(
+                    &self.state,
+                    o,
+                    action,
+                    ElementId::Name(format!("flux-{i}-{}", action.label()).into()),
+                    cx,
+                )
+                .h(px(24.))
+                .px(px(9.))
+                .text_size(px(12.)),
+            );
+        }
         h_flex()
             .id(("flux-row", i))
             .py(px(8.))
@@ -246,6 +261,7 @@ impl FluxPage {
                     .child(r.revision().unwrap_or("—").to_string()),
             )
             .child(issue)
+            .child(buttons)
             .child(
                 div()
                     .id(("flux-graph", i))
@@ -467,6 +483,7 @@ impl Render for FluxPage {
                     .child(div().w(px(170.)).flex_none().child("Status"))
                     .child(div().w(px(170.)).flex_none().child("Revision"))
                     .child(div().flex_1().child("What's wrong"))
+                    .child(div().w(px(172.)).flex_none().child("Actions"))
                     .child(div().w(px(44.)).flex_none()),
             );
             if visible.is_empty() {

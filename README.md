@@ -61,8 +61,9 @@ view across clusters.
   the selected clusters, grouped by cluster and most urgent first (failing, ready
   with problems below, reconciling, suspended, healthy). Each row shows its own
   status, the applied revision (chart version for a HelmRelease) and what is wrong
-  below it with the way down to the culprit as links, plus a link to its graph. A
-  filter shows only what needs attention; clusters without Flux are named.
+  below it with the way down to the culprit as links, its *Reconcile* and *Suspend*
+  (or *Resume*) buttons (see *Actions*) and a link to its graph. A filter shows only
+  what needs attention; clusters without Flux are named.
 - **Flux graph**: a *Graph* tab on Kustomizations and HelmReleases draws the source,
   the object, what it applied (inventory, or helm-controller's labels for a
   HelmRelease), what those own (ReplicaSets, Jobs, Pods) and the pods each Service
@@ -142,7 +143,8 @@ view across clusters.
   template diff, normalised as in Compare. Revisions are fetched when the tab
   opens and again when the workload changes (at most every 2 s), not watched:
   they carry whole pod templates. Read-only: there is no rollback.
-- **Actions**: the few changes Orrery makes, as buttons in a detail page's header:
+- **Actions**: the few changes Orrery makes, as buttons in a detail page's header
+  (the Flux ones also on each Flux overview row, and all of them in the command palette):
   *Reconcile*, *Suspend* and *Resume* on Kustomizations, HelmReleases and Flux
   sources (as `flux reconcile`, `flux suspend` and `flux resume`: the
   `reconcile.fluxcd.io/requestedAt` annotation and `spec.suspend`; a suspended
@@ -161,7 +163,13 @@ view across clusters.
   where the change would not do anything: Restart on a paused Deployment, or on a
   StatefulSet or DaemonSet whose update strategy is `OnDelete`; the Flux actions on
   an OCI HelmRepository (`type: oci`, which Flux never reconciles); any action while
-  the cluster is not connected. The cluster manager checks this again against the
+  the cluster is not connected; and any action the user's account may not make
+  ("Your account may not change deployments in payments"). Orrery asks the cluster
+  (a SelfSubjectAccessReview for the verb, resource and namespace, as
+  `kubectl auth can-i` does) when a button first shows, keeps the answer for five
+  minutes and asks again after that or when the cluster reconnects or signs in
+  again; until the answer comes the button is enabled, and a refusal still reports
+  itself. The cluster manager checks this again against the
   object as it is when the change is sent, so a Deployment paused while the dialog
   was open is refused. The delete dialog says, from the owner's current state,
   whether a new pod follows: a ReplicaSet, StatefulSet or DaemonSet makes one unless
@@ -198,6 +206,12 @@ view across clusters.
   Workloads, networking, config, nodes, namespaces and Helm releases (by release name,
   newest revision) are always searched; other kinds (RBAC, storage, custom resources,
   ...) are searched once a table has loaded them, without starting extra watches.
+  The open object's actions are commands too, and a query that starts with an action
+  lists what it can be made on across clusters: `restart pay`, `reconcile apps`,
+  `delete pod web` (or `delete web`); the Flux kinds are watched for it where served.
+  Those that cannot be made now are listed last with the reason. Each opens the same
+  confirmation dialog as its button. *Allow changes to production* and *Lock
+  production* are commands for every production cluster.
 
 Out of scope for v0.1 (designed for, not built): editing/applying YAML, scaling,
 rollback, exec, port forwarding, split panes, Helm repositories (they live in the local Helm config, not
@@ -398,7 +412,9 @@ ReplicaSets and ControllerRevisions, which revision is current, what changed), a
 the actions (which objects offer which and when one is greyed out, the exact
 patches with their uid guard, what the dialog shows per pod owner and its state,
 OCI Helm repositories, which context names are production and `ORRERY_PRODUCTION`,
-the production unlock, paused Deployments and `OnDelete` updates read from the cluster) with
+the production unlock, paused Deployments and `OnDelete` updates read from the cluster,
+palette queries that start with an action, how long the cluster's answer on
+permissions is kept and when it is asked again) with
 RFC 3339 timestamps.
 
 Integration tests run against the kind clusters (sessions and discovery, combined
