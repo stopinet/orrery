@@ -1,0 +1,51 @@
+<!--
+  Per-user installer for Orrery (WiX v5): no administrator rights needed. It installs
+  to %LOCALAPPDATA%\Programs\Orrery with a Start menu entry, shows in Settings › Apps
+  with the Orrery icon, and replaces an older version on upgrade.
+
+  Built by .github/workflows/release.yml:
+    wix build packaging/windows/orrery.wxs -arch x64 -d Version=0.1.0 -d Manufacturer="..." \
+      -d ExePath=target/release/orrery.exe -d IconPath=crates/orrery-app/assets/orrery.ico -o Orrery.msi
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="Orrery"
+      Manufacturer="$(Manufacturer)"
+      Version="$(Version)"
+      UpgradeCode="2a506982-151c-4dad-ba94-176272a67e56"
+      Scope="perUser"
+      Language="1033"
+      Compressed="yes">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Orrery is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="OrreryIcon" SourceFile="$(IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="OrreryIcon" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPNOREPAIR" Value="1" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="Orrery" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <!-- Files in the user's profile take a registry value under HKCU as key path,
+         and their folders are removed on uninstall (once empty). -->
+    <Component Id="Orrery" Directory="INSTALLFOLDER" Guid="49995c69-0b09-4e5c-8bae-692bb105defb">
+      <File Id="OrreryExe" Source="$(ExePath)" Name="orrery.exe" />
+      <Shortcut
+          Id="StartMenuShortcut"
+          Directory="ProgramMenuFolder"
+          Name="Orrery"
+          Description="Read-only desktop client for Kubernetes clusters"
+          Target="[INSTALLFOLDER]orrery.exe"
+          WorkingDirectory="INSTALLFOLDER" />
+      <RegistryValue Root="HKCU" Key="Software\Orrery" Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+      <RemoveFolder Id="RemoveInstallFolder" Directory="INSTALLFOLDER" On="uninstall" />
+      <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
+    </Component>
+  </Package>
+</Wix>

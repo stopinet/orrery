@@ -8,12 +8,18 @@ mod pace;
 mod pages;
 mod palette;
 mod rewatch;
+#[cfg(any(target_os = "macos", test))]
+mod shellenv;
 mod sidebar;
 mod state;
 mod theme;
 mod throttle;
 mod titlebar;
 mod widgets;
+// The Windows resource writer of build.rs, compiled here for its tests.
+#[cfg(test)]
+#[path = "../build/winres.rs"]
+mod winres;
 
 use gpui_kit::*;
 
@@ -24,7 +30,26 @@ pub static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock:
 
 fn main() {
     START.get_or_init(std::time::Instant::now);
+    #[cfg(target_os = "macos")]
+    let shell_env = {
+        if shellenv::print_if_asked() {
+            return;
+        }
+        // Before anything starts a thread: this sets environment variables.
+        shellenv::import()
+    };
     init_logging();
+    #[cfg(target_os = "macos")]
+    match shell_env {
+        shellenv::Outcome::FromTerminal => {}
+        shellenv::Outcome::Imported { shell, count } => {
+            tracing::info!(shell, count, "environment taken from the login shell")
+        }
+        shellenv::Outcome::Failed { shell, error } => tracing::warn!(
+            shell,
+            "cannot read the login shell's environment, exec plugins may not be found: {error}"
+        ),
+    }
 
     gpui_kit::application()
         .with_assets(assets::OrreryAssets)

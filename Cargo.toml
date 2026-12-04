@@ -7,6 +7,8 @@ default-members = ["crates/orrery-app"]
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
+authors = ["Stefan Opitz"]
+repository = "https://github.com/stopinet/orrery"
 
 [workspace.dependencies]
 gpui-kit = { version = "0.11.0", default-features = false, features = ["component", "assets", "x11", "tree-sitter", "tree-sitter-yaml"] }

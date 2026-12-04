@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Orrery
+GenericName=Kubernetes Client
+Comment=Read-only desktop client for Kubernetes clusters
+Exec=orrery
+Icon=dev.orrery.Orrery
+Terminal=false
+Categories=Development;Utility;
+Keywords=kubernetes;k8s;kubectl;cluster;flux;helm;
+StartupWMClass=dev.orrery.Orrery

@@ -1,0 +1,172 @@
+name: Release
+
+# Pushing a tag such as v0.1.0 builds the installers and attaches them to a draft
+# GitHub Release, to be published by hand. Run it from the Actions tab instead for a
+# dry run: the same files, uploaded as a workflow artifact, with no release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Smaller binaries; panics still log their file and line.
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+
+jobs:
+  meta:
+    name: Version
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      author: ${{ steps.meta.outputs.author }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        name: Read the version and check the tag
+        run: |
+          meta=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "orrery-app") | .version, .authors[0]')
+          version=$(sed -n 1p <<< "$meta")
+          author=$(sed -n 2p <<< "$meta")
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match the version in Cargo.toml ($version)"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "author=$author" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: Windows (MSI, zip)
+    needs: meta
+    runs-on: windows-2022
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      AUTHOR: ${{ needs.meta.outputs.author }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: Build
+        run: cargo build --release --locked -p orrery-app
+      - name: Install WiX
+        run: dotnet tool install --global wix --version 5.0.2
+      - name: MSI and zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          wix build packaging/windows/orrery.wxs -arch x64 `
+            -d "Version=$env:VERSION" -d "Manufacturer=$env:AUTHOR" `
+            -d ExePath=target/release/orrery.exe `
+            -d IconPath=crates/orrery-app/assets/orrery.ico `
+            -o "dist/Orrery-$env:VERSION-windows-x64.msi"
+          Compress-Archive -Path target/release/orrery.exe `
+            -DestinationPath "dist/Orrery-$env:VERSION-windows-x64.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    name: macOS (Apple Silicon dmg)
+    needs: meta
+    runs-on: macos-15
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      AUTHOR: ${{ needs.meta.outputs.author }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: Build
+        run: |
+          cargo build --release --locked -p orrery-app
+          [[ "$(lipo -archs target/release/orrery)" == arm64 ]]
+      - name: App and disk image
+        run: packaging/macos/make-dmg.sh target/release/orrery "$VERSION" "$AUTHOR" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist/*.dmg
+          if-no-files-found: error
+
+  linux:
+    name: Linux (deb, rpm, tar.gz)
+    needs: meta
+    runs-on: ubuntu-24.04
+    # Built against Ubuntu 22.04's glibc (2.35), so the packages also run on
+    # Ubuntu 22.04, Debian 12 and Fedora 36 or newer.
+    container: ubuntu:22.04
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - name: Build dependencies
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential pkg-config curl ca-certificates git \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libssl-dev libzstd-dev libasound2-dev dpkg-dev
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-ubuntu-22.04
+      - name: Build
+        run: cargo build --release --locked -p orrery-app
+      - name: Packaging tools
+        run: cargo install --locked cargo-deb@3.8.0 cargo-generate-rpm@0.21.1
+      - name: deb, rpm and tar.gz
+        run: |
+          mkdir -p dist
+          cargo deb -p orrery-app --no-build -o dist/
+          cargo generate-rpm -p crates/orrery-app -o dist/
+          stage="orrery-$VERSION-linux-x86_64"
+          mkdir -p "$stage/icons"
+          cp target/release/orrery packaging/linux/dev.orrery.Orrery.desktop "$stage/"
+          cp crates/orrery-app/assets/icons/orrery-logo.svg "$stage/icons/dev.orrery.Orrery.svg"
+          cp packaging/linux/icons/256.png "$stage/icons/dev.orrery.Orrery.png"
+          tar -czf "dist/$stage.tar.gz" "$stage"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Checksums and release
+    needs: [meta, windows, macos, linux]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      - name: Draft release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --draft --generate-notes --title "Orrery $VERSION"
+      - name: Dry run files
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: orrery-${{ env.VERSION }}-dry-run
+          path: dist/*

@@ -3,6 +3,8 @@ name = "orrery-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 description = "Orrery desktop application (GPUI / gpui-kit UI)"
 
 [[bin]]
@@ -16,3 +18,58 @@ orrery-kube.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+# Linux packages, built by the release workflow (cargo-deb, cargo-generate-rpm).
+# Vulkan or EGL and Wayland are loaded at run time, so they are listed by hand.
+[package.metadata.deb]
+name = "orrery"
+maintainer = "Stefan Opitz"
+copyright = "Stefan Opitz"
+extended-description = "Read-only desktop client for Kubernetes clusters."
+section = "devel"
+priority = "optional"
+depends = "$auto, libvulkan1 | libegl1, libwayland-client0"
+recommends = "mesa-vulkan-drivers"
+assets = [
+    ["target/release/orrery", "usr/bin/", "755"],
+    ["../../packaging/linux/dev.orrery.Orrery.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/linux/icons/16.png", "usr/share/icons/hicolor/16x16/apps/dev.orrery.Orrery.png", "644"],
+    ["../../packaging/linux/icons/32.png", "usr/share/icons/hicolor/32x32/apps/dev.orrery.Orrery.png", "644"],
+    ["../../packaging/linux/icons/48.png", "usr/share/icons/hicolor/48x48/apps/dev.orrery.Orrery.png", "644"],
+    ["../../packaging/linux/icons/64.png", "usr/share/icons/hicolor/64x64/apps/dev.orrery.Orrery.png", "644"],
+    ["../../packaging/linux/icons/128.png", "usr/share/icons/hicolor/128x128/apps/dev.orrery.Orrery.png", "644"],
+    ["../../packaging/linux/icons/256.png", "usr/share/icons/hicolor/256x256/apps/dev.orrery.Orrery.png", "644"],
+    ["../../packaging/linux/icons/512.png", "usr/share/icons/hicolor/512x512/apps/dev.orrery.Orrery.png", "644"],
+    ["assets/icons/orrery-logo.svg", "usr/share/icons/hicolor/scalable/apps/dev.orrery.Orrery.svg", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "orrery"
+summary = "Read-only desktop client for Kubernetes clusters"
+url = "https://github.com/stopinet/orrery"
+# The automatic list would also name libraries those pull in themselves.
+auto-req = "no"
+assets = [
+    { source = "target/release/orrery", dest = "/usr/bin/orrery", mode = "755" },
+    { source = "../../packaging/linux/dev.orrery.Orrery.desktop", dest = "/usr/share/applications/dev.orrery.Orrery.desktop", mode = "644" },
+    { source = "../../packaging/linux/icons/16.png", dest = "/usr/share/icons/hicolor/16x16/apps/dev.orrery.Orrery.png", mode = "644" },
+    { source = "../../packaging/linux/icons/32.png", dest = "/usr/share/icons/hicolor/32x32/apps/dev.orrery.Orrery.png", mode = "644" },
+    { source = "../../packaging/linux/icons/48.png", dest = "/usr/share/icons/hicolor/48x48/apps/dev.orrery.Orrery.png", mode = "644" },
+    { source = "../../packaging/linux/icons/64.png", dest = "/usr/share/icons/hicolor/64x64/apps/dev.orrery.Orrery.png", mode = "644" },
+    { source = "../../packaging/linux/icons/128.png", dest = "/usr/share/icons/hicolor/128x128/apps/dev.orrery.Orrery.png", mode = "644" },
+    { source = "../../packaging/linux/icons/256.png", dest = "/usr/share/icons/hicolor/256x256/apps/dev.orrery.Orrery.png", mode = "644" },
+    { source = "../../packaging/linux/icons/512.png", dest = "/usr/share/icons/hicolor/512x512/apps/dev.orrery.Orrery.png", mode = "644" },
+    { source = "assets/icons/orrery-logo.svg", dest = "/usr/share/icons/hicolor/scalable/apps/dev.orrery.Orrery.svg", mode = "644" },
+]
+
+[package.metadata.generate-rpm.requires]
+# The release builds on Ubuntu 22.04, so glibc 2.35 or newer.
+glibc = ">= 2.35"
+libxkbcommon = "*"
+libxkbcommon-x11 = "*"
+libxcb = "*"
+libwayland-client = "*"
+vulkan-loader = "*"
+
+[package.metadata.generate-rpm.recommends]
+mesa-vulkan-drivers = "*"

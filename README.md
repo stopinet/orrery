@@ -162,6 +162,24 @@ Out of scope for v0.1 (designed for, not built): editing/applying YAML, exec, po
 forwarding, split panes, Helm repositories (they live in the local Helm config, not
 the cluster), the Tailscale / NetBird / Cloudflare providers, plugins.
 
+## Install
+
+Release builds are attached to the repository's GitHub Releases (see
+[Releasing](#releasing)). None are signed yet.
+
+| Platform | File | Notes |
+| --- | --- | --- |
+| Windows 10/11 (x64) | `Orrery-<version>-windows-x64.msi` | Installs for the current user, no administrator rights: `%LOCALAPPDATA%\Programs\Orrery`, a Start menu entry, removable in Settings › Apps; a newer version replaces the older one. SmartScreen warns until the build is signed (*More info › Run anyway*). The `.zip` holds the bare `orrery.exe`. |
+| macOS 11+ (Apple Silicon) | `Orrery-<version>-macos-arm64.dmg` | Drag Orrery to Applications. Not notarized yet: the first launch is blocked until it is allowed in System Settings › Privacy & Security › *Open Anyway*. |
+| Ubuntu 22.04+, Debian 12+ | `orrery_<version>-1_amd64.deb` | `sudo apt install ./orrery_<version>-1_amd64.deb` |
+| Fedora 36+ | `orrery-<version>-1.x86_64.rpm` | `sudo dnf install ./orrery-<version>-1.x86_64.rpm` |
+| Other Linux (x86_64, glibc 2.35+) | `orrery-<version>-linux-x86_64.tar.gz` | The binary, a `.desktop` file and the icon. Needs Vulkan or EGL, libxkbcommon and libxcb. |
+
+Started from the Finder or the Dock, the macOS app takes the environment of the login
+shell (`$SHELL -l -i`, at most 5 s) so that exec credential plugins installed with
+Homebrew and a `KUBECONFIG` set in `~/.zprofile` or `~/.zshrc` are found, as in a
+terminal. Started from a terminal it uses the terminal's environment.
+
 ## Build and run
 
 Requirements: Rust 1.95+ (tested with 1.100). On Linux also:
@@ -204,6 +222,37 @@ icon for Explorer, the taskbar and Alt+Tab (`crates/orrery-app/build.rs` embeds
 `assets/orrery.ico` when building with the MSVC toolchain, the Rust default on Windows).
 
 Keyboard: Ctrl+K / ⌘K palette, Alt+←/→ or Ctrl/⌘+[ ] back and forward, Esc closes the palette.
+
+## Releasing
+
+`.github/workflows/release.yml` builds the installers. Pushing a tag that matches the
+version in `Cargo.toml` (`[workspace.package]`) builds them and attaches them, with a
+`SHA256SUMS` file, to a draft GitHub Release to check and publish by hand:
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+Run from the Actions tab instead (*Run workflow*), it is a dry run: the same files as
+one workflow artifact, no release. The version must be plain `x.y.z` (MSI and RPM
+versions take no pre-release suffix).
+
+- Windows: `cargo build` on `windows-2022`, then WiX 5 with `packaging/windows/orrery.wxs`.
+  `build.rs` puts the icon and the version (publisher: the first of the workspace
+  `authors`) into `orrery.exe`.
+- macOS: `macos-15` (Apple Silicon); `packaging/macos/make-dmg.sh` makes `Orrery.app`
+  (`Info.plist`, `Orrery.icns`, ad-hoc signature) and the disk image.
+- Linux: built in an `ubuntu:22.04` container for glibc 2.35, packaged with `cargo-deb`
+  and `cargo-generate-rpm` from the metadata in `crates/orrery-app/Cargo.toml`, with the
+  `.desktop` file and icons from `packaging/linux`. Vulkan or EGL and Wayland are
+  loaded at run time, so the packages name them by hand.
+
+Release binaries have their symbols stripped; a panic still logs its file and line.
+Signing (Azure Artifact Signing for Windows, Developer ID and notarization for macOS)
+is not set up yet.
+
+The icons in `packaging/` are the logo (`crates/orrery-app/assets/icons/orrery-logo.svg`)
+rendered at each size; the macOS one has the usual margin around it.
 
 ## Architecture
 
@@ -292,7 +341,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 Unit tests cover the store, filtering and sorting, status tabs, gauge colour rules,
-quantities, health ranking, the log buffer, the log file (folder per platform, size cap, roll-over, copies running at once, retry after a failure, file modes), log search (words, exclusions, phrases, highlights) and which pods a page's logs show, fuzzy search, YAML output, kubeconfig and
+quantities, health ranking, the log buffer, the log file (folder per platform, size cap, roll-over, copies running at once, retry after a failure, file modes), the Windows resource file (icon and version layout), the macOS login shell environment (startup noise, time limit), log search (words, exclusions, phrases, highlights) and which pods a page's logs show, fuzzy search, YAML output, kubeconfig and
 context parsing (multiple files, merge order), object conversion (including the
 generic kinds, Helm releases and CRD printer columns), the JSONPath subset, the custom
 kind registry and navigation, and the resource graphs: the Flux tree and layout,
