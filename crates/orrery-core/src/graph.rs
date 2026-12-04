@@ -309,6 +309,47 @@ impl Graph {
     pub fn problems(&self) -> usize {
         self.problem_ids.len()
     }
+
+    /// The nodes showing the same object as node `i`, `i` included, when the
+    /// object is drawn more than once (a pod under its ReplicaSet and under
+    /// each Service that selects it); empty otherwise.
+    pub fn copies(&self, i: usize) -> Vec<usize> {
+        let Some(n) = self.nodes.get(i).filter(|n| n.key.is_some()) else {
+            return Vec::new();
+        };
+        let copies: Vec<usize> = (0..self.nodes.len())
+            .filter(|&j| self.nodes[j].id == n.id)
+            .collect();
+        if copies.len() > 1 { copies } else { Vec::new() }
+    }
+
+    /// Where the copies of node `i` sit, for the graph's hint line:
+    /// "Pod web-1 is drawn 2×: under ReplicaSet web-7d9f8 and Service web".
+    pub fn copies_caption(&self, i: usize) -> Option<String> {
+        let copies = self.copies(i);
+        if copies.is_empty() {
+            return None;
+        }
+        let places: Vec<String> = copies
+            .iter()
+            .map(|&j| match self.nodes[j].parent.map(|p| &self.nodes[p]) {
+                Some(p) => format!("{} {}", p.kind, p.name),
+                None => "the top".into(),
+            })
+            .collect();
+        let places = match places.split_last() {
+            Some((last, [])) => last.clone(),
+            Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+            None => String::new(),
+        };
+        let n = &self.nodes[i];
+        Some(format!(
+            "{} {} is drawn {}×: under {places}",
+            n.kind,
+            n.name,
+            copies.len()
+        ))
+    }
 }
 
 /// How to build a graph.
@@ -2414,6 +2455,22 @@ pub(crate) mod tests {
         let g = build(&store, &k.key, &opts(&HashSet::new(), &|_| true)).unwrap();
         let crashing = g.nodes.iter().filter(|n| n.name == "web-new-b").count();
         assert_eq!((crashing, g.problems()), (2, 1));
+        // Either copy finds both, and says where they are.
+        let first = g.nodes.iter().position(|n| n.name == "web-new-b").unwrap();
+        let copies = g.copies(first);
+        assert_eq!(copies.len(), 2);
+        assert!(copies.contains(&first));
+        assert_eq!(g.copies(copies[1]), copies);
+        let caption = g.copies_caption(copies[1]).unwrap();
+        assert!(
+            caption.starts_with("Pod web-new-b is drawn 2×: under ReplicaSet "),
+            "{caption}"
+        );
+        assert!(caption.ends_with(" and Service web"), "{caption}");
+        // Objects drawn once, and the root, have none.
+        let rs = g.nodes.iter().position(|n| n.kind == "ReplicaSet").unwrap();
+        assert!(g.copies(rs).is_empty() && g.copies_caption(rs).is_none());
+        assert!(g.copies(g.root).is_empty());
         let all = Options {
             expanded: &HashSet::new(),
             expand_all: true,

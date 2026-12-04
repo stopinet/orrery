@@ -35,6 +35,8 @@ const MAX_ZOOM: f32 = 2.;
 const EDGE: u32 = 0x3A4452;
 /// Selector, route and reference edges (a Service's pods, a workload's ConfigMaps).
 const SELECT_EDGE: u32 = 0x3E5F86;
+/// What is not part of a highlighted object's copies fades to this.
+const DIMMED: f32 = 0.3;
 
 /// Pan, zoom and expanded groups, remembered per object so that going back
 /// to a graph shows it as it was left.
@@ -103,6 +105,9 @@ pub struct GraphPanel {
     /// Something was just opened: bring what it added into view on the next
     /// paint that knows the viewport.
     reveal: Option<Reveal>,
+    /// The node under the pointer when its object is drawn more than once
+    /// (index and id: the id is checked against a rebuilt graph).
+    hovered: Option<(usize, String)>,
     _subs: Vec<Subscription>,
 }
 
@@ -120,6 +125,7 @@ impl GraphPanel {
             viewport: Rc::new(Cell::new(None)),
             graph: Throttled::new(REBUILD_EVERY),
             reveal: None,
+            hovered: None,
             _subs: subs,
         }
     }
@@ -160,12 +166,16 @@ impl GraphPanel {
     }
 
     /// `parent_ns`: whether `n` is named without its namespace: its parent
-    /// shares it (a node's pods are not), or it is the root.
+    /// shares it (a node's pods are not), or it is the root. `has_copies`: its
+    /// object is drawn more than once, so hovering it highlights them all.
+    /// `lit`: while some object's copies are highlighted, whether `n` is one.
     fn render_node(
         &self,
         i: usize,
         n: &Node,
         parent_ns: bool,
+        has_copies: bool,
+        lit: Option<bool>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let z = self.view.zoom;
@@ -214,6 +224,8 @@ impl GraphPanel {
         let is_root = n.key.as_ref() == Some(&self.key);
         let border = if is_root {
             c(ACCENT)
+        } else if lit == Some(true) {
+            c(LINK)
         } else if n.problem {
             c(DANGER)
         } else {
@@ -309,7 +321,26 @@ impl GraphPanel {
             .flex()
             .rounded(px(7. * z))
             .border_1()
+            .when(lit == Some(true), |d| d.border_2())
             .border_color(border)
+            .when(lit == Some(false), |d| d.opacity(DIMMED))
+            .when(has_copies, |d| {
+                let id = n.id.clone();
+                d.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                    // Nodes slide under a still pointer while panning.
+                    if this.dragged {
+                        return;
+                    }
+                    let here = this.hovered.as_ref().is_some_and(|(at, _)| *at == i);
+                    if *hovered && !here {
+                        this.hovered = Some((i, id.clone()));
+                        cx.notify();
+                    } else if !*hovered && here {
+                        this.hovered = None;
+                        cx.notify();
+                    }
+                }))
+            })
             .when(is_group, |d| d.border_dashed())
             .bg(c(if n.problem { PROBLEM_ROW_BG } else { PANEL }))
             .overflow_hidden()
@@ -388,6 +419,18 @@ impl GraphPanel {
             .children(toggle)
             .into_any_element()
     }
+}
+
+/// A line from a parent to a child, at zoom 1.
+struct Edge {
+    from: Point<f32>,
+    to: Point<f32>,
+    /// On the way to a problem.
+    bad: bool,
+    /// A selector, route or reference rather than ownership.
+    selected: bool,
+    /// While some object's copies are highlighted: whether this leads to one.
+    lit: Option<bool>,
 }
 
 /// Top-left corner of a node at zoom 1.
@@ -552,20 +595,37 @@ impl Render for GraphPanel {
         let z = self.view.zoom;
         let pan = self.view.pan;
 
-        // Edges: parent's right edge to child's left edge, problem paths in red.
-        let edges: Vec<(Point<f32>, Point<f32>, bool, bool)> = g
+        // The copies of the object under the pointer, when it has several.
+        let lit: HashSet<usize> = self
+            .hovered
+            .as_ref()
+            .filter(|(i, id)| g.nodes.get(*i).is_some_and(|n| n.id == *id))
+            .map(|(i, _)| g.copies(*i).into_iter().collect())
+            .unwrap_or_default();
+        let caption = self
+            .hovered
+            .as_ref()
+            .filter(|_| !lit.is_empty())
+            .and_then(|(i, _)| g.copies_caption(*i));
+        let lit_state = |i: usize| (!lit.is_empty()).then(|| lit.contains(&i));
+
+        // Edges: parent's right edge to child's left edge, problem paths in red;
+        // while copies are highlighted, the lines to them stand out.
+        let edges: Vec<Edge> = g
             .nodes
             .iter()
-            .filter_map(|n| {
+            .enumerate()
+            .filter_map(|(i, n)| {
                 let p = &g.nodes[n.parent?];
                 let (px_, py) = position(p);
                 let (cx_, cy) = position(n);
-                Some((
-                    point(px_ + NODE_W, py + NODE_H / 2.),
-                    point(cx_, cy + NODE_H / 2.),
-                    n.problem_below,
-                    n.selected,
-                ))
+                Some(Edge {
+                    from: point(px_ + NODE_W, py + NODE_H / 2.),
+                    to: point(cx_, cy + NODE_H / 2.),
+                    bad: n.problem_below,
+                    selected: n.selected,
+                    lit: lit_state(i),
+                })
             })
             .collect();
         let viewport = self.viewport.clone();
@@ -588,24 +648,41 @@ impl Render for GraphPanel {
                         bounds.origin.y + pan.y + px(p.y * z),
                     )
                 };
-                // Healthy edges first so problem edges draw on top.
-                for problem in [false, true] {
-                    for (from, to, bad, selected) in &edges {
-                        if *bad != problem {
+                // Healthy edges first so problem edges draw on top, and the
+                // highlighted ones over both.
+                for (problem, top) in [(false, false), (true, false), (false, true), (true, true)] {
+                    for Edge {
+                        from,
+                        to,
+                        bad,
+                        selected,
+                        lit,
+                    } in &edges
+                    {
+                        if *bad != problem || (*lit == Some(true)) != top {
                             continue;
                         }
                         let mid = (from.x + to.x) / 2.;
-                        let mut path =
-                            PathBuilder::stroke(px((if problem { 1.8 } else { 1.2 }) * z.max(0.6)));
+                        let width = match (lit, problem) {
+                            (Some(true), _) => 2.6,
+                            (_, true) => 1.8,
+                            _ => 1.2,
+                        };
+                        let mut path = PathBuilder::stroke(px(width * z.max(0.6)));
                         path.move_to(at(*from));
                         path.cubic_bezier_to(at(*to), at(point(mid, from.y)), at(point(mid, to.y)));
                         if let Ok(path) = path.build() {
-                            let color = match (problem, selected) {
-                                (true, _) => DANGER,
-                                (false, true) => SELECT_EDGE,
-                                (false, false) => EDGE,
+                            let color = match (problem, selected, lit) {
+                                (true, ..) => DANGER,
+                                (false, _, Some(true)) => LINK,
+                                (false, true, _) => SELECT_EDGE,
+                                (false, false, _) => EDGE,
                             };
-                            window.paint_path(path, c(color));
+                            let mut color = c(color);
+                            if *lit == Some(false) {
+                                color.a = DIMMED;
+                            }
+                            window.paint_path(path, color);
                         }
                     }
                 }
@@ -627,7 +704,8 @@ impl Render for GraphPanel {
                     || n.parent
                         .and_then(|p| g.nodes.get(p))
                         .is_none_or(|p| p.namespace.is_some());
-                self.render_node(i, n, parent_ns, cx)
+                let has_copies = !g.copies(i).is_empty();
+                self.render_node(i, n, parent_ns, has_copies, lit_state(i), cx)
             })
             .collect();
         let zoom_btn = |id: &'static str, label: &'static str| {
@@ -775,16 +853,20 @@ impl Render for GraphPanel {
                     .rounded(px(6.))
                     .bg(c(TABLE))
                     .text_size(px(11.5))
-                    .text_color(c(FAINT))
-                    .child(
-                        if matches!(self.key.kind, Kind::Kustomization | Kind::HelmRelease) {
-                            "Drag to pan · Ctrl + scroll to zoom · click a node to open it, \
+                    .text_color(c(if caption.is_some() { TEXT_SOFT } else { FAINT }))
+                    .child(if let Some(caption) = caption {
+                        SharedString::from(caption)
+                    } else {
+                        SharedString::from(
+                            if matches!(self.key.kind, Kind::Kustomization | Kind::HelmRelease) {
+                                "Drag to pan · Ctrl + scroll to zoom · click a node to open it, \
                          + to open a nested one · blue lines: pods a Service selects"
-                        } else {
-                            "Drag to pan · Ctrl + scroll to zoom · click a node to open it · \
+                            } else {
+                                "Drag to pan · Ctrl + scroll to zoom · click a node to open it · \
                          blue lines: selected, routed to or referenced, not owned"
-                        },
-                    ),
+                            },
+                        )
+                    }),
             )
             .into_any_element()
     }

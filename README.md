@@ -72,7 +72,10 @@ view across clusters.
   object or a "N more" node brings what it added into view, zooming out only as far
   as needed. While kinds the graph needs are still loading, the problem count reads
   "N+" with *Loading…*. Tab, zoom, pan and opened nodes are remembered when you go
-  back.
+  back. Being a tree, it draws an object once under each parent (a pod under its
+  ReplicaSet and under every Service that selects it); hovering one copy lights up
+  all of them and the lines to them, dims the rest, and the hint line says where
+  they are ("drawn 2×: under ReplicaSet … and Service …"). This works in every graph.
 - **Workload graphs**: Deployments, StatefulSets, DaemonSets, Jobs and CronJobs get
   the same *Graph* tab: their ReplicaSets and pods, the ConfigMaps, Secrets and
   claims their pods use (a missing one is flagged; optional ones, and any while no
