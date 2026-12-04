@@ -3,7 +3,8 @@
 A native, multi-cluster Kubernetes desktop client written in Rust: GPUI through
 [gpui-kit](https://github.com/longbridge/gpui-kit) for a GPU-rendered UI,
 [kube-rs](https://kube.rs) for the cluster layer. This is **v0.1, the MVP**:
-read-only, every kubeconfig context as an independent live session, and one combined
+read-only apart from a few confirmed actions (reconcile, suspend and resume Flux
+objects, restart a workload, delete a pod), every kubeconfig context as an independent live session, and one combined
 view across clusters.
 
 ![Cluster hub](docs/screenshots/hub.png)
@@ -25,7 +26,7 @@ view across clusters.
 - **Cluster hub**: one card per kubeconfig context with its colour, distribution,
   server version, state (Connecting, Live, Degraded, Auth expired, Offline), node,
   pod and warning counts, provider and a *Production · read-only* badge for contexts
-  whose name contains `prod`. Open, Retry or Sign in again.
+  whose name contains `prod` (see *Actions* for allowing changes there). Open, Retry or Sign in again.
 - **Sidebar** as in the design: back/forward, multi-select cluster switcher, search
   (Ctrl/⌘K), collapsible groups with a guide line, GitOps group only when Flux CRDs
   exist (red dot when a Flux object fails).
@@ -140,6 +141,26 @@ view across clusters.
   template diff, normalised as in Compare. Revisions are fetched when the tab
   opens and again when the workload changes (at most every 2 s), not watched:
   they carry whole pod templates. Read-only: there is no rollback.
+- **Actions**: the few changes Orrery makes, as buttons in a detail page's header:
+  *Reconcile*, *Suspend* and *Resume* on Kustomizations, HelmReleases and Flux
+  sources (as `flux reconcile`, `flux suspend` and `flux resume`: the
+  `reconcile.fluxcd.io/requestedAt` annotation and `spec.suspend`; a suspended
+  object offers only Resume), *Restart* on Deployments, StatefulSets and DaemonSets
+  (as `kubectl rollout restart`: the pod template's
+  `kubectl.kubernetes.io/restartedAt` annotation) and *Delete pod* on pods. Each
+  asks first in a dialog that names the cluster, says what will happen (a pod
+  nothing owns is gone for good) and shows the exact merge patch or delete; only a
+  click on its button sends it. Each change is one request for that one object,
+  sent with the field manager `orrery` and the object's uid as a guard: if the
+  object was deleted and created again under the same name since the page loaded,
+  nothing changes and the dialog's notification says so. The outcome appears as a
+  notification (a refusal, such as missing RBAC permissions, shows the API server's
+  reason and stays until dismissed), and every attempt and its result goes to the
+  log file (`orrery::actions`). Production contexts (name contains `prod`) stay
+  read-only, with the buttons greyed out, until *Allow changes…* is confirmed by
+  typing the context name; that lasts until *Lock* or until Orrery quits, and is
+  never saved. Editing YAML, scaling, rollback, exec and port forwarding are not
+  offered.
 - **Logs**: follow, container picker (or all containers), previous instance, all
   replicas merged and colour-coded per pod, search, wrap, error lines highlighted.
   Search keeps lines that contain every word, in any order and ignoring case;
@@ -161,8 +182,8 @@ view across clusters.
   newest revision) are always searched; other kinds (RBAC, storage, custom resources,
   ...) are searched once a table has loaded them, without starting extra watches.
 
-Out of scope for v0.1 (designed for, not built): editing/applying YAML, exec, port
-forwarding, split panes, Helm repositories (they live in the local Helm config, not
+Out of scope for v0.1 (designed for, not built): editing/applying YAML, scaling,
+rollback, exec, port forwarding, split panes, Helm repositories (they live in the local Helm config, not
 the cluster), the Tailscale / NetBird / Cloudflare providers, plugins.
 
 ## Install
@@ -355,13 +376,16 @@ pages declare their watches again, and usage history (the window, polls too clos
 together, a workload summing replaced pods and its bounds, gaps in polling), the
 line diff (minimal against a reference LCS on random texts, collapsed rows,
 thousands of lines), what comparing across clusters ignores and how Secret keys
-compare without their values, and rollout history (ordering, templates from
-ReplicaSets and ControllerRevisions, which revision is current, what changed).
+compare without their values, rollout history (ordering, templates from
+ReplicaSets and ControllerRevisions, which revision is current, what changed), and
+the actions (which objects offer which, the exact patches with their uid guard,
+what the dialog shows, the production unlock) with RFC 3339 timestamps.
 
 Integration tests run against the kind clusters (sessions and discovery, combined
 pod watch with problem pods, watch latency, log streaming across replicas, Secret
 redaction and fingerprinting for Compare, a Deployment's revisions, offline and auth-expired contexts, generic kinds, Helm releases and custom
-resource discovery with printer columns):
+resource discovery with printer columns, and the actions: restart, delete pod and
+Flux reconcile, suspend and resume, each refused for a stale uid):
 
 ```bash
 cargo test -p orrery-kube --test kind -- --ignored --test-threads=1

@@ -572,3 +572,139 @@ fn initial_load_timing() {
     assert!(n >= 3000);
     assert!(first.unwrap() <= done);
 }
+
+fn dev_client(rt: &tokio::runtime::Runtime) -> kube::Client {
+    rt.block_on(async {
+        let kc = kubeconfig::load();
+        let opts = kube::config::KubeConfigOptions {
+            context: Some(dev().to_string()),
+            ..Default::default()
+        };
+        let cfg = kube::Config::from_custom_kubeconfig(kc.merged, &opts)
+            .await
+            .unwrap();
+        kube::Client::try_from(cfg).unwrap()
+    })
+}
+
+#[test]
+#[ignore]
+fn actions_restart_delete_and_flux_with_a_uid_guard() {
+    use k8s_openapi::api::apps::v1::Deployment;
+    use orrery_core::actions::{Action, RECONCILE_ANNOTATION, RESTART_ANNOTATION};
+
+    let m = manager();
+    let store = m.store();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let client = dev_client(&rt);
+    let act = |obj: &orrery_core::Object, a: Action| rt.block_on(m.act(obj, a)).unwrap();
+    let fetch = |key: &ObjectKey| rt.block_on(m.fetch_object(key)).unwrap().unwrap();
+
+    // A throwaway Deployment, running the image the sample workloads use.
+    let deployments: Api<Deployment> = Api::namespaced(client.clone(), "default");
+    let image = rt
+        .block_on(Api::<Deployment>::namespaced(client.clone(), "payments").get("cache"))
+        .unwrap()
+        .spec
+        .and_then(|s| s.template.spec)
+        .map(|p| p.containers[0].image.clone().unwrap())
+        .unwrap();
+    let name = format!("orrery-actions-{}", std::process::id());
+    let d: Deployment = serde_json::from_value(serde_json::json!({
+        "metadata": {"name": name},
+        "spec": {
+            "replicas": 1,
+            "selector": {"matchLabels": {"app": name}},
+            "template": {
+                "metadata": {"labels": {"app": name}},
+                "spec": {"containers": [{
+                    "name": "main", "image": image,
+                    "command": ["sh", "-c", "sleep 3600"]
+                }]}
+            }
+        }
+    }))
+    .unwrap();
+    rt.block_on(deployments.create(&PostParams::default(), &d))
+        .unwrap();
+    let cleanup = || {
+        let _ = rt.block_on(deployments.delete(&name, &DeleteParams::default()));
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        m.watch(
+            &[dev()],
+            &[Kind::Deployment, Kind::Pod, Kind::Kustomization],
+        );
+        let key = ObjectKey::new(dev(), Kind::Deployment, Some("default"), &name);
+        wait_for("deployment in store", Duration::from_secs(20), || {
+            store.get(&key).is_some()
+        });
+        let deploy = store.get(&key).unwrap();
+
+        // Restart stamps the pod template.
+        act(&deploy, Action::Restart).unwrap();
+        let v = fetch(&key);
+        let ann = &v["spec"]["template"]["metadata"]["annotations"][RESTART_ANNOTATION];
+        assert!(ann.as_str().is_some_and(|t| t.ends_with('Z')), "{v}");
+
+        // A stale page (the object was recreated under the same name) changes nothing.
+        let mut stale = (*deploy).clone();
+        stale.uid = "00000000-0000-0000-0000-000000000000".into();
+        let err = act(&stale, Action::Restart).unwrap_err();
+        assert!(err.contains("created again"), "{err}");
+        eprintln!("stale patch: {err}");
+
+        // Deleting a pod: its ReplicaSet makes a new one; a stale uid deletes nothing.
+        let pod_of = || {
+            store.list(&[dev()], Kind::Pod).into_iter().find(|p| {
+                p.key.namespace() == "default"
+                    && p.labels.iter().any(|(k, v)| k == "app" && *v == name)
+                    && !p.pod().is_some_and(|i| i.deleting)
+            })
+        };
+        wait_for("a pod", Duration::from_secs(60), || pod_of().is_some());
+        let pod = pod_of().unwrap();
+        let mut stale = (*pod).clone();
+        stale.uid = "00000000-0000-0000-0000-000000000000".into();
+        let err = act(&stale, Action::DeletePod).unwrap_err();
+        assert!(err.contains("created again"), "{err}");
+        assert!(
+            rt.block_on(m.fetch_object(&pod.key)).unwrap().is_ok(),
+            "stale delete removed the pod"
+        );
+        act(&pod, Action::DeletePod).unwrap();
+        wait_for(
+            "the pod gone or terminating",
+            Duration::from_secs(20),
+            || {
+                store
+                    .get(&pod.key)
+                    .is_none_or(|p| p.pod().is_some_and(|i| i.deleting))
+            },
+        );
+
+        // Flux: reconcile, suspend and resume the dev cluster's `apps` Kustomization.
+        let kkey = ObjectKey::new(dev(), Kind::Kustomization, Some("flux-system"), "apps");
+        wait_for("kustomization in store", Duration::from_secs(20), || {
+            store.get(&kkey).is_some()
+        });
+        let k = store.get(&kkey).unwrap();
+        act(&k, Action::Reconcile).unwrap();
+        let v = fetch(&kkey);
+        assert!(
+            v["metadata"]["annotations"][RECONCILE_ANNOTATION].is_string(),
+            "{v}"
+        );
+        act(&k, Action::Suspend).unwrap();
+        assert_eq!(fetch(&kkey)["spec"]["suspend"], true);
+        act(&k, Action::Resume).unwrap();
+        assert_eq!(fetch(&kkey)["spec"]["suspend"], false);
+    }));
+    cleanup();
+    if let Err(e) = result {
+        std::panic::resume_unwind(e);
+    }
+}

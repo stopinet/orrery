@@ -75,6 +75,16 @@ pub fn primary_btn(id: impl Into<ElementId>, label: impl Into<SharedString>) -> 
     styled_btn(id, label, ACCENT, 0x5182C2, ACCENT, 0xFFFFFF)
 }
 
+/// A red button for a change that takes something away.
+pub fn danger_btn(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    styled_btn(id, label, 0x8E3B36, 0xA4463F, 0x8E3B36, 0xFFFFFF)
+}
+
+/// `.btn` that does nothing: dimmed, no pointer.
+pub fn disabled_btn(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    styled_btn(id, label, CONTROL_BG, CONTROL_BG, BORDER_SOFT, DISABLED).cursor_default()
+}
+
 fn styled_btn(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,

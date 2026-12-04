@@ -1,5 +1,6 @@
 //! Orrery: a native, multi-cluster Kubernetes desktop client.
 
+mod actions;
 mod app;
 mod assets;
 mod logfile;

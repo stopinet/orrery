@@ -1656,7 +1656,6 @@ impl Render for DetailPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let object = self.object(cx);
         let is_pod = self.key.kind == Kind::Pod;
-        let production = self.key.cluster.is_production();
         let event_count = self
             .events(cx)
             .iter()
@@ -1811,26 +1810,12 @@ impl Render for DetailPage {
                             )
                             .when_some(status, |d, (text, tone)| d.child(tone_pill(text, tone))),
                     )
-                    .child(
-                        h_flex()
-                            .gap(px(8.))
-                            .when(production, |d| {
-                                d.child(
-                                    pill("Production · read-only", c(DANGER_TEXT), c(DANGER_BG))
-                                        .h(px(34.))
-                                        .px(px(12.))
-                                        .rounded(px(8.)),
-                                )
-                            })
-                            .when(!production, |d| {
-                                d.child(
-                                    pill("Read-only", c(MUTED), c(NEUTRAL_BG))
-                                        .h(px(34.))
-                                        .px(px(12.))
-                                        .rounded(px(8.)),
-                                )
-                            }),
-                    ),
+                    .child(crate::actions::header_controls(
+                        &self.state,
+                        object.as_ref(),
+                        &self.key.cluster,
+                        cx,
+                    )),
             )
             .child(tabs)
             .child(div().flex_1().min_h_0().child(body))

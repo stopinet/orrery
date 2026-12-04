@@ -92,6 +92,9 @@ pub struct AppState {
     pub flux_failing: HashMap<Kind, usize>,
     /// Namespace filter for the next resource page that opens (Health drill-down).
     pub pending_namespace: Option<String>,
+    /// Production clusters the user allowed changes to, until Orrery quits
+    /// (see [`orrery_core::actions::needs_unlock`]).
+    writable: BTreeSet<ClusterId>,
     /// Startup timestamp for measuring time-to-first-list.
     pub started: std::time::Instant,
     /// Detail view state per object; a `RefCell` so views can record it while
@@ -118,6 +121,7 @@ impl AppState {
             history: History::new(Page::Clusters),
             flux_failing: HashMap::new(),
             pending_namespace: None,
+            writable: BTreeSet::new(),
             started: crate::START
                 .get()
                 .copied()
@@ -224,6 +228,24 @@ impl AppState {
             self.manager
                 .watch(&flux_clusters, &[Kind::HelmRelease, Kind::Kustomization]);
         }
+    }
+
+    /// Whether the action buttons may change `cluster`: always for other
+    /// clusters, for a production one once the user allowed it.
+    pub fn may_change(&self, cluster: &ClusterId) -> bool {
+        !orrery_core::actions::needs_unlock(cluster) || self.writable.contains(cluster)
+    }
+
+    pub fn allow_changes(&mut self, cluster: &ClusterId, cx: &mut Context<Self>) {
+        tracing::info!(target: "orrery::actions", cluster = %cluster, "changes allowed");
+        self.writable.insert(cluster.clone());
+        cx.notify();
+    }
+
+    pub fn lock(&mut self, cluster: &ClusterId, cx: &mut Context<Self>) {
+        tracing::info!(target: "orrery::actions", cluster = %cluster, "locked");
+        self.writable.remove(cluster);
+        cx.notify();
     }
 
     pub fn note_first_frame(&mut self) {

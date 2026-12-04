@@ -1,0 +1,368 @@
+//! The few changes Orrery can make to a cluster, and exactly what each sends.
+//!
+//! Everything else in Orrery is read-only. These are the "I found the problem,
+//! now nudge it" actions: ask Flux to reconcile, suspend or resume it, restart
+//! a workload's pods, delete a pod. Each is a single merge patch or delete of
+//! one object, described here so the confirmation dialog can show the user the
+//! exact change before it is sent.
+//!
+//! Production clusters (see [`crate::cluster::is_production`]) stay read-only
+//! until the user allows changes for that cluster, which lasts until Orrery
+//! quits.
+
+use serde_json::{Value, json};
+
+use crate::object::{Object, ObjectData};
+use crate::{Kind, ObjectKey};
+
+/// The annotation Flux controllers watch to reconcile now (`flux reconcile`).
+pub const RECONCILE_ANNOTATION: &str = "reconcile.fluxcd.io/requestedAt";
+/// The pod template annotation `kubectl rollout restart` sets.
+pub const RESTART_ANNOTATION: &str = "kubectl.kubernetes.io/restartedAt";
+/// Field manager recorded on Orrery's patches.
+pub const FIELD_MANAGER: &str = "orrery";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Action {
+    /// Ask a Flux object's controller to reconcile now.
+    Reconcile,
+    /// Stop Flux reconciling an object (`spec.suspend: true`).
+    Suspend,
+    /// Let Flux reconcile it again, right away.
+    Resume,
+    /// Replace a workload's pods with a rolling update.
+    Restart,
+    /// Delete a pod (its controller, if any, creates a new one).
+    DeletePod,
+}
+
+/// What an action sends.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Request {
+    /// A JSON merge patch (`application/merge-patch+json`).
+    MergePatch(Value),
+    /// A delete, only if the object still has this uid (a pod recreated under
+    /// the same name since the page was drawn is left alone).
+    Delete { uid: String },
+}
+
+impl Action {
+    pub fn label(self) -> &'static str {
+        match self {
+            Action::Reconcile => "Reconcile",
+            Action::Suspend => "Suspend",
+            Action::Resume => "Resume",
+            Action::Restart => "Restart",
+            Action::DeletePod => "Delete pod",
+        }
+    }
+
+    /// Past tense, for the notification once the cluster accepted it.
+    pub fn done(self) -> &'static str {
+        match self {
+            Action::Reconcile => "Reconcile requested",
+            Action::Suspend => "Suspended",
+            Action::Resume => "Resumed",
+            Action::Restart => "Restart started",
+            Action::DeletePod => "Deleted",
+        }
+    }
+
+    /// Whether the action takes something away (the confirm button is red).
+    pub fn destructive(self) -> bool {
+        matches!(self, Action::Suspend | Action::DeletePod)
+    }
+
+    /// The confirmation dialog's question: "Restart Deployment web?",
+    /// "Delete pod web-1?".
+    pub fn title(self, obj: &Object) -> String {
+        match self {
+            Action::DeletePod => format!("Delete pod {}?", obj.key.name),
+            _ => format!(
+                "{} {} {}?",
+                self.label(),
+                obj.key.kind.meta().kind,
+                obj.key.name
+            ),
+        }
+    }
+
+    /// What it does to `obj`, in a sentence, for the confirmation dialog.
+    pub fn explain(self, obj: &Object) -> String {
+        let kind = obj.key.kind.meta().kind;
+        match self {
+            Action::Reconcile => format!(
+                "Asks Flux to reconcile this {kind} now instead of at its next interval. \
+                 Nothing in Git changes."
+            ),
+            Action::Suspend => format!(
+                "Flux stops reconciling this {kind}: changes in Git are not applied and \
+                 drift is not corrected until it is resumed. What it applied keeps running."
+            ),
+            Action::Resume => format!("Flux reconciles this {kind} again, starting right away."),
+            Action::Restart => format!(
+                "Replaces every pod of this {kind} with a rolling update, as \
+                 kubectl rollout restart does. The pod template is otherwise unchanged."
+            ),
+            Action::DeletePod => match obj.owners.iter().find(|o| o.controller) {
+                Some(owner) => format!(
+                    "Deletes this pod; its {} {} creates a new one.",
+                    owner.kind, owner.name
+                ),
+                None => "Deletes this pod. Nothing owns it, so nothing creates it again: \
+                         it is gone for good."
+                    .to_string(),
+            },
+        }
+    }
+
+    /// What is sent, with `now` (RFC 3339) as the requested or restart time.
+    pub fn request(self, obj: &Object, now: &str) -> Request {
+        // The uid makes a patch fail rather than change an object that was
+        // deleted and created again under the same name.
+        let uid = obj.uid.as_str();
+        match self {
+            Action::Reconcile => Request::MergePatch(json!({
+                "metadata": { "uid": uid, "annotations": { RECONCILE_ANNOTATION: now } }
+            })),
+            Action::Suspend => Request::MergePatch(json!({
+                "metadata": { "uid": uid },
+                "spec": { "suspend": true }
+            })),
+            // As `flux resume`: unsuspend and ask for a reconcile at once.
+            Action::Resume => Request::MergePatch(json!({
+                "metadata": { "uid": uid, "annotations": { RECONCILE_ANNOTATION: now } },
+                "spec": { "suspend": false }
+            })),
+            Action::Restart => Request::MergePatch(json!({
+                "metadata": { "uid": uid },
+                "spec": { "template": { "metadata": { "annotations": { RESTART_ANNOTATION: now } } } }
+            })),
+            Action::DeletePod => Request::Delete {
+                uid: uid.to_string(),
+            },
+        }
+    }
+}
+
+impl Request {
+    /// The change as the dialog shows it: the patch as YAML-ish JSON, or the
+    /// delete.
+    pub fn describe(&self, key: &ObjectKey) -> String {
+        match self {
+            Request::MergePatch(v) => {
+                // The uid is a guard, not a change.
+                let mut shown = v.clone();
+                if let Some(meta) = shown.get_mut("metadata").and_then(Value::as_object_mut) {
+                    meta.remove("uid");
+                    if meta.is_empty() {
+                        shown.as_object_mut().map(|m| m.remove("metadata"));
+                    }
+                }
+                serde_json::to_string_pretty(&shown).unwrap_or_default()
+            }
+            Request::Delete { .. } => format!("DELETE {} {}", key.kind.meta().kind, key.name),
+        }
+    }
+}
+
+/// The actions offered for `obj`, in button order. A suspended Flux object
+/// offers Resume instead of Reconcile and Suspend.
+pub fn available(obj: &Object) -> Vec<Action> {
+    match obj.key.kind {
+        k if Kind::FLUX.contains(&k) => {
+            let suspended = matches!(&obj.data, ObjectData::Flux(f) if f.suspended);
+            if suspended {
+                vec![Action::Resume]
+            } else {
+                vec![Action::Reconcile, Action::Suspend]
+            }
+        }
+        Kind::Deployment | Kind::StatefulSet | Kind::DaemonSet => vec![Action::Restart],
+        Kind::Pod => {
+            let deleting = matches!(&obj.data, ObjectData::Pod(p) if p.deleting);
+            if deleting {
+                vec![]
+            } else {
+                vec![Action::DeletePod]
+            }
+        }
+        _ => vec![],
+    }
+}
+
+/// Whether changes to `cluster` need the user to allow them first.
+pub fn needs_unlock(cluster: &crate::ClusterId) -> bool {
+    cluster.is_production()
+}
+
+/// Whether `typed` confirms allowing changes to `cluster`: the context name,
+/// ignoring surrounding spaces.
+pub fn unlock_matches(cluster: &crate::ClusterId, typed: &str) -> bool {
+    typed.trim() == cluster.as_str()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ClusterId;
+    use crate::object::{FluxInfo, OwnerRef};
+
+    fn obj(kind: Kind, data: ObjectData) -> Object {
+        Object {
+            key: ObjectKey::new(ClusterId::new("dev"), kind, Some("apps"), "web"),
+            uid: "u-1".into(),
+            resource_version: "1".into(),
+            created: None,
+            labels: vec![],
+            owners: vec![],
+            data,
+        }
+    }
+
+    fn flux(suspended: bool) -> ObjectData {
+        ObjectData::Flux(FluxInfo {
+            suspended,
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn flux_objects_offer_reconcile_and_suspend_or_resume() {
+        for kind in Kind::FLUX {
+            assert_eq!(
+                available(&obj(kind, flux(false))),
+                [Action::Reconcile, Action::Suspend],
+                "{kind:?}"
+            );
+            assert_eq!(
+                available(&obj(kind, flux(true))),
+                [Action::Resume],
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn workloads_restart_and_pods_delete_unless_already_deleting() {
+        for kind in [Kind::Deployment, Kind::StatefulSet, Kind::DaemonSet] {
+            assert_eq!(available(&obj(kind, ObjectData::Meta)), [Action::Restart]);
+        }
+        let pod = |deleting| {
+            let mut p = crate::object::testutil::pod("dev", "apps", "web", "Running");
+            if let ObjectData::Pod(info) = &mut p.data {
+                info.deleting = deleting;
+            }
+            p
+        };
+        assert_eq!(available(&pod(false)), [Action::DeletePod]);
+        assert!(available(&pod(true)).is_empty());
+        for kind in [
+            Kind::ReplicaSet,
+            Kind::Job,
+            Kind::CronJob,
+            Kind::Service,
+            Kind::Secret,
+        ] {
+            assert!(
+                available(&obj(kind, ObjectData::Meta)).is_empty(),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn patches_carry_the_uid_guard_and_the_time() {
+        let now = "2026-12-04T18:00:00Z";
+        let k = obj(Kind::Kustomization, flux(false));
+        assert_eq!(
+            Action::Reconcile.request(&k, now),
+            Request::MergePatch(json!({
+                "metadata": {"uid": "u-1", "annotations": {RECONCILE_ANNOTATION: now}}
+            }))
+        );
+        assert_eq!(
+            Action::Suspend.request(&k, now),
+            Request::MergePatch(json!({"metadata": {"uid": "u-1"}, "spec": {"suspend": true}}))
+        );
+        assert_eq!(
+            Action::Resume.request(&k, now),
+            Request::MergePatch(json!({
+                "metadata": {"uid": "u-1", "annotations": {RECONCILE_ANNOTATION: now}},
+                "spec": {"suspend": false}
+            }))
+        );
+        let d = obj(Kind::Deployment, ObjectData::Meta);
+        assert_eq!(
+            Action::Restart.request(&d, now),
+            Request::MergePatch(json!({
+                "metadata": {"uid": "u-1"},
+                "spec": {"template": {"metadata": {"annotations": {RESTART_ANNOTATION: now}}}}
+            }))
+        );
+        assert_eq!(
+            Action::DeletePod.request(&obj(Kind::Pod, ObjectData::Meta), now),
+            Request::Delete { uid: "u-1".into() }
+        );
+    }
+
+    #[test]
+    fn the_shown_change_leaves_out_the_uid_guard() {
+        let k = obj(Kind::Kustomization, flux(false));
+        let shown = Action::Suspend.request(&k, "t").describe(&k.key);
+        assert!(
+            !shown.contains("u-1") && !shown.contains("metadata"),
+            "{shown}"
+        );
+        assert!(shown.contains("\"suspend\": true"), "{shown}");
+        let shown = Action::Reconcile.request(&k, "t").describe(&k.key);
+        assert!(
+            shown.contains(RECONCILE_ANNOTATION) && !shown.contains("uid"),
+            "{shown}"
+        );
+        let p = obj(Kind::Pod, ObjectData::Meta);
+        assert_eq!(
+            Action::DeletePod.request(&p, "t").describe(&p.key),
+            "DELETE Pod web"
+        );
+    }
+
+    #[test]
+    fn dialog_titles_name_the_kind_once() {
+        let d = obj(Kind::Deployment, ObjectData::Meta);
+        assert_eq!(Action::Restart.title(&d), "Restart Deployment web?");
+        let k = obj(Kind::Kustomization, flux(false));
+        assert_eq!(Action::Suspend.title(&k), "Suspend Kustomization web?");
+        let p = obj(Kind::Pod, ObjectData::Meta);
+        assert_eq!(Action::DeletePod.title(&p), "Delete pod web?");
+    }
+
+    #[test]
+    fn deleting_a_pod_says_whether_anything_recreates_it() {
+        let mut p = obj(Kind::Pod, ObjectData::Meta);
+        assert!(Action::DeletePod.explain(&p).contains("gone for good"));
+        p.owners.push(OwnerRef {
+            group: "apps".into(),
+            kind: "ReplicaSet".into(),
+            name: "web-1".into(),
+            uid: "r".into(),
+            controller: true,
+        });
+        let text = Action::DeletePod.explain(&p);
+        assert!(
+            text.contains("ReplicaSet web-1 creates a new one"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn only_production_clusters_need_unlocking_by_typing_their_name() {
+        let prod = ClusterId::new("kind-orrery-prod");
+        assert!(needs_unlock(&prod));
+        assert!(!needs_unlock(&ClusterId::new("kind-orrery-dev")));
+        assert!(unlock_matches(&prod, " kind-orrery-prod "));
+        assert!(!unlock_matches(&prod, "kind-orrery-PROD"));
+        assert!(!unlock_matches(&prod, "kind-orrery"));
+        assert!(!unlock_matches(&prod, ""));
+    }
+}

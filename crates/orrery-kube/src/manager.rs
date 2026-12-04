@@ -7,10 +7,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kube::api::Api;
+use kube::api::{Api, DeleteParams, Patch, PatchParams, Preconditions};
 use kube::core::DynamicObject;
 use orrery_connect::{ConnectionProvider, Direct};
-use orrery_core::{ClusterId, ClusterInfo, Kind, ObjectKey, SessionState, Store};
+use orrery_core::actions::{Action, FIELD_MANAGER, Request};
+use orrery_core::{ClusterId, ClusterInfo, Kind, Object, ObjectKey, SessionState, Store};
 use tokio::runtime::Runtime;
 use tokio::sync::{oneshot, watch};
 
@@ -288,6 +289,75 @@ impl ClusterManager {
         rx
     }
 
+    /// Sends one of the few changes Orrery makes (see [`orrery_core::actions`])
+    /// and reports whether the cluster accepted it. Every attempt and its
+    /// outcome is logged. The caller asks the user first.
+    pub fn act(&self, obj: &Object, action: Action) -> oneshot::Receiver<Result<(), String>> {
+        let (tx, rx) = oneshot::channel();
+        let key = obj.key.clone();
+        let now = orrery_core::time::format_rfc3339(orrery_core::time::now_unix());
+        let request = action.request(obj, &now);
+        let session = if self.is_synthetic(&key.cluster) {
+            None
+        } else {
+            self.session(&key.cluster).cloned()
+        };
+        let Some(session) = session else {
+            let _ = tx.send(Err("this cluster cannot be changed".into()));
+            return rx;
+        };
+        tracing::info!(
+            target: "orrery::actions",
+            cluster = %key.cluster, kind = key.kind.meta().kind,
+            namespace = key.namespace(), name = %key.name, action = action.label(),
+            "sending"
+        );
+        self.runtime.spawn(async move {
+            let result = async {
+                let api = dynamic_api(&session, key.kind, key.namespace.as_deref())?;
+                match request {
+                    Request::MergePatch(body) => {
+                        let params = PatchParams {
+                            field_manager: Some(FIELD_MANAGER.into()),
+                            ..Default::default()
+                        };
+                        api.patch(&key.name, &params, &Patch::Merge(&body))
+                            .await
+                            .map(drop)
+                    }
+                    Request::Delete { uid } => {
+                        let params = DeleteParams {
+                            preconditions: Some(Preconditions {
+                                uid: Some(uid),
+                                resource_version: None,
+                            }),
+                            ..Default::default()
+                        };
+                        api.delete(&key.name, &params).await.map(drop)
+                    }
+                }
+                .map_err(|e| action_error(&e))
+            }
+            .await;
+            match &result {
+                Ok(()) => tracing::info!(
+                    target: "orrery::actions",
+                    cluster = %key.cluster, kind = key.kind.meta().kind,
+                    namespace = key.namespace(), name = %key.name, action = action.label(),
+                    "accepted"
+                ),
+                Err(e) => tracing::warn!(
+                    target: "orrery::actions",
+                    cluster = %key.cluster, kind = key.kind.meta().kind,
+                    namespace = key.namespace(), name = %key.name, action = action.label(),
+                    error = %e, "refused"
+                ),
+            }
+            let _ = tx.send(result);
+        });
+        rx
+    }
+
     fn is_synthetic(&self, id: &ClusterId) -> bool {
         self.synthetic.as_ref().is_some_and(|s| &s.id == id)
     }
@@ -324,6 +394,29 @@ impl ClusterManager {
 
 /// A workload and the ReplicaSets or ControllerRevisions next to it.
 pub type Revisions = Result<(serde_json::Value, Vec<serde_json::Value>), String>;
+
+/// A short reason for a refused change: the API server's message where there
+/// is one ("pods \"web\" is forbidden: User ... cannot delete ..."), not the
+/// whole error chain.
+fn action_error(err: &kube::Error) -> String {
+    match err {
+        // The uid guard: the object was deleted and created again (a patch
+        // is refused as changing the uid, a delete fails its precondition).
+        kube::Error::Api(status)
+            if (status.code == 422 && status.message.contains("metadata.uid"))
+                || (status.code == 409
+                    && (status.message.contains("Precondition failed: UID")
+                        || status.message.contains("UID in the precondition"))) =>
+        {
+            "it was deleted and created again since the page loaded; nothing was changed".into()
+        }
+        kube::Error::Api(status) if status.code == 409 && status.reason == "Conflict" => {
+            format!("{}; nothing was changed", status.message)
+        }
+        kube::Error::Api(status) if !status.message.is_empty() => status.message.clone(),
+        other => crate::session::error_chain(other),
+    }
+}
 
 /// An untyped API for `kind` in `namespace` (all namespaces when `None`).
 fn dynamic_api(

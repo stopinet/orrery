@@ -2490,8 +2490,9 @@ pub(crate) mod tests {
         assert!(g.copies(rs).is_empty() && g.copies_caption(rs).is_none());
         assert!(g.copies(g.root).is_empty());
         let copied = g.copied();
-        for i in 0..g.nodes.len() {
-            assert_eq!(copied[i], !g.copies(i).is_empty(), "node {i}");
+        assert_eq!(copied.len(), g.nodes.len());
+        for (i, &is_copied) in copied.iter().enumerate() {
+            assert_eq!(is_copied, !g.copies(i).is_empty(), "node {i}");
         }
         let all = Options {
             expanded: &HashSet::new(),

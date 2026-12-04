@@ -102,8 +102,8 @@ pub fn assign_colors(names: &[&str]) {
     *ASSIGNED.write().unwrap() = Some(plan_colors(names));
 }
 
-/// Contexts whose name contains `prod` get a Production badge (and are read-only;
-/// v0.1 is read-only everywhere).
+/// Contexts whose name contains `prod` get a Production badge and stay
+/// read-only until the user allows changes (see [`crate::actions`]).
 pub fn is_production(name: &str) -> bool {
     name.to_ascii_lowercase().contains("prod")
 }

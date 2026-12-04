@@ -4,6 +4,7 @@
 //! into [`object::Object`] summaries and writes them into the [`store::Store`];
 //! `orrery-app` reads the store through the view models here.
 
+pub mod actions;
 pub mod cluster;
 pub mod compare;
 pub mod custom;
