@@ -417,6 +417,7 @@ pub fn deployment(cluster: &ClusterId, d: &Deployment) -> Object {
         available: u(s.and_then(|s| s.available_replicas)),
         images: images(d.spec.as_ref().map(|s| &s.template)),
         refs: pod_refs(d.spec.as_ref().map(|s| &s.template)),
+        paused: d.spec.as_ref().and_then(|s| s.paused).unwrap_or(false),
         ..Default::default()
     };
     base(
@@ -465,6 +466,12 @@ pub fn daemonset(cluster: &ClusterId, d: &DaemonSet) -> Object {
         available: u(s.and_then(|s| s.number_available)),
         images: images(d.spec.as_ref().map(|s| &s.template)),
         refs: pod_refs(d.spec.as_ref().map(|s| &s.template)),
+        on_delete: d
+            .spec
+            .as_ref()
+            .and_then(|s| s.update_strategy.as_ref())
+            .and_then(|u| u.type_.as_deref())
+            == Some("OnDelete"),
         ..Default::default()
     };
     base(
@@ -498,6 +505,12 @@ pub fn statefulset(cluster: &ClusterId, d: &StatefulSet) -> Object {
                 .unwrap_or_default(),
             ..pod_refs(d.spec.as_ref().map(|s| &s.template))
         },
+        on_delete: d
+            .spec
+            .as_ref()
+            .and_then(|s| s.update_strategy.as_ref())
+            .and_then(|u| u.type_.as_deref())
+            == Some("OnDelete"),
         ..Default::default()
     };
     base(
@@ -1012,6 +1025,65 @@ mod tests {
             panic!("not a service");
         };
         assert!(info.selector.is_empty());
+    }
+
+    #[test]
+    fn paused_deployments_and_on_delete_updates_are_recorded() {
+        let tpl = json!({"spec": {"containers": [{"name": "w", "image": "nginx"}]}});
+        let d = |extra: serde_json::Value| -> Deployment {
+            let mut spec = json!({"selector": {}, "template": tpl});
+            spec.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(json!({"metadata": {"name": "web"}, "spec": spec})).unwrap()
+        };
+        assert!(
+            deployment(&cid(), &d(json!({"paused": true})))
+                .workload()
+                .unwrap()
+                .paused
+        );
+        assert!(!deployment(&cid(), &d(json!({}))).workload().unwrap().paused);
+
+        let ds = |strategy: &str| -> DaemonSet {
+            serde_json::from_value(json!({
+                "metadata": {"name": "agent"},
+                "spec": {"selector": {}, "template": tpl, "updateStrategy": {"type": strategy}}
+            }))
+            .unwrap()
+        };
+        assert!(
+            daemonset(&cid(), &ds("OnDelete"))
+                .workload()
+                .unwrap()
+                .on_delete
+        );
+        assert!(
+            !daemonset(&cid(), &ds("RollingUpdate"))
+                .workload()
+                .unwrap()
+                .on_delete
+        );
+
+        let sts = |strategy: Option<&str>| -> StatefulSet {
+            let mut spec = json!({"selector": {}, "serviceName": "db", "template": tpl});
+            if let Some(t) = strategy {
+                spec["updateStrategy"] = json!({"type": t});
+            }
+            serde_json::from_value(json!({"metadata": {"name": "db"}, "spec": spec})).unwrap()
+        };
+        assert!(
+            statefulset(&cid(), &sts(Some("OnDelete")))
+                .workload()
+                .unwrap()
+                .on_delete
+        );
+        assert!(
+            !statefulset(&cid(), &sts(None))
+                .workload()
+                .unwrap()
+                .on_delete
+        );
     }
 
     #[test]

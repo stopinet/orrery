@@ -702,6 +702,30 @@ fn actions_restart_delete_and_flux_with_a_uid_guard() {
         assert_eq!(fetch(&kkey)["spec"]["suspend"], true);
         act(&k, Action::Resume).unwrap();
         assert_eq!(fetch(&kkey)["spec"]["suspend"], false);
+        let mut stale = (*k).clone();
+        stale.uid = "00000000-0000-0000-0000-000000000000".into();
+        let err = act(&stale, Action::Suspend).unwrap_err();
+        assert!(err.contains("created again"), "{err}");
+        assert_eq!(fetch(&kkey)["spec"]["suspend"], false);
+
+        // Production is refused until changes are allowed, and again once locked.
+        m.watch(&[prod()], &[Kind::Deployment]);
+        let pkey = ObjectKey::new(prod(), Kind::Deployment, Some("payments"), "payment-api");
+        wait_for("prod deployment in store", Duration::from_secs(20), || {
+            store.get(&pkey).is_some()
+        });
+        let pd = store.get(&pkey).unwrap();
+        // A stale uid, so that an allowed request changes nothing either.
+        let mut pd = (*pd).clone();
+        pd.uid = "00000000-0000-0000-0000-000000000000".into();
+        let err = act(&pd, Action::Restart).unwrap_err();
+        assert!(err.contains("read-only"), "{err}");
+        m.allow_changes(&prod());
+        let err = act(&pd, Action::Restart).unwrap_err();
+        assert!(err.contains("created again"), "{err}");
+        m.lock(&prod());
+        let err = act(&pd, Action::Restart).unwrap_err();
+        assert!(err.contains("read-only"), "{err}");
     }));
     cleanup();
     if let Err(e) = result {

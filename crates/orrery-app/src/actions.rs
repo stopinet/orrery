@@ -23,42 +23,33 @@ use crate::theme::*;
 use crate::widgets::*;
 
 /// The header's right side: a production badge with its Allow / Lock switch
-/// and a button per action `obj` offers.
+/// and a button per action `obj` offers, greyed out with the reason when the
+/// cluster or the object cannot take it.
 pub fn header_controls(
     state: &Entity<AppState>,
     obj: Option<&Arc<Object>>,
     cluster: &ClusterId,
     cx: &App,
 ) -> Div {
-    let s = state.read(cx);
+    let manager = state.read(cx).manager.clone();
     let offered = obj.map(|o| actions::available(o)).unwrap_or_default();
-    let production = actions::needs_unlock(cluster);
-    let allowed = s.may_change(cluster);
-    let usable = s
-        .clusters
-        .iter()
-        .any(|c| &c.id == cluster && c.state.is_usable());
+    let allowed = manager.changes_allowed(cluster);
 
     let mut row = h_flex().gap(px(8.)).flex_wrap();
-    if production {
-        let (text, fg, bg) = if allowed {
-            ("Production · changes allowed", c(WARNING), c(WARNING_BG))
-        } else {
-            ("Production · read-only", c(DANGER_TEXT), c(DANGER_BG))
-        };
-        row = row.child(pill(text, fg, bg).h(px(32.)).px(px(12.)).rounded(px(8.)));
-        if !offered.is_empty() {
+    if actions::needs_unlock(cluster) {
+        row = row.child(badge(allowed).h(px(32.)).px(px(12.)).rounded(px(8.)));
+        // Lock is always at hand while changes are allowed; allowing them is
+        // offered where there is something to change.
+        if allowed {
+            row = row.child(lock_btn(state, cluster, "act-lock"));
+        } else if !offered.is_empty() {
             let state = state.clone();
             let id = cluster.clone();
-            row = row.child(if allowed {
-                btn("act-lock", "Lock").on_click(move |_, _, cx| {
-                    state.update(cx, |s, cx| s.lock(&id, cx));
-                })
-            } else {
+            row = row.child(
                 btn("act-unlock", "Allow changes…").on_click(move |_, window, cx| {
-                    open_unlock(state.clone(), id.clone(), window, cx);
-                })
-            });
+                    open_unlock(state.clone(), id.clone(), window, cx)
+                }),
+            );
         }
     }
     let Some(obj) = obj else {
@@ -66,13 +57,9 @@ pub fn header_controls(
     };
     for action in offered {
         let id = SharedString::from(format!("act-{}", action.label()));
-        let why_not = if !usable {
-            Some("The cluster is not connected")
-        } else if !allowed {
-            Some("Production is read-only until you allow changes")
-        } else {
-            None
-        };
+        let why_not = manager
+            .change_blocked(cluster)
+            .or_else(|| action.blocked(obj));
         row = row.child(match why_not {
             Some(why) => disabled_btn(id, action.label()).tooltip(move |window, cx| {
                 gpui_kit::component::tooltip::Tooltip::new(why).build(window, cx)
@@ -87,6 +74,46 @@ pub fn header_controls(
         });
     }
     row
+}
+
+/// The cluster hub's production badge, with Lock while changes are allowed.
+pub fn production_badge(state: &Entity<AppState>, cluster: &ClusterId, cx: &App) -> Div {
+    let allowed = state.read(cx).manager.changes_allowed(cluster);
+    h_flex()
+        .gap(px(6.))
+        .child(badge(allowed))
+        .when(allowed, |d| {
+            d.child(
+                lock_btn(
+                    state,
+                    cluster,
+                    SharedString::from(format!("hub-lock-{cluster}")),
+                )
+                .h(px(22.))
+                .px(px(8.))
+                .text_size(px(11.5)),
+            )
+        })
+}
+
+fn badge(allowed: bool) -> Div {
+    if allowed {
+        pill("Production · changes allowed", c(WARNING), c(WARNING_BG))
+    } else {
+        pill("Production · read-only", c(DANGER_TEXT), c(DANGER_BG))
+    }
+}
+
+fn lock_btn(
+    state: &Entity<AppState>,
+    cluster: &ClusterId,
+    id: impl Into<ElementId>,
+) -> Stateful<Div> {
+    let state = state.clone();
+    let cluster = cluster.clone();
+    btn(id, "Lock").on_click(move |_, _, cx| {
+        state.update(cx, |s, cx| s.lock(&cluster, cx));
+    })
 }
 
 /// Asks before sending `action`: what it does, where, and the exact change.

@@ -151,6 +151,11 @@ pub struct PodInfo {
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct WorkloadInfo {
+    /// A Deployment whose rollout is paused (`spec.paused`).
+    pub paused: bool,
+    /// A StatefulSet or DaemonSet that replaces pods only when they are
+    /// deleted (`updateStrategy.type: OnDelete`).
+    pub on_delete: bool,
     pub desired: u32,
     pub ready: u32,
     pub current: u32,

@@ -4,7 +4,8 @@
 //! back through the shared `Store`, the cluster-info watch channel or oneshot
 //! receivers (all runtime-agnostic, so the GPUI executor can await them).
 
-use std::sync::Arc;
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use kube::api::{Api, DeleteParams, Patch, PatchParams, Preconditions};
@@ -26,6 +27,9 @@ pub struct ClusterManager {
     kubeconfig: KubeconfigSet,
     /// Performance harness cluster (`ORRERY_SYNTHETIC_PODS`).
     synthetic: Option<ClusterInfo>,
+    /// Production clusters the user allowed changes to, until Orrery quits
+    /// (see [`orrery_core::actions::needs_unlock`]). Never saved.
+    writable: Mutex<BTreeSet<ClusterId>>,
 }
 
 impl ClusterManager {
@@ -102,6 +106,7 @@ impl ClusterManager {
             sessions,
             kubeconfig: set,
             synthetic,
+            writable: Mutex::new(BTreeSet::new()),
         })
     }
 
@@ -289,21 +294,58 @@ impl ClusterManager {
         rx
     }
 
+    /// Allows changes to a production cluster until [`Self::lock`] or quitting.
+    pub fn allow_changes(&self, cluster: &ClusterId) {
+        tracing::info!(target: "orrery::actions", cluster = %cluster, "changes allowed");
+        self.writable.lock().unwrap().insert(cluster.clone());
+    }
+
+    pub fn lock(&self, cluster: &ClusterId) {
+        tracing::info!(target: "orrery::actions", cluster = %cluster, "locked");
+        self.writable.lock().unwrap().remove(cluster);
+    }
+
+    /// Whether a production cluster was allowed changes (always false for
+    /// other clusters, which need no allowing).
+    pub fn changes_allowed(&self, cluster: &ClusterId) -> bool {
+        self.writable.lock().unwrap().contains(cluster)
+    }
+
+    /// Why nothing can be changed on `cluster` right now, if so: a production
+    /// cluster not allowed changes, the performance test cluster, or a
+    /// cluster that is not connected. [`Self::act`] refuses in these cases.
+    pub fn change_blocked(&self, cluster: &ClusterId) -> Option<&'static str> {
+        if self.is_synthetic(cluster) {
+            return Some("The performance test cluster cannot be changed");
+        }
+        if orrery_core::actions::needs_unlock(cluster) && !self.changes_allowed(cluster) {
+            return Some("Production is read-only until you allow changes");
+        }
+        match self.session(cluster) {
+            Some(s) if s.info().state.is_usable() => None,
+            _ => Some("The cluster is not connected"),
+        }
+    }
+
     /// Sends one of the few changes Orrery makes (see [`orrery_core::actions`])
     /// and reports whether the cluster accepted it. Every attempt and its
-    /// outcome is logged. The caller asks the user first.
+    /// outcome is logged. The caller asks the user first; a change the
+    /// cluster or the object cannot take right now (see
+    /// [`Self::change_blocked`] and [`Action::blocked`]) is refused here too.
     pub fn act(&self, obj: &Object, action: Action) -> oneshot::Receiver<Result<(), String>> {
         let (tx, rx) = oneshot::channel();
         let key = obj.key.clone();
         let now = orrery_core::time::format_rfc3339(orrery_core::time::now_unix());
         let request = action.request(obj, &now);
-        let session = if self.is_synthetic(&key.cluster) {
-            None
-        } else {
-            self.session(&key.cluster).cloned()
-        };
-        let Some(session) = session else {
-            let _ = tx.send(Err("this cluster cannot be changed".into()));
+        if let Some(why) = self
+            .change_blocked(&key.cluster)
+            .or_else(|| action.blocked(obj))
+        {
+            let _ = tx.send(Err(why.to_string()));
+            return rx;
+        }
+        let Some(session) = self.session(&key.cluster).cloned() else {
+            let _ = tx.send(Err("unknown cluster".into()));
             return rx;
         };
         tracing::info!(

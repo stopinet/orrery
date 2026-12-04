@@ -105,14 +105,43 @@ impl Action {
                  kubectl rollout restart does. The pod template is otherwise unchanged."
             ),
             Action::DeletePod => match obj.owners.iter().find(|o| o.controller) {
-                Some(owner) => format!(
-                    "Deletes this pod; its {} {} creates a new one.",
-                    owner.kind, owner.name
+                Some(o)
+                    if matches!(o.kind.as_str(), "ReplicaSet" | "StatefulSet" | "DaemonSet") =>
+                {
+                    format!(
+                        "Deletes this pod; its {} {} creates a new one.",
+                        o.kind, o.name
+                    )
+                }
+                Some(o) if o.kind == "Job" => format!(
+                    "Deletes this pod. Its Job {} creates a new one only while it is still \
+                     running; a finished Job does not, and the pod's logs are gone with it.",
+                    o.name
+                ),
+                Some(o) => format!(
+                    "Deletes this pod. Whether a new one is created is up to its {} {}.",
+                    o.kind, o.name
                 ),
                 None => "Deletes this pod. Nothing owns it, so nothing creates it again: \
                          it is gone for good."
                     .to_string(),
             },
+        }
+    }
+
+    /// Why `obj` cannot take this action right now, if it cannot: a restart
+    /// of a paused Deployment or of a StatefulSet or DaemonSet that replaces
+    /// pods only when they are deleted would be accepted but replace nothing.
+    pub fn blocked(self, obj: &Object) -> Option<&'static str> {
+        let w = obj.workload()?;
+        match self {
+            Action::Restart if w.paused => Some(
+                "The rollout is paused, so a restart would replace no pods until it is resumed",
+            ),
+            Action::Restart if w.on_delete => Some(
+                "Its update strategy is OnDelete: pods are replaced only when deleted, so a restart would replace none",
+            ),
+            _ => None,
         }
     }
 
@@ -335,6 +364,39 @@ mod tests {
         assert_eq!(Action::Suspend.title(&k), "Suspend Kustomization web?");
         let p = obj(Kind::Pod, ObjectData::Meta);
         assert_eq!(Action::DeletePod.title(&p), "Delete pod web?");
+    }
+
+    #[test]
+    fn restart_is_blocked_where_it_would_replace_no_pods() {
+        let w = |paused, on_delete| {
+            obj(
+                Kind::Deployment,
+                ObjectData::Workload(crate::object::WorkloadInfo {
+                    paused,
+                    on_delete,
+                    ..Default::default()
+                }),
+            )
+        };
+        assert_eq!(Action::Restart.blocked(&w(false, false)), None);
+        assert!(
+            Action::Restart
+                .blocked(&w(true, false))
+                .unwrap()
+                .contains("paused")
+        );
+        assert!(
+            Action::Restart
+                .blocked(&w(false, true))
+                .unwrap()
+                .contains("OnDelete")
+        );
+        // Still offered, so the button can say why it is greyed out.
+        assert_eq!(available(&w(true, false)), [Action::Restart]);
+        assert_eq!(
+            Action::Reconcile.blocked(&obj(Kind::Kustomization, flux(false))),
+            None
+        );
     }
 
     #[test]

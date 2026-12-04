@@ -156,11 +156,17 @@ view across clusters.
   nothing changes and the dialog's notification says so. The outcome appears as a
   notification (a refusal, such as missing RBAC permissions, shows the API server's
   reason and stays until dismissed), and every attempt and its result goes to the
-  log file (`orrery::actions`). Production contexts (name contains `prod`) stay
-  read-only, with the buttons greyed out, until *Allow changes…* is confirmed by
-  typing the context name; that lasts until *Lock* or until Orrery quits, and is
-  never saved. Editing YAML, scaling, rollback, exec and port forwarding are not
-  offered.
+  log file (`orrery::actions`). A button is greyed out, with the reason on hover,
+  where the change would not do anything: Restart on a paused Deployment, or on a
+  StatefulSet or DaemonSet whose update strategy is `OnDelete`; any action while
+  the cluster is not connected. The delete dialog says per owner whether a new pod
+  follows (a ReplicaSet, StatefulSet or DaemonSet makes one, a finished Job does
+  not). Production contexts (name contains `prod`) stay read-only, with the
+  buttons greyed out, until *Allow changes…* is confirmed by typing the context
+  name; that lasts until *Lock* (on every page of that cluster and on its hub
+  card) or until Orrery quits, and is never saved. The cluster manager enforces
+  this itself, not only the buttons. Editing YAML, scaling, rollback, exec and
+  port forwarding are not offered.
 - **Logs**: follow, container picker (or all containers), previous instance, all
   replicas merged and colour-coded per pod, search, wrap, error lines highlighted.
   Search keeps lines that contain every word, in any order and ignoring case;
@@ -378,14 +384,17 @@ line diff (minimal against a reference LCS on random texts, collapsed rows,
 thousands of lines), what comparing across clusters ignores and how Secret keys
 compare without their values, rollout history (ordering, templates from
 ReplicaSets and ControllerRevisions, which revision is current, what changed), and
-the actions (which objects offer which, the exact patches with their uid guard,
-what the dialog shows, the production unlock) with RFC 3339 timestamps.
+the actions (which objects offer which and when one is greyed out, the exact
+patches with their uid guard, what the dialog shows per pod owner, the production
+unlock, paused Deployments and `OnDelete` updates read from the cluster) with
+RFC 3339 timestamps.
 
 Integration tests run against the kind clusters (sessions and discovery, combined
 pod watch with problem pods, watch latency, log streaming across replicas, Secret
 redaction and fingerprinting for Compare, a Deployment's revisions, offline and auth-expired contexts, generic kinds, Helm releases and custom
 resource discovery with printer columns, and the actions: restart, delete pod and
-Flux reconcile, suspend and resume, each refused for a stale uid):
+Flux reconcile, suspend and resume, a stale uid refused for each kind of request,
+and a production cluster refused until changes are allowed and again once locked):
 
 ```bash
 cargo test -p orrery-kube --test kind -- --ignored --test-threads=1

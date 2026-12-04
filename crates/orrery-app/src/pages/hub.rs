@@ -226,11 +226,7 @@ impl HubPage {
                     .gap(px(6.))
                     .child(pill(info.provider.clone(), c(PROVIDER_FG), c(PROVIDER_BG)))
                     .when(info.production, |d| {
-                        d.child(if self.state.read(cx).may_change(&info.id) {
-                            pill("Production · changes allowed", c(WARNING), c(WARNING_BG))
-                        } else {
-                            pill("Production · read-only", c(DANGER_TEXT), c(DANGER_BG))
-                        })
+                        d.child(crate::actions::production_badge(&self.state, &info.id, cx))
                     })
                     .when(info.flux, |d| {
                         d.child(pill("Flux", c(MUTED), c(NEUTRAL_BG)))
