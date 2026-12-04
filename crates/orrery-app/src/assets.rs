@@ -77,7 +77,14 @@ impl AssetSource for OrreryAssets {
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
-        AllAssets.list(path)
+        let mut paths = AllAssets.list(path)?;
+        paths.extend(
+            KIND_ICONS
+                .iter()
+                .filter(|(_, _, p, _)| p.starts_with(path))
+                .map(|(_, _, p, _)| SharedString::from(*p)),
+        );
+        Ok(paths)
     }
 }
 
@@ -105,6 +112,7 @@ mod tests {
                 Some(bytes),
                 "{path}"
             );
+            assert!(OrreryAssets.list("k8s/").unwrap().iter().any(|p| p == path));
             // Spelled as Orrery's kinds are, so lookups find them.
             assert!(
                 Kind::ALL

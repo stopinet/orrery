@@ -21,7 +21,8 @@ use crate::throttle::{REBUILD_EVERY, Throttled};
 use crate::widgets::*;
 
 /// Node size and gaps at zoom 1.
-const NODE_W: f32 = 236.;
+/// Wide enough for the kind icon (9 + 28) beside the 236 the text needs.
+const NODE_W: f32 = 273.;
 const NODE_H: f32 = 56.;
 const GAP_X: f32 = 72.;
 const GAP_Y: f32 = 14.;
@@ -376,7 +377,7 @@ impl GraphPanel {
                     }))
             })
             .child(div().w(px(3. * z)).h_full().flex_none().bg(accent))
-            .when_some(crate::assets::kind_icon(&n.group, &n.kind), |d, icon| {
+            .when_some(node_icon(n).filter(|_| !is_group), |d, icon| {
                 d.child(
                     div()
                         .flex_none()
@@ -899,6 +900,15 @@ impl Render for GraphPanel {
                 ),
             )
             .into_any_element()
+    }
+}
+
+/// A node's kind icon: its object's when loaded (so Helm releases, stored as
+/// Secrets, get none), else the one for its group and kind.
+fn node_icon(n: &Node) -> Option<&'static str> {
+    match &n.key {
+        Some(key) => crate::assets::object_icon(key.kind),
+        None => crate::assets::kind_icon(&n.group, &n.kind),
     }
 }
 
