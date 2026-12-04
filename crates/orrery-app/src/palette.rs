@@ -14,7 +14,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orrery_core::actions::{self, Action};
-use orrery_core::search::{SearchHit, rank, search_store};
+use orrery_core::search::{SearchHit, commands_first, rank_scored, search_store};
 use orrery_core::{ClusterId, Kind, Object, ObjectKey, SessionState};
 
 use crate::nav::Page;
@@ -323,7 +323,7 @@ impl Palette {
         self.total_clusters = all.len();
         self.unavailable = unavailable;
 
-        let mut entries = Vec::new();
+        let mut resources = Vec::new();
         let mut targets = Vec::new();
         if let Some((action, rest)) = actions::parse_command(&self.query) {
             targets = self.action_targets(action, rest, &searchable, cx);
@@ -336,21 +336,32 @@ impl Palette {
                     kinds.push(k);
                 }
             }
-            for hit in search_store(&store, &searchable, &kinds, &self.query, 40) {
-                entries.push(Entry::Resource(hit));
-            }
+            resources = search_store(&store, &searchable, &kinds, &self.query, 40);
         }
         let commands = self.commands(cx);
-        let ranked = rank(&commands, &self.query, |c| c.label.clone());
         let limit = if self.query.trim().is_empty() { 8 } else { 6 };
         // An action's matches first; the open object may be among them too.
-        let ranked: Vec<CommandItem> = ranked
+        let ranked: Vec<(u32, CommandItem)> =
+            rank_scored(&commands, &self.query, |c| c.label.clone())
+                .into_iter()
+                .filter(|(_, c)| !targets.iter().any(|t| t.command == c.command))
+                .take(limit)
+                .collect();
+        // The group with the better best match goes first, so Enter opens it.
+        let first = commands_first(
+            resources.first().map(|h| h.score),
+            ranked.first().map(|(s, _)| *s),
+        );
+        let commands = targets
             .into_iter()
-            .filter(|c| !targets.iter().any(|t| t.command == c.command))
-            .take(limit)
-            .collect();
-        entries.extend(targets.into_iter().chain(ranked).map(Entry::Command));
-        self.entries = entries;
+            .chain(ranked.into_iter().map(|(_, c)| c))
+            .map(Entry::Command);
+        let resources = resources.into_iter().map(Entry::Resource);
+        self.entries = if first {
+            commands.chain(resources).collect()
+        } else {
+            resources.chain(commands).collect()
+        };
         if self.selected >= self.entries.len() {
             self.selected = self.entries.len().saturating_sub(1);
         }
@@ -601,7 +612,7 @@ impl Render for Palette {
             let el = match &self.entries[ix] {
                 Entry::Resource(hit) => {
                     if !seen_resource {
-                        list = list.child(group("RESOURCES", false));
+                        list = list.child(group("RESOURCES", seen_command));
                         seen_resource = true;
                     }
                     let hit = hit.clone();
