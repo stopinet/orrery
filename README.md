@@ -198,6 +198,11 @@ says so on stderr and tries again every 30 s. On Windows a console window still 
 next to the app; hiding it would make exec credential plugins (aws, kubelogin) flash
 their own console windows.
 
+Orrery draws its own title bar in the app's colours, with the window buttons on
+Windows and Linux and the traffic lights on macOS. The Windows build carries the Orrery
+icon for Explorer, the taskbar and Alt+Tab (`crates/orrery-app/build.rs` embeds
+`assets/orrery.ico` when building with the MSVC toolchain, the Rust default on Windows).
+
 Keyboard: Ctrl+K / ⌘K palette, Alt+←/→ or Ctrl/⌘+[ ] back and forward, Esc closes the palette.
 
 ## Architecture
