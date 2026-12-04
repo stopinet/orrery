@@ -900,6 +900,8 @@ pub fn flux(cluster: &ClusterId, kind: Kind, o: &DynamicObject) -> Object {
             .and_then(|h| h.get("chartVersion"))
             .and_then(|v| v.as_str())
             .map(str::to_string),
+        static_source: kind == Kind::HelmRepository
+            && str_at(&["spec", "type"]).as_deref() == Some("oci"),
         conditions,
     };
     base(cluster, kind, &o.metadata, ObjectData::Flux(info))
@@ -1116,6 +1118,29 @@ mod tests {
             ni.not_ready_reason.as_deref(),
             Some("kubelet stopped posting node status")
         );
+    }
+
+    #[test]
+    fn oci_helm_repositories_are_static_sources() {
+        let repo = |kind: Kind, ty: Option<&str>| {
+            let mut spec = json!({"url": "oci://ghcr.io/x", "interval": "5m"});
+            if let Some(t) = ty {
+                spec["type"] = json!(t);
+            }
+            let o: DynamicObject = serde_json::from_value(json!({
+                "apiVersion": "source.toolkit.fluxcd.io/v1", "kind": "HelmRepository",
+                "metadata": {"name": "charts", "namespace": "flux-system"},
+                "spec": spec
+            }))
+            .unwrap();
+            let x = flux(&cid(), kind, &o);
+            matches!(&x.data, ObjectData::Flux(f) if f.static_source)
+        };
+        assert!(repo(Kind::HelmRepository, Some("oci")));
+        assert!(!repo(Kind::HelmRepository, Some("default")));
+        assert!(!repo(Kind::HelmRepository, None));
+        // `type` means something else on other kinds.
+        assert!(!repo(Kind::OciRepository, Some("oci")));
     }
 
     #[test]

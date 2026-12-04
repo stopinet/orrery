@@ -371,6 +371,9 @@ pub struct FluxInfo {
     pub inventory: Option<Vec<InventoryEntry>>,
     /// HelmRelease: installed chart version and its Helm release revision.
     pub chart_version: Option<String>,
+    /// A HelmRepository of `type: oci`: Flux keeps no artifact for it and
+    /// never reconciles it, so reconcile, suspend and resume do nothing.
+    pub static_source: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

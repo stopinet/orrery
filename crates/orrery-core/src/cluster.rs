@@ -102,10 +102,47 @@ pub fn assign_colors(names: &[&str]) {
     *ASSIGNED.write().unwrap() = Some(plan_colors(names));
 }
 
-/// Contexts whose name contains `prod` get a Production badge and stay
-/// read-only until the user allows changes (see [`crate::actions`]).
+/// Words that mark a production context when no `ORRERY_PRODUCTION` is set.
+pub const DEFAULT_PRODUCTION_WORDS: [&str; 3] = ["prod", "production", "prd"];
+
+/// Production contexts get a Production badge and stay read-only until the
+/// user allows changes (see [`crate::actions`]). A context is production when
+/// one of the words in its name is a production word (see
+/// [`is_production_with`]): `prod`, `production` or `prd`, or the
+/// comma-separated words in `ORRERY_PRODUCTION` when that is set (set but
+/// empty: no context is production).
 pub fn is_production(name: &str) -> bool {
-    name.to_ascii_lowercase().contains("prod")
+    static WORDS: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let words = WORDS.get_or_init(|| match std::env::var("ORRERY_PRODUCTION") {
+        Ok(v) => production_words(&v),
+        Err(_) => DEFAULT_PRODUCTION_WORDS
+            .iter()
+            .map(|w| w.to_string())
+            .collect(),
+    });
+    is_production_with(name, words)
+}
+
+/// `ORRERY_PRODUCTION` as words: comma-separated, trimmed, lower case.
+pub fn production_words(setting: &str) -> Vec<String> {
+    setting
+        .split(',')
+        .map(|w| w.trim().to_ascii_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+/// Whether one of the words of a context name is in `words`. Words are split
+/// at anything but letters and digits (so `eks:…/payments-prod`,
+/// `gke_project_zone_prd` and `prod.eu` count) and compared whole, ignoring
+/// case and a trailing number (`prod2`), so `nonprod`, `preprod` and
+/// `product-dev` do not.
+pub fn is_production_with(name: &str, words: &[impl AsRef<str>]) -> bool {
+    name.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .map(|w| w.trim_end_matches(|c: char| c.is_ascii_digit()))
+        .filter(|w| !w.is_empty())
+        .any(|w| words.iter().any(|p| p.as_ref() == w))
 }
 
 /// Connection state of one cluster session.
@@ -236,6 +273,42 @@ impl ClusterInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn production_is_a_whole_word_of_the_context_name() {
+        let d = DEFAULT_PRODUCTION_WORDS;
+        for name in [
+            "kind-orrery-prod",
+            "PROD",
+            "prod2-eu",
+            "payments.production",
+            "gke_acme_europe-west1_prd",
+            "arn:aws:eks:eu-west-1:123456789012:cluster/payments-prod",
+            "admin@prod-cluster",
+        ] {
+            assert!(is_production_with(name, &d), "{name}");
+        }
+        for name in [
+            "nonprod-sandbox",
+            "preprod",
+            "product-dev",
+            "kind-orrery-dev",
+            "",
+            "2",
+        ] {
+            assert!(!is_production_with(name, &d), "{name}");
+        }
+    }
+
+    #[test]
+    fn production_words_can_be_set() {
+        let words = production_words(" Live , prd,,");
+        assert_eq!(words, ["live", "prd"]);
+        assert!(is_production_with("live-eu", &words));
+        assert!(!is_production_with("kind-orrery-prod", &words));
+        // Set but empty: nothing is production.
+        assert!(!is_production_with("prod", &production_words("")));
+    }
 
     #[test]
     fn colours_are_stable_and_from_palette() {

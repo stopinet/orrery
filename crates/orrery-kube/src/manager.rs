@@ -337,15 +337,19 @@ impl ClusterManager {
         let key = obj.key.clone();
         let now = orrery_core::time::format_rfc3339(orrery_core::time::now_unix());
         let request = action.request(obj, &now);
+        // Checked against the object as the store has it now (the caller's
+        // copy may predate a pause, say); the uid guard below still comes
+        // from the caller's copy.
+        let live = self.shared.store.get(&key);
         if let Some(why) = self
             .change_blocked(&key.cluster)
-            .or_else(|| action.blocked(obj))
+            .or_else(|| action.blocked(live.as_deref().unwrap_or(obj)))
         {
             let _ = tx.send(Err(why.to_string()));
             return rx;
         }
         let Some(session) = self.session(&key.cluster).cloned() else {
-            let _ = tx.send(Err("unknown cluster".into()));
+            let _ = tx.send(Err("The cluster is not in the kubeconfig".into()));
             return rx;
         };
         tracing::info!(
@@ -450,13 +454,25 @@ fn action_error(err: &kube::Error) -> String {
                     && (status.message.contains("Precondition failed: UID")
                         || status.message.contains("UID in the precondition"))) =>
         {
-            "it was deleted and created again since the page loaded; nothing was changed".into()
+            "The object was deleted and created again since the page loaded; nothing was changed"
+                .into()
         }
         kube::Error::Api(status) if status.code == 409 && status.reason == "Conflict" => {
-            format!("{}; nothing was changed", status.message)
+            format!("{}; nothing was changed", capitalized(&status.message))
         }
-        kube::Error::Api(status) if !status.message.is_empty() => status.message.clone(),
-        other => crate::session::error_chain(other),
+        kube::Error::Api(status) if !status.message.is_empty() => capitalized(&status.message),
+        other => capitalized(&crate::session::error_chain(other)),
+    }
+}
+
+/// `text` with a capital first letter: refusals are shown as a sentence of
+/// their own. The API server's messages start in lower case ("pods \"web\" is
+/// forbidden: ...").
+fn capitalized(text: &str) -> String {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
     }
 }
 
@@ -499,5 +515,20 @@ impl Drop for ClusterManager {
                 .expect("runtime"),
         );
         rt.shutdown_background();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::capitalized;
+
+    #[test]
+    fn refusals_read_as_sentences() {
+        assert_eq!(
+            capitalized("pods \"web\" is forbidden"),
+            "Pods \"web\" is forbidden"
+        );
+        assert_eq!(capitalized("éclair"), "Éclair");
+        assert_eq!(capitalized(""), "");
     }
 }

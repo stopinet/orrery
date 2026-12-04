@@ -650,6 +650,29 @@ fn actions_restart_delete_and_flux_with_a_uid_guard() {
         let ann = &v["spec"]["template"]["metadata"]["annotations"][RESTART_ANNOTATION];
         assert!(ann.as_str().is_some_and(|t| t.ends_with('Z')), "{v}");
 
+        // Paused after the page (and its dialog) took its copy: the manager
+        // checks the store's current object and refuses.
+        let snapshot = store.get(&key).unwrap();
+        let pause = |paused: bool| {
+            let body = serde_json::json!({"spec": {"paused": paused}});
+            rt.block_on(deployments.patch(
+                &name,
+                &kube::api::PatchParams::default(),
+                &kube::api::Patch::Merge(&body),
+            ))
+            .unwrap();
+        };
+        pause(true);
+        wait_for("paused in store", Duration::from_secs(10), || {
+            store.get(&key).and_then(|o| o.workload().map(|w| w.paused)) == Some(true)
+        });
+        let err = act(&snapshot, Action::Restart).unwrap_err();
+        assert!(err.contains("paused"), "{err}");
+        pause(false);
+        wait_for("resumed in store", Duration::from_secs(10), || {
+            store.get(&key).and_then(|o| o.workload().map(|w| w.paused)) == Some(false)
+        });
+
         // A stale page (the object was recreated under the same name) changes nothing.
         let mut stale = (*deploy).clone();
         stale.uid = "00000000-0000-0000-0000-000000000000".into();

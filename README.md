@@ -25,8 +25,9 @@ view across clusters.
 
 - **Cluster hub**: one card per kubeconfig context with its colour, distribution,
   server version, state (Connecting, Live, Degraded, Auth expired, Offline), node,
-  pod and warning counts, provider and a *Production · read-only* badge for contexts
-  whose name contains `prod` (see *Actions* for allowing changes there). Open, Retry or Sign in again.
+  pod and warning counts, provider and a *Production · read-only* badge for
+  production contexts (see *Actions* for which ones, and for allowing changes there).
+  Open, Retry or Sign in again.
 - **Sidebar** as in the design: back/forward, multi-select cluster switcher, search
   (Ctrl/⌘K), collapsible groups with a guide line, GitOps group only when Flux CRDs
   exist (red dot when a Flux object fails).
@@ -158,15 +159,25 @@ view across clusters.
   reason and stays until dismissed), and every attempt and its result goes to the
   log file (`orrery::actions`). A button is greyed out, with the reason on hover,
   where the change would not do anything: Restart on a paused Deployment, or on a
-  StatefulSet or DaemonSet whose update strategy is `OnDelete`; any action while
-  the cluster is not connected. The delete dialog says per owner whether a new pod
-  follows (a ReplicaSet, StatefulSet or DaemonSet makes one, a finished Job does
-  not). Production contexts (name contains `prod`) stay read-only, with the
-  buttons greyed out, until *Allow changes…* is confirmed by typing the context
-  name; that lasts until *Lock* (on every page of that cluster and on its hub
-  card) or until Orrery quits, and is never saved. The cluster manager enforces
-  this itself, not only the buttons. Editing YAML, scaling, rollback, exec and
-  port forwarding are not offered.
+  StatefulSet or DaemonSet whose update strategy is `OnDelete`; the Flux actions on
+  an OCI HelmRepository (`type: oci`, which Flux never reconciles); any action while
+  the cluster is not connected. The cluster manager checks this again against the
+  object as it is when the change is sent, so a Deployment paused while the dialog
+  was open is refused. The delete dialog says, from the owner's current state,
+  whether a new pod follows: a ReplicaSet, StatefulSet or DaemonSet makes one unless
+  it is scaled to zero (an old ReplicaSet mid-rollout), a running Job makes one, a
+  finished Job does not.
+  Production contexts stay read-only, with the buttons greyed out, until *Allow
+  changes…* is confirmed by typing the context name; that lasts until *Lock* (on
+  every page of that cluster and on its hub card) or until Orrery quits, and is
+  never saved. The cluster manager enforces this itself, not only the buttons. A
+  context is production when a word of its name is `prod`, `production` or `prd`
+  (words are split at anything but letters and digits, and a trailing number is
+  ignored: `kind-orrery-prod`, `gke_acme_europe-west1_prd`, `…:cluster/payments-prod2`
+  are; `nonprod`, `preprod` and `product-dev` are not). Set `ORRERY_PRODUCTION` to
+  other comma-separated words to choose (`ORRERY_PRODUCTION=prod,live`), or to an
+  empty value for none. Editing YAML, scaling, rollback, exec and port forwarding
+  are not offered.
 - **Logs**: follow, container picker (or all containers), previous instance, all
   replicas merged and colour-coded per pod, search, wrap, error lines highlighted.
   Search keeps lines that contain every word, in any order and ignoring case;
@@ -385,8 +396,9 @@ thousands of lines), what comparing across clusters ignores and how Secret keys
 compare without their values, rollout history (ordering, templates from
 ReplicaSets and ControllerRevisions, which revision is current, what changed), and
 the actions (which objects offer which and when one is greyed out, the exact
-patches with their uid guard, what the dialog shows per pod owner, the production
-unlock, paused Deployments and `OnDelete` updates read from the cluster) with
+patches with their uid guard, what the dialog shows per pod owner and its state,
+OCI Helm repositories, which context names are production and `ORRERY_PRODUCTION`,
+the production unlock, paused Deployments and `OnDelete` updates read from the cluster) with
 RFC 3339 timestamps.
 
 Integration tests run against the kind clusters (sessions and discovery, combined
@@ -394,6 +406,7 @@ pod watch with problem pods, watch latency, log streaming across replicas, Secre
 redaction and fingerprinting for Compare, a Deployment's revisions, offline and auth-expired contexts, generic kinds, Helm releases and custom
 resource discovery with printer columns, and the actions: restart, delete pod and
 Flux reconcile, suspend and resume, a stale uid refused for each kind of request,
+a restart refused when the Deployment was paused after the dialog took its copy,
 and a production cluster refused until changes are allowed and again once locked):
 
 ```bash

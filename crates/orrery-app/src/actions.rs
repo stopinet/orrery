@@ -127,7 +127,10 @@ fn open_confirm(
     let key = obj.key.clone();
     let kind = key.kind.meta().kind;
     let title = action.title(&obj);
-    let explain = action.explain(&obj);
+    let owner = action
+        .owner_key(&obj)
+        .and_then(|k| state.read(cx).store.get(&k));
+    let explain = action.explain(&obj, owner.as_deref());
     // The time shown is the time of the dialog; the request takes the time
     // it is sent.
     let change = action
@@ -219,9 +222,9 @@ fn send(state: &Entity<AppState>, obj: &Object, action: Action, window: &mut Win
     );
     window
         .spawn(cx, async move |cx| {
-            let result = rx
-                .await
-                .unwrap_or_else(|_| Err("the request was dropped".into()));
+            let result = rx.await.unwrap_or_else(|_| {
+                Err("The request was cancelled before the cluster answered".into())
+            });
             let note = match result {
                 Ok(()) => Notification::success(what).title(action.done()),
                 Err(e) => Notification::error(e)

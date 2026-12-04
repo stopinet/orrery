@@ -88,7 +88,8 @@ impl Action {
     }
 
     /// What it does to `obj`, in a sentence, for the confirmation dialog.
-    pub fn explain(self, obj: &Object) -> String {
+    /// `owner` is the object at [`Self::owner_key`], when the store has it.
+    pub fn explain(self, obj: &Object, owner: Option<&Object>) -> String {
         let kind = obj.key.kind.meta().kind;
         match self {
             Action::Reconcile => format!(
@@ -105,19 +106,46 @@ impl Action {
                  kubectl rollout restart does. The pod template is otherwise unchanged."
             ),
             Action::DeletePod => match obj.owners.iter().find(|o| o.controller) {
+                // A finished Job and a ReplicaSet scaled to zero (the previous
+                // one of a Deployment mid-rollout) make no new pod; without the
+                // owner in the store, say so only as a condition.
                 Some(o)
                     if matches!(o.kind.as_str(), "ReplicaSet" | "StatefulSet" | "DaemonSet") =>
                 {
-                    format!(
-                        "Deletes this pod; its {} {} creates a new one.",
-                        o.kind, o.name
-                    )
+                    match owner.and_then(Object::workload) {
+                        Some(w) if w.desired == 0 => format!(
+                            "Deletes this pod. Its {} {} wants no pods (scaled to zero), so \
+                             nothing replaces it.",
+                            o.kind, o.name
+                        ),
+                        Some(_) => {
+                            format!(
+                                "Deletes this pod; its {} {} creates a new one.",
+                                o.kind, o.name
+                            )
+                        }
+                        None => format!(
+                            "Deletes this pod; its {} {} creates a new one if it still wants one.",
+                            o.kind, o.name
+                        ),
+                    }
                 }
-                Some(o) if o.kind == "Job" => format!(
-                    "Deletes this pod. Its Job {} creates a new one only while it is still \
-                     running; a finished Job does not, and the pod's logs are gone with it.",
-                    o.name
-                ),
+                Some(o) if o.kind == "Job" => match owner.and_then(Object::workload) {
+                    Some(w) if w.complete || w.job_failed => format!(
+                        "Deletes this pod. Its Job {} has finished and does not create a new \
+                         one: the pod and its logs are gone for good.",
+                        o.name
+                    ),
+                    Some(_) => format!(
+                        "Deletes this pod; its Job {} is still running and creates a new one.",
+                        o.name
+                    ),
+                    None => format!(
+                        "Deletes this pod. Its Job {} creates a new one only while it is still \
+                         running; a finished Job does not, and the pod's logs are gone with it.",
+                        o.name
+                    ),
+                },
                 Some(o) => format!(
                     "Deletes this pod. Whether a new one is created is up to its {} {}.",
                     o.kind, o.name
@@ -129,10 +157,39 @@ impl Action {
         }
     }
 
+    /// The object whose state [`Self::explain`] takes into account: a pod's
+    /// controlling ReplicaSet, StatefulSet, DaemonSet or Job.
+    pub fn owner_key(self, obj: &Object) -> Option<ObjectKey> {
+        if self != Action::DeletePod {
+            return None;
+        }
+        let o = obj.owners.iter().find(|o| o.controller)?;
+        let kind = match (o.group.as_str(), o.kind.as_str()) {
+            ("apps", "ReplicaSet") => Kind::ReplicaSet,
+            ("apps", "StatefulSet") => Kind::StatefulSet,
+            ("apps", "DaemonSet") => Kind::DaemonSet,
+            ("batch", "Job") => Kind::Job,
+            _ => return None,
+        };
+        Some(ObjectKey::new(
+            obj.key.cluster.clone(),
+            kind,
+            obj.key.namespace.as_deref(),
+            &o.name,
+        ))
+    }
+
     /// Why `obj` cannot take this action right now, if it cannot: a restart
     /// of a paused Deployment or of a StatefulSet or DaemonSet that replaces
     /// pods only when they are deleted would be accepted but replace nothing.
     pub fn blocked(self, obj: &Object) -> Option<&'static str> {
+        if let ObjectData::Flux(f) = &obj.data
+            && f.static_source
+        {
+            return Some(
+                "Flux does not reconcile OCI Helm repositories (type: oci), so this would change nothing",
+            );
+        }
         let w = obj.workload()?;
         match self {
             Action::Restart if w.paused => Some(
@@ -402,7 +459,11 @@ mod tests {
     #[test]
     fn deleting_a_pod_says_whether_anything_recreates_it() {
         let mut p = obj(Kind::Pod, ObjectData::Meta);
-        assert!(Action::DeletePod.explain(&p).contains("gone for good"));
+        assert!(
+            Action::DeletePod
+                .explain(&p, None)
+                .contains("gone for good")
+        );
         p.owners.push(OwnerRef {
             group: "apps".into(),
             kind: "ReplicaSet".into(),
@@ -410,10 +471,74 @@ mod tests {
             uid: "r".into(),
             controller: true,
         });
-        let text = Action::DeletePod.explain(&p);
+        let owner = |desired, complete| {
+            obj(
+                Kind::ReplicaSet,
+                ObjectData::Workload(crate::object::WorkloadInfo {
+                    desired,
+                    complete,
+                    ..Default::default()
+                }),
+            )
+        };
+        let explain = |p: &Object, o: Option<Object>| Action::DeletePod.explain(p, o.as_ref());
         assert!(
-            text.contains("ReplicaSet web-1 creates a new one"),
-            "{text}"
+            explain(&p, Some(owner(3, false))).ends_with("ReplicaSet web-1 creates a new one.")
+        );
+        assert!(explain(&p, Some(owner(0, false))).contains("scaled to zero"));
+        assert!(explain(&p, None).contains("if it still wants one"));
+        for kind in ["StatefulSet", "DaemonSet"] {
+            p.owners[0].kind = kind.into();
+            assert!(explain(&p, Some(owner(1, false))).ends_with("creates a new one."));
+        }
+        p.owners[0].kind = "Job".into();
+        assert!(explain(&p, Some(owner(1, true))).contains("has finished"));
+        assert!(explain(&p, Some(owner(1, false))).contains("still running and creates"));
+        assert!(explain(&p, None).contains("a finished Job does not"));
+        p.owners[0].kind = "Workflow".into();
+        assert!(explain(&p, None).contains("up to its Workflow web-1"));
+    }
+
+    #[test]
+    fn a_pods_owner_is_looked_up_only_for_kinds_whose_state_matters() {
+        let mut p = obj(Kind::Pod, ObjectData::Meta);
+        assert_eq!(Action::DeletePod.owner_key(&p), None);
+        let owner = |group: &str, kind: &str| OwnerRef {
+            group: group.into(),
+            kind: kind.into(),
+            name: "o".into(),
+            uid: "r".into(),
+            controller: true,
+        };
+        p.owners = vec![owner("apps", "ReplicaSet")];
+        let key = Action::DeletePod.owner_key(&p).unwrap();
+        assert_eq!(
+            (key.kind, key.namespace(), &*key.name),
+            (Kind::ReplicaSet, "apps", "o")
+        );
+        p.owners = vec![owner("batch", "Job")];
+        assert_eq!(Action::DeletePod.owner_key(&p).unwrap().kind, Kind::Job);
+        // A custom `Job` is not a batch Job.
+        p.owners = vec![owner("example.com", "Job")];
+        assert_eq!(Action::DeletePod.owner_key(&p), None);
+        assert_eq!(Action::Restart.owner_key(&p), None);
+    }
+
+    #[test]
+    fn oci_helm_repositories_take_no_flux_actions() {
+        let repo = obj(
+            Kind::HelmRepository,
+            ObjectData::Flux(FluxInfo {
+                static_source: true,
+                ..Default::default()
+            }),
+        );
+        for a in [Action::Reconcile, Action::Suspend, Action::Resume] {
+            assert!(a.blocked(&repo).unwrap().contains("OCI"), "{a:?}");
+        }
+        assert_eq!(
+            Action::Reconcile.blocked(&obj(Kind::HelmRepository, flux(false))),
+            None
         );
     }
 
