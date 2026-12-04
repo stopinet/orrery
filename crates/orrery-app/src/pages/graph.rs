@@ -321,17 +321,19 @@ impl GraphPanel {
             .flex()
             .rounded(px(7. * z))
             .border_1()
-            .when(lit == Some(true), |d| d.border_2())
             .border_color(border)
             .when(lit == Some(false), |d| d.opacity(DIMMED))
             .when(has_copies, |d| {
                 let id = n.id.clone();
                 d.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    // Nodes slide under a still pointer while panning.
-                    if this.dragged {
+                    // Nodes slide under the pointer while it pans the graph.
+                    if this.drag.is_some() && this.dragged {
                         return;
                     }
-                    let here = this.hovered.as_ref().is_some_and(|(at, _)| *at == i);
+                    let here = this
+                        .hovered
+                        .as_ref()
+                        .is_some_and(|(at, hid)| *at == i && *hid == id);
                     if *hovered && !here {
                         this.hovered = Some((i, id.clone()));
                         cx.notify();
@@ -342,7 +344,13 @@ impl GraphPanel {
                 }))
             })
             .when(is_group, |d| d.border_dashed())
-            .bg(c(if n.problem { PROBLEM_ROW_BG } else { PANEL }))
+            .bg(c(if lit == Some(true) {
+                SELECTED_BG
+            } else if n.problem {
+                PROBLEM_ROW_BG
+            } else {
+                PANEL
+            }))
             .overflow_hidden()
             .when(clickable, |d| {
                 d.cursor_pointer()
@@ -595,17 +603,23 @@ impl Render for GraphPanel {
         let z = self.view.zoom;
         let pan = self.view.pan;
 
-        // The copies of the object under the pointer, when it has several.
+        // The copies of the object under the pointer, when it has several. A
+        // rebuild can move the node or take its copies away (and with them
+        // its hover listener): then the highlight ends.
+        let copied = g.copied();
+        if let Some((i, id)) = &self.hovered
+            && !(g.nodes.get(*i).is_some_and(|n| n.id == *id) && copied[*i])
+        {
+            self.hovered = None;
+        }
         let lit: HashSet<usize> = self
             .hovered
             .as_ref()
-            .filter(|(i, id)| g.nodes.get(*i).is_some_and(|n| n.id == *id))
             .map(|(i, _)| g.copies(*i).into_iter().collect())
             .unwrap_or_default();
         let caption = self
             .hovered
             .as_ref()
-            .filter(|_| !lit.is_empty())
             .and_then(|(i, _)| g.copies_caption(*i));
         let lit_state = |i: usize| (!lit.is_empty()).then(|| lit.contains(&i));
 
@@ -704,8 +718,7 @@ impl Render for GraphPanel {
                     || n.parent
                         .and_then(|p| g.nodes.get(p))
                         .is_none_or(|p| p.namespace.is_some());
-                let has_copies = !g.copies(i).is_empty();
-                self.render_node(i, n, parent_ns, has_copies, lit_state(i), cx)
+                self.render_node(i, n, parent_ns, copied[i], lit_state(i), cx)
             })
             .collect();
         let zoom_btn = |id: &'static str, label: &'static str| {
@@ -820,6 +833,8 @@ impl Render for GraphPanel {
                     let d = e.position - start;
                     if f32::from(d.x).abs() + f32::from(d.y).abs() > 3. {
                         this.dragged = true;
+                        // Its hover-out would come mid-drag and be ignored.
+                        this.hovered = None;
                     }
                     if this.dragged {
                         this.view.pan = pan + d;
@@ -844,10 +859,13 @@ impl Render for GraphPanel {
             .children(nodes)
             .child(toolbar)
             .child(
+                // One line, cut short rather than running past the panel.
+                h_flex().absolute().bottom(px(4.)).left(px(8.)).right(px(8.)).child(
                 div()
-                    .absolute()
-                    .bottom(px(4.))
-                    .left(px(8.))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
                     .px(px(4.))
                     .py(px(2.))
                     .rounded(px(6.))
@@ -867,6 +885,7 @@ impl Render for GraphPanel {
                             },
                         )
                     }),
+                ),
             )
             .into_any_element()
     }

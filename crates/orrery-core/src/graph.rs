@@ -313,14 +313,28 @@ impl Graph {
     /// The nodes showing the same object as node `i`, `i` included, when the
     /// object is drawn more than once (a pod under its ReplicaSet and under
     /// each Service that selects it); empty otherwise.
+    /// "N more" groups are not objects and never count.
     pub fn copies(&self, i: usize) -> Vec<usize> {
-        let Some(n) = self.nodes.get(i).filter(|n| n.key.is_some()) else {
+        let Some(n) = self.nodes.get(i).filter(|n| is_object(n)) else {
             return Vec::new();
         };
         let copies: Vec<usize> = (0..self.nodes.len())
             .filter(|&j| self.nodes[j].id == n.id)
             .collect();
         if copies.len() > 1 { copies } else { Vec::new() }
+    }
+
+    /// For each node, whether its object is drawn more than once: one pass,
+    /// for painting every frame (see [`Graph::copies`]).
+    pub fn copied(&self) -> Vec<bool> {
+        let mut count: HashMap<&str, usize> = HashMap::new();
+        for n in self.nodes.iter().filter(|n| is_object(n)) {
+            *count.entry(n.id.as_str()).or_default() += 1;
+        }
+        self.nodes
+            .iter()
+            .map(|n| is_object(n) && count.get(n.id.as_str()).is_some_and(|&c| c > 1))
+            .collect()
     }
 
     /// Where the copies of node `i` sit, for the graph's hint line:
@@ -350,6 +364,10 @@ impl Graph {
             copies.len()
         ))
     }
+}
+
+fn is_object(n: &Node) -> bool {
+    !matches!(n.state, NodeState::Group { .. })
 }
 
 /// How to build a graph.
@@ -2471,6 +2489,10 @@ pub(crate) mod tests {
         let rs = g.nodes.iter().position(|n| n.kind == "ReplicaSet").unwrap();
         assert!(g.copies(rs).is_empty() && g.copies_caption(rs).is_none());
         assert!(g.copies(g.root).is_empty());
+        let copied = g.copied();
+        for i in 0..g.nodes.len() {
+            assert_eq!(copied[i], !g.copies(i).is_empty(), "node {i}");
+        }
         let all = Options {
             expanded: &HashSet::new(),
             expand_all: true,
@@ -2478,6 +2500,37 @@ pub(crate) mod tests {
         };
         let causes = causes(&build(&store, &k.key, &all).unwrap());
         assert_eq!(causes.len(), 1);
+    }
+
+    #[test]
+    fn missing_objects_have_copies_and_groups_do_not() {
+        let node = |id: &str, kind: &str, state: NodeState, parent: Option<usize>| {
+            let mut n = Node::new(id.into(), kind.into(), String::new(), id.into(), state);
+            n.parent = parent;
+            n
+        };
+        let group = || NodeState::Group {
+            hidden: 3,
+            problems: 0,
+        };
+        let g = Graph {
+            nodes: vec![
+                node("Pod/ns/a", "Pod", NodeState::Missing, None),
+                node("Pod/ns/b", "Pod", NodeState::Missing, None),
+                node("ConfigMap/ns/cm", "ConfigMap", NodeState::Missing, Some(0)),
+                node("ConfigMap/ns/cm", "ConfigMap", NodeState::Missing, Some(1)),
+                node("Pod/ns/a#Secret", "Secret", group(), Some(0)),
+                node("Pod/ns/a#Secret", "Secret", group(), Some(1)),
+            ],
+            ..Graph::default()
+        };
+        assert_eq!(g.copies(2), [2, 3]);
+        assert_eq!(g.copied(), [false, false, true, true, false, false]);
+        assert!(g.copies(4).is_empty());
+        assert_eq!(
+            g.copies_caption(3).as_deref(),
+            Some("ConfigMap ConfigMap/ns/cm is drawn 2×: under Pod Pod/ns/a and Pod Pod/ns/b")
+        );
     }
 
     #[test]
