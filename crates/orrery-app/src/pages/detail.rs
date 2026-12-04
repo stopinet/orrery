@@ -1797,6 +1797,9 @@ impl Render for DetailPage {
                         h_flex()
                             .gap(px(12.))
                             .min_w_0()
+                            .when_some(crate::assets::object_icon(self.key.kind), |d, icon| {
+                                d.child(img(icon).size(px(30.)).flex_none())
+                            })
                             .child(
                                 mono()
                                     .text_size(px(20.))

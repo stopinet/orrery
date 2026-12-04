@@ -1,4 +1,6 @@
-//! Asset source: Orrery's own icons plus gpui-kit's Lucide catalog.
+//! Asset source: Orrery's own icons, the Kubernetes resource icons (tinted to
+//! Orrery's kind pills, see `assets/icons/k8s/README.md`) and gpui-kit's
+//! Lucide catalog.
 
 use std::borrow::Cow;
 
@@ -6,6 +8,58 @@ use gpui_kit::assets::AllAssets;
 use gpui_kit::{AssetSource, Result, SharedString};
 
 pub const ORBIT_ICON: &str = "orrery/orbit.svg";
+
+/// Kubernetes resource icons by API group and kind, with their asset path.
+/// Kinds without one (events, leases, webhooks, Flux, Helm releases, custom
+/// resources, ...) show none.
+const KIND_ICONS: [(&str, &str, &str, &[u8]); 25] = {
+    macro_rules! icon {
+        ($group:literal, $kind:literal, $file:literal) => {
+            (
+                $group,
+                $kind,
+                concat!("k8s/", $file, ".svg"),
+                include_bytes!(concat!("../assets/icons/k8s/", $file, ".svg")),
+            )
+        };
+    }
+    [
+        icon!("", "Pod", "pod"),
+        icon!("apps", "Deployment", "deploy"),
+        icon!("apps", "ReplicaSet", "rs"),
+        icon!("apps", "DaemonSet", "ds"),
+        icon!("apps", "StatefulSet", "sts"),
+        icon!("batch", "Job", "job"),
+        icon!("batch", "CronJob", "cronjob"),
+        icon!("", "Node", "node"),
+        icon!("", "Namespace", "ns"),
+        icon!("", "Service", "svc"),
+        icon!("networking.k8s.io", "Ingress", "ing"),
+        icon!("discovery.k8s.io", "EndpointSlice", "ep"),
+        icon!("networking.k8s.io", "NetworkPolicy", "netpol"),
+        icon!("", "ConfigMap", "cm"),
+        icon!("", "Secret", "secret"),
+        icon!("autoscaling", "HorizontalPodAutoscaler", "hpa"),
+        icon!("", "PersistentVolumeClaim", "pvc"),
+        icon!("", "PersistentVolume", "pv"),
+        icon!("storage.k8s.io", "StorageClass", "sc"),
+        icon!("", "ServiceAccount", "sa"),
+        icon!("rbac.authorization.k8s.io", "Role", "role"),
+        icon!("rbac.authorization.k8s.io", "ClusterRole", "c-role"),
+        icon!("rbac.authorization.k8s.io", "RoleBinding", "rb"),
+        icon!("rbac.authorization.k8s.io", "ClusterRoleBinding", "crb"),
+        icon!("apiextensions.k8s.io", "CustomResourceDefinition", "crd"),
+    ]
+};
+
+/// The asset path of the icon for `kind` of API `group` (`""` for core), if
+/// there is one. For use with `img()`, which keeps the icon's two colours.
+pub fn kind_icon(group: &str, kind: &str) -> Option<&'static str> {
+    KIND_ICONS
+        .iter()
+        .find(|(g, k, _, _)| *g == group && *k == kind)
+        .map(|(_, _, path, _)| *path)
+}
 
 pub struct OrreryAssets;
 
@@ -15,11 +69,60 @@ impl AssetSource for OrreryAssets {
             ORBIT_ICON => Ok(Some(Cow::Borrowed(include_bytes!(
                 "../assets/icons/orrery-orbit.svg"
             )))),
-            _ => AllAssets.load(path),
+            _ => match KIND_ICONS.iter().find(|(_, _, p, _)| *p == path) {
+                Some((_, _, _, bytes)) => Ok(Some(Cow::Borrowed(bytes))),
+                None => AllAssets.load(path),
+            },
         }
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         AllAssets.list(path)
+    }
+}
+
+/// The icon for objects of `kind`. Helm releases have none: they are stored
+/// as Secrets, which their API group and kind name say.
+pub fn object_icon(kind: orrery_core::Kind) -> Option<&'static str> {
+    if kind == orrery_core::Kind::HelmChartRelease {
+        return None;
+    }
+    let (group, name) = kind.group_kind();
+    kind_icon(group, name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use orrery_core::Kind;
+
+    #[test]
+    fn every_kind_icon_is_embedded_and_named_for_a_real_kind() {
+        for (group, kind, path, bytes) in KIND_ICONS {
+            assert!(bytes.starts_with(b"<svg"), "{path}");
+            assert_eq!(
+                OrreryAssets.load(path).unwrap().as_deref(),
+                Some(bytes),
+                "{path}"
+            );
+            // Spelled as Orrery's kinds are, so lookups find them.
+            assert!(
+                Kind::ALL
+                    .iter()
+                    .any(|k| k.meta().group == group && k.meta().kind == kind),
+                "{group}/{kind}"
+            );
+        }
+        assert_eq!(kind_icon("apps", "Deployment"), Some("k8s/deploy.svg"));
+        assert_eq!(kind_icon("", "Pod"), Some("k8s/pod.svg"));
+        // Same name, other group: a custom resource, no icon.
+        assert_eq!(kind_icon("example.com", "Service"), None);
+        assert_eq!(
+            kind_icon("kustomize.toolkit.fluxcd.io", "Kustomization"),
+            None
+        );
+        assert_eq!(object_icon(Kind::Secret), Some("k8s/secret.svg"));
+        assert_eq!(object_icon(Kind::HelmChartRelease), None);
+        assert_eq!(object_icon(Kind::Kustomization), None);
     }
 }

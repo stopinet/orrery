@@ -376,6 +376,17 @@ impl GraphPanel {
                     }))
             })
             .child(div().w(px(3. * z)).h_full().flex_none().bg(accent))
+            .when_some(crate::assets::kind_icon(&n.group, &n.kind), |d, icon| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .h_full()
+                        .flex()
+                        .items_center()
+                        .pl(px(9. * z))
+                        .child(img(icon).size(px(28. * z)).flex_none()),
+                )
+            })
             .child(
                 v_flex()
                     .flex_1()

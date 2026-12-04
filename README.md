@@ -96,6 +96,13 @@ view across clusters.
   those pods count as problems, so the "needs attention" card answers what on this
   node is broken.
   Blue edges are selectors, routes and references rather than ownership.
+- **Kind icons**: graph nodes and the detail page's header show the Kubernetes
+  community icon for the object's kind (Pods, workloads, Services, Ingresses,
+  EndpointSlices, NetworkPolicies, ConfigMaps, Secrets, volumes and storage classes,
+  Namespaces, Nodes, HPAs, RBAC and CRDs), tinted to the colours of Orrery's kind
+  pills. Kinds the set has no icon for (Flux, Helm releases, Events, Leases,
+  webhooks, PodDisruptionBudgets, PriorityClasses, custom resources) show none, and
+  a custom resource named like a built-in kind does not borrow its icon.
 - **Why it's not ready**: any object with a graph that has something broken below it
   lists the causes on its Summary: failed Flux objects and otherwise the deepest
   unhealthy object on each red path (the crashing pod, not the Deployment above it),
@@ -468,4 +475,6 @@ the initial load timings (it creates 3,000 ConfigMaps in `orrery-bulk` once).
 ## Licenses
 
 Apache-2.0. Bundled fonts: Inter and JetBrains Mono (SIL Open Font License, see
-`crates/orrery-app/assets/fonts`). Icons: Lucide via gpui-kit.
+`crates/orrery-app/assets/fonts`). Icons: Lucide via gpui-kit, and the Kubernetes
+community resource icons (Apache-2.0, recoloured; see
+`crates/orrery-app/assets/icons/k8s`).
