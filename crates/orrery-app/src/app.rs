@@ -1,6 +1,6 @@
 //! Root view: sidebar + current page (+ command palette overlay).
 
-use gpui_kit::component::h_flex;
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 
 use crate::nav::Page;
@@ -14,6 +14,7 @@ use crate::palette::{Palette, PaletteEvent};
 use crate::sidebar::Sidebar;
 use crate::state::AppState;
 use crate::theme::*;
+use crate::titlebar;
 use crate::{GoBack, GoForward, OpenPalette};
 
 pub struct OrreryApp {
@@ -134,7 +135,7 @@ impl Render for OrreryApp {
         }
         let page = self.ensure_page(window, cx);
         self.state.update(cx, |s, _| s.note_first_frame());
-        h_flex()
+        v_flex()
             .id("orrery-root")
             .key_context("Orrery")
             .track_focus(&self.focus)
@@ -148,14 +149,20 @@ impl Render for OrreryApp {
                 cx.listener(|this, _: &OpenPalette, window, cx| this.toggle_palette(window, cx)),
             )
             .size_full()
-            .items_stretch()
             .bg(c(WINDOW))
             .text_color(c(TEXT))
             .font_family(UI_FONT)
             .text_size(px(13.))
-            .child(self.sidebar.clone())
             .relative()
-            .child(div().flex_1().min_w_0().h_full().child(page))
+            .child(titlebar::title_bar(&self.state, cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_stretch()
+                    .child(self.sidebar.clone())
+                    .child(div().flex_1().min_w_0().h_full().child(page)),
+            )
             .children(self.palette.as_ref().map(|(p, _)| p.clone()))
     }
 }

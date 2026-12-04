@@ -10,12 +10,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orrery_core::{ClusterId, Kind, SessionState};
 
+use crate::OpenPalette;
 use crate::assets::ORBIT_ICON;
 use crate::nav::{Page, SidebarItem};
 use crate::state::AppState;
 use crate::theme::*;
 use crate::widgets::mono;
-use crate::{GoBack, GoForward, OpenPalette};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum GroupId {
@@ -220,52 +220,12 @@ impl Sidebar {
     }
 
     fn render_header(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = self.state.read(cx);
-        let can_back = state.history.can_back();
-        let can_forward = state.history.can_forward();
-        let scope = state.scope();
-        let nav_btn = |id: &'static str, icon: IconName, enabled: bool| {
-            div()
-                .id(id)
-                .w(px(24.))
-                .h(px(22.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(5.))
-                .text_color(c(if enabled { TEXT_SOFT } else { DISABLED }))
-                .when(enabled, |d| d.cursor_pointer().hover(|s| s.bg(c(0x161B22))))
-                .child(Icon::new(icon).with_size(px(14.)))
-        };
-
+        let scope = self.state.read(cx).scope();
         v_flex()
             .px(px(8.))
-            .pt(px(12.))
+            .pt(px(8.))
             .pb(px(10.))
             .gap(px(8.))
-            .child(
-                h_flex()
-                    .gap(px(4.))
-                    .px(px(2.))
-                    .child(logo(22.))
-                    .child(
-                        div()
-                            .flex_1()
-                            .ml(px(6.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_size(px(14.))
-                            .child("Orrery"),
-                    )
-                    .child(
-                        nav_btn("nav-back", IconName::ArrowLeft, can_back)
-                            .on_click(|_, window, cx| window.dispatch_action(Box::new(GoBack), cx)),
-                    )
-                    .child(
-                        nav_btn("nav-forward", IconName::ArrowRight, can_forward).on_click(
-                            |_, window, cx| window.dispatch_action(Box::new(GoForward), cx),
-                        ),
-                    ),
-            )
             .child(self.render_switcher(scope, window, cx))
             .child(
                 h_flex()
@@ -672,6 +632,9 @@ fn render_switcher_list(state: &Entity<AppState>, cx: &mut App) -> AnyElement {
     list.into_any_element()
 }
 
+/// Width of the sidebar; the title bar's left part matches it.
+pub const SIDEBAR_WIDTH: f32 = 220.;
+
 /// The Orrery mark: accent rounded square with the white orbit glyph.
 pub fn logo(size: f32) -> Div {
     div()
@@ -690,7 +653,7 @@ pub fn logo(size: f32) -> Div {
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
-            .w(px(220.))
+            .w(px(SIDEBAR_WIDTH))
             .h_full()
             .flex_none()
             .bg(c(SIDEBAR))

@@ -12,6 +12,7 @@ mod sidebar;
 mod state;
 mod theme;
 mod throttle;
+mod titlebar;
 mod widgets;
 
 use gpui_kit::*;
@@ -51,13 +52,9 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("Orrery".into()),
-                    ..Default::default()
-                }),
                 window_min_size: Some(size(px(960.), px(600.))),
                 app_id: Some("dev.orrery.Orrery".into()),
-                ..Default::default()
+                ..titlebar::window_options()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| app::OrreryApp::new(state, window, cx))
