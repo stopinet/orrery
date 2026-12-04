@@ -87,6 +87,22 @@ enum Entry {
     Command(CommandItem),
 }
 
+/// What an entry opens, to find the highlighted one again after a refresh.
+#[derive(PartialEq)]
+enum Opens {
+    Object(ObjectKey),
+    Command(Command),
+}
+
+impl Entry {
+    fn opens(&self) -> Opens {
+        match self {
+            Entry::Resource(hit) => Opens::Object(hit.object.key.clone()),
+            Entry::Command(item) => Opens::Command(item.command.clone()),
+        }
+    }
+}
+
 pub enum PaletteEvent {
     Close,
 }
@@ -118,7 +134,9 @@ impl Palette {
                 window,
                 |this: &mut Self, s, ev: &InputEvent, window, cx| match ev {
                     InputEvent::Change => {
+                        // A new query starts at its best match.
                         this.query = s.read(cx).value().to_string();
+                        this.entries.clear();
                         this.selected = 0;
                         this.refresh(cx);
                     }
@@ -296,7 +314,11 @@ impl Palette {
         items
     }
 
+    /// Rebuilds the entries (on each keystroke, store tick and cluster
+    /// change). The highlighted entry stays highlighted where it still is,
+    /// even when the groups swap places, so Enter opens what is shown.
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        let highlighted = self.entries.get(self.selected).map(Entry::opens);
         let (store, all, unavailable) = {
             let s = self.state.read(cx);
             let all: Vec<ClusterId> = s.clusters.iter().map(|c| c.id.clone()).collect();
@@ -349,7 +371,7 @@ impl Palette {
                 .collect();
         // The group with the better best match goes first, so Enter opens it.
         let first = commands_first(
-            resources.first().map(|h| h.score),
+            resources.iter().map(|h| h.match_score).max(),
             ranked.first().map(|(s, _)| *s),
         );
         let commands = targets
@@ -362,7 +384,13 @@ impl Palette {
         } else {
             resources.chain(commands).collect()
         };
-        if self.selected >= self.entries.len() {
+        if let Some(ix) = highlighted.and_then(|h| self.entries.iter().position(|e| e.opens() == h))
+        {
+            if ix != self.selected {
+                self.selected = ix;
+                self.scroll.scroll_to_item(ix);
+            }
+        } else if self.selected >= self.entries.len() {
             self.selected = self.entries.len().saturating_sub(1);
         }
         cx.notify();
@@ -593,21 +621,6 @@ impl Render for Palette {
             .iter()
             .filter(|e| matches!(e, Entry::Resource(_)))
             .count();
-        // An action query ("restart web") lists objects as actions instead.
-        if !self.query.trim().is_empty()
-            && n_resources == 0
-            && actions::parse_command(&self.query).is_none()
-        {
-            list = list.child(group("RESOURCES", false)).child(
-                div()
-                    .px(px(18.))
-                    .py(px(8.))
-                    .text_size(px(13.))
-                    .text_color(c(MUTED))
-                    .child("No matching resources"),
-            );
-            seen_resource = true;
-        }
         for ix in 0..self.entries.len() {
             let el = match &self.entries[ix] {
                 Entry::Resource(hit) => {
@@ -628,6 +641,21 @@ impl Render for Palette {
                 }
             };
             list = list.child(el);
+        }
+        // No resource matched (commands, if any, then come first). An action
+        // query ("restart web") lists objects as actions instead.
+        if !self.query.trim().is_empty()
+            && n_resources == 0
+            && actions::parse_command(&self.query).is_none()
+        {
+            list = list.child(group("RESOURCES", seen_command)).child(
+                div()
+                    .px(px(18.))
+                    .py(px(8.))
+                    .text_size(px(13.))
+                    .text_color(c(MUTED))
+                    .child("No matching resources"),
+            );
         }
 
         let mut notices = v_flex();

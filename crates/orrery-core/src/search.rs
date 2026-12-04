@@ -47,7 +47,12 @@ impl Fuzzy {
 #[derive(Clone, Debug)]
 pub struct SearchHit {
     pub object: Arc<Object>,
+    /// Sort order among hits: how well it matches, plus a small bonus for
+    /// workloads over the pods with the same name.
     pub score: u32,
+    /// How well it matches alone (exact names far ahead), on the scale of
+    /// [`rank_scored`]: what [`commands_first`] compares.
+    pub match_score: u32,
     /// Short state text (`2/3 ready`, `Running`, `ClusterIP`).
     pub state: String,
     pub tone: Tone,
@@ -122,6 +127,7 @@ pub fn search_store(
             hits.push(SearchHit {
                 object: o.clone(),
                 score: score + bonus + kind_bonus,
+                match_score: score + bonus,
                 state,
                 tone,
             });
@@ -191,7 +197,7 @@ pub fn rank<T: Clone>(items: &[T], query: &str, label: impl Fn(&T) -> String) ->
 }
 
 /// [`rank`] with each item's score (0 for all with an empty query), on the
-/// same scale as [`SearchHit::score`].
+/// same scale as [`SearchHit::match_score`].
 pub fn rank_scored<T: Clone>(
     items: &[T],
     query: &str,
@@ -211,7 +217,8 @@ pub fn rank_scored<T: Clone>(
 }
 
 /// Whether the palette lists commands above resources: when the best command
-/// matches the query better than the best resource ("go to health" is the
+/// matches the query better than the best resource (by
+/// [`SearchHit::match_score`]) ("go to health" is the
 /// Health page, not a name that happens to contain those letters in order).
 /// Resources stay first on a tie, and an exact name always wins.
 pub fn commands_first(best_resource: Option<u32>, best_command: Option<u32>) -> bool {
@@ -329,8 +336,9 @@ mod tests {
         let commands = ["Go to Health", "Go to Pods", "Go to Flux overview"];
         let first = |q: &str| {
             let best_resource = search_store(&store, &clusters, &kinds, q, 10)
-                .first()
-                .map(|h| h.score);
+                .iter()
+                .map(|h| h.match_score)
+                .max();
             let best_command = rank_scored(&commands, q, |c| c.to_string())
                 .first()
                 .map(|(s, _)| *s);
@@ -345,6 +353,11 @@ mod tests {
         assert!(!first("payment-api"));
         assert!(!first("flux-system"));
         assert!(!first("flux"));
+        // The kind bonus orders hits among themselves only; it does not
+        // count against commands.
+        let hit = &search_store(&store, &clusters, &kinds, "provisioner", 10)[0];
+        assert_eq!(hit.object.key.kind, Kind::Deployment);
+        assert_eq!(hit.score, hit.match_score + 3);
         // A tie keeps resources first.
         assert!(!commands_first(Some(114), Some(114)));
         assert!(commands_first(Some(114), Some(115)));

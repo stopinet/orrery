@@ -205,8 +205,9 @@ view across clusters.
 - **Command palette** (Ctrl+K / ⌘K): fuzzy search over resources in every connected
   cluster plus commands; clusters that could not be searched are listed with the reason.
   Whichever group has the better best match is listed first, so Enter opens it:
-  `go to health` is the Health page, not a name that happens to contain those letters in
-  order; on a tie, and always for an exact name, resources come first.
+  `go to health` is the Health page, not a name that happens to contain those
+  letters in order; on a tie, and always for an exact name, resources come first.
+  The highlighted entry stays highlighted while the results update.
   Workloads, networking, config, nodes, namespaces and Helm releases (by release name,
   newest revision) are always searched; other kinds (RBAC, storage, custom resources,
   ...) are searched once a table has loaded them, without starting extra watches.
@@ -416,10 +417,10 @@ ReplicaSets and ControllerRevisions, which revision is current, what changed), a
 the actions (which objects offer which and when one is greyed out, the exact
 patches with their uid guard, what the dialog shows per pod owner and its state,
 OCI Helm repositories, which context names are production and `ORRERY_PRODUCTION`,
-the production unlock, paused Deployments and `OnDelete` updates read from the cluster,
-palette queries that start with an action, when commands are listed above resources, how long the cluster's answer on
-permissions is kept and when it is asked again) with
-RFC 3339 timestamps.
+the production unlock, paused Deployments and `OnDelete` updates read from the
+cluster, palette queries that start with an action, when commands are listed above
+resources, how long the cluster's answer on permissions is kept and when it is asked
+again) with RFC 3339 timestamps.
 
 Integration tests run against the kind clusters (sessions and discovery, combined
 pod watch with problem pods, watch latency, log streaming across replicas, Secret
