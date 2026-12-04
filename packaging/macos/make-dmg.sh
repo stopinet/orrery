@@ -19,7 +19,13 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/orrery"
 chmod 755 "$app/Contents/MacOS/orrery"
 cp "$here/Orrery.icns" "$app/Contents/Resources/Orrery.icns"
-sed -e "s/@VERSION@/$version/g" -e "s/@AUTHOR@/$author/g" \
+# Escaped for XML, then for the sed replacement.
+fill() {
+  local v=$1
+  v=${v//'&'/'&amp;'} v=${v//'<'/'&lt;'} v=${v//'>'/'&gt;'}
+  printf '%s' "$v" | sed -e 's#[\\&|/]#\\&#g'
+}
+sed -e "s|@VERSION@|$(fill "$version")|g" -e "s|@AUTHOR@|$(fill "$author")|g" \
   "$here/Info.plist" > "$app/Contents/Info.plist"
 printf 'APPL????' > "$app/Contents/PkgInfo"
 

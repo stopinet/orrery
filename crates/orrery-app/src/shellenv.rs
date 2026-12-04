@@ -121,30 +121,47 @@ fn capture(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("cannot start it: {e}"))?;
+    // Read on a thread and hand over chunks, so that a job the shell's startup
+    // files leave running with our pipe as its stdout cannot keep us waiting:
+    // what the shell printed is in the pipe by the time it exits.
     let mut stdout = child.stdout.take().expect("stdout is piped");
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = stdout.read_to_end(&mut out);
-        out
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 16 * 1024];
+        while let Ok(n @ 1..) = stdout.read(&mut buf) {
+            if tx.send(buf[..n].to_vec()).is_err() {
+                break;
+            }
+        }
     });
     let deadline = Instant::now() + timeout;
+    let mut out = Vec::new();
+    let mut eof = false;
     let status = loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(status) => break status,
-            None if Instant::now() >= deadline => {
-                #[cfg(unix)]
-                let _ = Command::new("kill")
-                    .args(["-KILL", "--", &format!("-{}", child.id())])
-                    .stderr(Stdio::null())
-                    .status();
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("no answer within {} s", timeout.as_secs()));
-            }
-            None => std::thread::sleep(Duration::from_millis(10)),
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            #[cfg(unix)]
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{}", child.id())])
+                .stderr(Stdio::null())
+                .status();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("no answer within {} s", timeout.as_secs()));
+        }
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok(chunk) => out.extend(chunk),
+            Err(_) if eof => std::thread::sleep(Duration::from_millis(10)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => eof = true,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
     };
-    let out = reader.join().unwrap_or_default();
+    // The rest of the output, until the reader goes quiet.
+    while let Ok(chunk) = rx.recv_timeout(Duration::from_millis(50)) {
+        out.extend(chunk);
+    }
     parse(&out).ok_or_else(|| format!("it printed no environment ({status})"))
 }
 
@@ -217,6 +234,25 @@ mod tests {
             get(&vars, "FROM_SHELL"),
             std::env::var("HOME").ok().as_deref()
         );
+
+        // A job left running by the startup files keeps the pipe open; the
+        // environment printed before the shell exited still arrives, promptly.
+        let lingering = dir.join("lingering");
+        std::fs::write(
+            &lingering,
+            "#!/bin/sh\nsleep 31 &\nprintf '\\000__ORRERY_ENV__\\000A=1\\000'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&lingering, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let started = Instant::now();
+        let vars = capture(Path::new("/bin/sh"), &lingering, TIMEOUT).unwrap();
+        assert_eq!(get(&vars, "A"), Some("1"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+        let _ = Command::new("pkill").args(["-f", "sleep 31"]).status();
 
         let hang = dir.join("hang");
         std::fs::write(&hang, "#!/bin/sh\nsleep 30\n").unwrap();

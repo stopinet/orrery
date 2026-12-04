@@ -27,7 +27,15 @@ fn main() {
     let var = |k: &str| std::env::var(k).unwrap_or_default();
     let part = |k: &str| var(k).parse::<u16>().unwrap_or(0);
     let version_text = var("CARGO_PKG_VERSION");
-    let company = var("CARGO_PKG_AUTHORS");
+    // The first author, without an e-mail address (Cargo joins authors with ':').
+    let authors = var("CARGO_PKG_AUTHORS");
+    let first = authors.split(':').next().unwrap_or_default();
+    let company = first
+        .split('<')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     let copyright = format!("© {company}");
     let ico = std::fs::read(ICO).expect("read the icon");
     let res = winres::res(

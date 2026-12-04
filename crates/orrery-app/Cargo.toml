@@ -23,8 +23,7 @@ tracing-subscriber.workspace = true
 # Vulkan or EGL and Wayland are loaded at run time, so they are listed by hand.
 [package.metadata.deb]
 name = "orrery"
-maintainer = "Stefan Opitz"
-copyright = "Stefan Opitz"
+# Maintainer and copyright: the workspace authors.
 extended-description = "Read-only desktop client for Kubernetes clusters."
 section = "devel"
 priority = "optional"
@@ -69,7 +68,7 @@ libxkbcommon = "*"
 libxkbcommon-x11 = "*"
 libxcb = "*"
 libwayland-client = "*"
-vulkan-loader = "*"
+"(vulkan-loader or libglvnd-egl)" = "*"
 
 [package.metadata.generate-rpm.recommends]
 mesa-vulkan-drivers = "*"
