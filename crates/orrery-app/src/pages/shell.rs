@@ -5,9 +5,15 @@
 //! change: production clusters need Allow changes first, the account must be
 //! allowed to exec, and a shell open when production is locked again is
 //! closed.
+//!
+//! A container without a shell (distroless images) can get a debug
+//! container: an ephemeral container with a shell and tools, sharing its
+//! processes (`kubectl debug -it --target`). It counts as a change too.
 
-use gpui_kit::component::h_flex;
-use gpui_kit::component::v_flex;
+use std::cell::Cell;
+
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orrery_core::ObjectKey;
@@ -27,6 +33,12 @@ pub struct ShellPanel {
     terminal: Option<Entity<TerminalView>>,
     /// The container the open (or last) terminal runs in.
     opened_in: String,
+    /// Whether that terminal is a debug container's shell.
+    opened_debug: bool,
+    /// A debug container being added: its image, until it runs or fails.
+    starting_debug: Option<(String, Task<()>)>,
+    /// Why the last debug container could not start.
+    debug_error: Option<String>,
     /// Why the last shell was closed by Orrery, not by the shell.
     closed: Option<&'static str>,
     /// Watches the open terminal, so the tab shows when its shell ends.
@@ -46,6 +58,9 @@ impl ShellPanel {
             container: None,
             terminal: None,
             opened_in: String::new(),
+            opened_debug: false,
+            starting_debug: None,
+            debug_error: None,
             closed: None,
             _terminal_sub: None,
             _subs: subs,
@@ -91,12 +106,30 @@ impl ShellPanel {
         let Some(container) = self.chosen(cx) else {
             return;
         };
+        self.show(container, false, window, cx);
+    }
+
+    /// Opens a terminal on `container`: a new shell in it, or for a debug
+    /// container, its own shell.
+    fn show(
+        &mut self,
+        container: String,
+        debug: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let manager = self.state.read(cx).manager.clone();
         let pod = self.pod.clone();
         let name = container.clone();
         let terminal = cx.new(|cx| {
             TerminalView::new(
-                move |cols, rows| manager.open_shell(&pod, &name, cols, rows),
+                move |cols, rows| {
+                    if debug {
+                        manager.attach_debug(&pod, &name, cols, rows)
+                    } else {
+                        manager.open_shell(&pod, &name, cols, rows)
+                    }
+                },
                 cx,
             )
         });
@@ -106,7 +139,35 @@ impl ShellPanel {
         window.focus(&focus, cx);
         self.terminal = Some(terminal);
         self.opened_in = container;
+        self.opened_debug = debug;
         self.closed = None;
+        self.debug_error = None;
+        cx.notify();
+    }
+
+    /// Adds a debug container running `image` beside the chosen container
+    /// and opens its shell once it runs.
+    fn start_debug(&mut self, image: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.chosen(cx) else {
+            return;
+        };
+        let manager = self.state.read(cx).manager.clone();
+        let started = manager.start_debug(&self.pod, &target, &image);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = started
+                .await
+                .unwrap_or_else(|_| Err("The debug container was abandoned".into()));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.starting_debug = None;
+                match result {
+                    Ok(name) => this.show(name, true, window, cx),
+                    Err(why) => this.debug_error = Some(why),
+                }
+                cx.notify();
+            });
+        });
+        self.debug_error = None;
+        self.starting_debug = Some((image, task));
         cx.notify();
     }
 
@@ -202,6 +263,31 @@ impl Render for ShellPanel {
                     .into_any_element(),
             })
         });
+        // A debug container, for containers without a shell (or tools).
+        if self.starting_debug.is_none() && !(running && self.opened_debug) && chosen.is_some() {
+            bar = bar.child(match manager.debug_blocked(&self.pod) {
+                None => {
+                    let panel = cx.entity();
+                    let target = chosen.clone().unwrap_or_default();
+                    btn("shell-debug", "Debug container…")
+                        .h(px(28.))
+                        .on_click(move |_, window, cx| {
+                            open_debug(panel.clone(), target.clone(), window, cx)
+                        })
+                        .into_any_element()
+                }
+                Some(why) => {
+                    let why = SharedString::from(why);
+                    disabled_btn("shell-debug", "Debug container…")
+                        .h(px(28.))
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(why.clone())
+                                .build(window, cx)
+                        })
+                        .into_any_element()
+                }
+            });
+        }
         if running {
             bar = bar.child(
                 btn("shell-close", "Close")
@@ -255,6 +341,13 @@ impl Render for ShellPanel {
                 move |_, window, cx| open_unlock(state.clone(), cluster.clone(), window, cx),
             ));
         }
+        let debug_status = match (&self.starting_debug, &self.debug_error) {
+            (Some((image, _)), _) => {
+                Some((format!("Starting a debug container ({image})…"), MUTED))
+            }
+            (None, Some(why)) => Some((why.clone(), WARNING)),
+            _ => None,
+        };
         let status: Option<(String, u32)> = match (&ended, self.closed, &blocked) {
             (Some(Some(why)), _, _) => Some((why.clone(), WARNING)),
             (Some(None), _, _) => Some(("The shell exited".into(), MUTED)),
@@ -271,6 +364,7 @@ impl Render for ShellPanel {
             .as_ref()
             .filter(|t| ended.is_none() || t.read(cx).had_output());
         let status = status.filter(|_| shown.is_some() || self.terminal.is_none());
+        let status = debug_status.or(status);
 
         let body: AnyElement = match (shown, &ended) {
             (Some(t), _) => div()
@@ -283,8 +377,15 @@ impl Render for ShellPanel {
                 .into_any_element(),
             (None, Some(why)) => empty_state(
                 "Could not open a shell",
-                why.clone()
-                    .unwrap_or_else(|| "The shell exited at once.".into()),
+                match why.as_deref() {
+                    Some(orrery_kube::exec::NO_SHELL) => format!(
+                        "{}. Debug container… adds one with a shell and tools that sees \
+                         this container's processes.",
+                        orrery_kube::exec::NO_SHELL
+                    ),
+                    Some(why) => why.to_string(),
+                    None => "The shell exited at once.".into(),
+                },
             )
             .into_any_element(),
             (None, None) if containers.is_empty() => empty_state(
@@ -313,5 +414,108 @@ impl Render for ShellPanel {
                 )
             })
             .child(div().flex_1().min_h_0().child(body))
+    }
+}
+
+/// Asks which image the debug container runs, and adds it.
+fn open_debug(panel: Entity<ShellPanel>, target: String, window: &mut Window, cx: &mut App) {
+    let form = cx.new(|cx| DebugForm::new(panel, target, window, cx));
+    let first = Cell::new(true);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if first.replace(false) {
+            let input = form.read(cx).image.clone();
+            input.update(cx, |i, cx| i.focus(window, cx));
+        }
+        dialog
+            .title("Add a debug container?")
+            .w(px(520.))
+            .on_ok(|_, _, _| false)
+            .child(form.clone())
+    });
+}
+
+struct DebugForm {
+    panel: Entity<ShellPanel>,
+    target: String,
+    image: Entity<InputState>,
+    _sub: Subscription,
+}
+
+impl DebugForm {
+    fn new(
+        panel: Entity<ShellPanel>,
+        target: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let image = cx.new(|cx| {
+            let mut input = InputState::new(window, cx);
+            input.set_value(orrery_kube::debug::DEFAULT_IMAGE, window, cx);
+            input
+        });
+        let sub = cx.subscribe_in(
+            &image,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.start(window, cx),
+                _ => {}
+            },
+        );
+        Self {
+            panel,
+            target,
+            image,
+            _sub: sub,
+        }
+    }
+
+    fn chosen_image(&self, cx: &App) -> Option<String> {
+        let image = self.image.read(cx).value().trim().to_string();
+        (!image.is_empty() && !image.contains(char::is_whitespace)).then_some(image)
+    }
+
+    fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(image) = self.chosen_image(cx) {
+            self.panel
+                .update(cx, |p, cx| p.start_debug(image, window, cx));
+            window.close_dialog(cx);
+        }
+    }
+}
+
+impl Render for DebugForm {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ok = self.chosen_image(cx).is_some();
+        v_flex()
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(c(TEXT_SOFT))
+                    .child(format!(
+                        "Adds a container with a shell and tools to this pod, seeing the processes \
+                 of {}. You are attached to its shell. Debug containers cannot be removed: \
+                 it stays in the pod, stopped once you exit, until the pod is replaced.",
+                        self.target
+                    )),
+            )
+            .child(caption("Image"))
+            .child(Input::new(&self.image))
+            .child(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(btn("debug-cancel", "Cancel").on_click(|_, window, cx| {
+                        window.close_dialog(cx);
+                    }))
+                    .child(if ok {
+                        primary_btn("debug-ok", "Add debug container")
+                            .on_click(cx.listener(|this, _, window, cx| this.start(window, cx)))
+                    } else {
+                        disabled_btn("debug-ok", "Add debug container")
+                    }),
+            )
     }
 }

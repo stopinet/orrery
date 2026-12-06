@@ -6,6 +6,7 @@
 //! non-blocking API and core types; it never touches kube-rs.
 
 pub mod convert;
+pub mod debug;
 pub mod exec;
 pub mod forward;
 pub mod generic;
@@ -16,6 +17,7 @@ pub mod manager;
 pub mod session;
 pub mod synthetic;
 
+pub use debug::DebugRequest;
 pub use exec::{ShellEvent, ShellEvents, ShellRequest, ShellSession};
 pub use forward::ForwardInfo;
 pub use logs::{LogRequest, LogSession, LogSource};

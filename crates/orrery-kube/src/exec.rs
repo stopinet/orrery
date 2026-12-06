@@ -28,6 +28,9 @@ pub struct ShellRequest {
     /// The terminal's size in cells when it opens.
     pub cols: u16,
     pub rows: u16,
+    /// Attach to the container's own terminal (a debug container's shell)
+    /// instead of starting a shell in it.
+    pub attach: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -119,7 +122,12 @@ async fn run(
         "opening shell"
     );
     let params = AttachParams::interactive_tty().container(req.container.clone());
-    let mut process = match api.exec(&req.pod, SHELL, &params).await {
+    let opened = if req.attach {
+        api.attach(&req.pod, &params).await
+    } else {
+        api.exec(&req.pod, SHELL, &params).await
+    };
+    let mut process = match opened {
         Ok(p) => p,
         Err(e) => return Some(exec_error(&e)),
     };
@@ -191,7 +199,7 @@ async fn run(
     }
 }
 
-const NO_SHELL: &str = "This container has no shell (sh)";
+pub const NO_SHELL: &str = "This container has no shell (sh)";
 
 /// Whether an exec failed for want of `sh` (distroless images), not for
 /// another missing file (a working directory, say).

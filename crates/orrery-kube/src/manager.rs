@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, DeleteParams, Patch, PatchParams, Preconditions};
 use kube::core::DynamicObject;
 use orrery_connect::{ConnectionProvider, Direct};
@@ -462,6 +463,86 @@ impl ClusterManager {
             container: container.to_string(),
             cols,
             rows,
+            attach: false,
+        };
+        ShellSession::start(client, self.runtime.handle(), req)
+    }
+
+    /// Why a debug container cannot be added to pod `key` right now: changes
+    /// are blocked on its cluster, or the account may not add ephemeral
+    /// containers or attach to them. Asks the cluster like [`Self::denied`].
+    pub fn debug_blocked(&self, key: &ObjectKey) -> Option<String> {
+        if let Some(why) = self.change_blocked(&key.cluster) {
+            return Some(why.to_string());
+        }
+        self.access_denied(key, "patch", Some("ephemeralcontainers"))
+            .or_else(|| self.access_denied(key, "create", Some("attach")))
+    }
+
+    /// Adds a debug container running `image` to pod `key`, sharing the
+    /// processes of `target`, and answers with its name once it runs (see
+    /// [`crate::debug`]). Refused when [`Self::change_blocked`] says so.
+    pub fn start_debug(
+        &self,
+        key: &ObjectKey,
+        target: &str,
+        image: &str,
+    ) -> oneshot::Receiver<Result<String, String>> {
+        let (tx, rx) = oneshot::channel();
+        if let Some(why) = self.change_blocked(&key.cluster) {
+            let _ = tx.send(Err(why.to_string()));
+            return rx;
+        }
+        let Some(client) = self.session(&key.cluster).and_then(|s| s.client()) else {
+            let _ = tx.send(Err("The cluster is not connected".into()));
+            return rx;
+        };
+        let req = crate::debug::DebugRequest {
+            namespace: key.namespace.as_deref().unwrap_or_default().to_string(),
+            pod: key.name.to_string(),
+            target: target.to_string(),
+            image: image.trim().to_string(),
+        };
+        let api: Api<Pod> = Api::namespaced(client, &req.namespace);
+        self.runtime.spawn(async move {
+            let result = crate::debug::start(api, &req).await;
+            match &result {
+                Ok(name) => tracing::info!(
+                    target: "orrery::actions",
+                    pod = %req.pod, container = %name, "debug container running"
+                ),
+                Err(e) => tracing::warn!(
+                    target: "orrery::actions",
+                    pod = %req.pod, error = %e, "debug container refused"
+                ),
+            }
+            let _ = tx.send(result);
+        });
+        rx
+    }
+
+    /// Attaches to the shell of debug container `container` of pod `key`
+    /// (see [`Self::start_debug`]), like [`Self::open_shell`].
+    pub fn attach_debug(
+        &self,
+        key: &ObjectKey,
+        container: &str,
+        cols: u16,
+        rows: u16,
+    ) -> (ShellSession, crate::exec::ShellEvents) {
+        if let Some(why) = self.change_blocked(&key.cluster) {
+            return ShellSession::failed(why.to_string());
+        }
+        let Some(client) = self.session(&key.cluster).and_then(|s| s.client()) else {
+            return ShellSession::failed("The cluster is not connected".into());
+        };
+        let req = ShellRequest {
+            namespace: key.namespace.as_deref().unwrap_or_default().to_string(),
+            pod: key.name.to_string(),
+            container: container.to_string(),
+            cols,
+            rows,
+            attach: true,
         };
         ShellSession::start(client, self.runtime.handle(), req)
     }

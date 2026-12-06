@@ -1086,3 +1086,69 @@ fn shells_and_port_forwards_reach_the_pod() {
     let end = shell_until(&mut events, &mut out, "the exit", |_, e| e.is_some());
     assert_eq!(end, Some(Some("The shell exited with code 3".into())));
 }
+
+#[test]
+#[ignore]
+fn debug_containers_give_a_shell_to_a_pod_without_one() {
+    let m = manager();
+    let store = m.store();
+    m.watch(&[dev()], &[Kind::Pod]);
+    wait_for("a running CoreDNS pod", Duration::from_secs(60), || {
+        store
+            .list(&[dev()], Kind::Pod)
+            .iter()
+            .any(|p| p.label("k8s-app") == Some("kube-dns") && p.status_text() == "Running")
+    });
+    let dns = store
+        .list(&[dev()], Kind::Pod)
+        .into_iter()
+        .find(|p| p.label("k8s-app") == Some("kube-dns") && p.status_text() == "Running")
+        .unwrap();
+    // CoreDNS's image has no shell.
+    let (_none, mut events) = m.open_shell(&dns.key, "coredns", 80, 24);
+    let mut out = String::new();
+    let end = shell_until(&mut events, &mut out, "the refusal", |_, e| e.is_some());
+    assert_eq!(end, Some(Some(orrery_kube::exec::NO_SHELL.into())));
+
+    // Production needs allowing first.
+    let prod_pod = ObjectKey::new(prod(), Kind::Pod, Some("payments"), "anything");
+    assert_eq!(
+        m.start_debug(&prod_pod, "web", "busybox")
+            .blocking_recv()
+            .unwrap(),
+        Err("Production is read-only until you allow changes".into())
+    );
+
+    // An image that cannot be pulled says so (the ephemeral container stays
+    // in the pod, as every one does).
+    let bad = m
+        .start_debug(&dns.key, "coredns", "nope.invalid/debug:1")
+        .blocking_recv()
+        .unwrap();
+    let why = bad.expect_err("an image that cannot be pulled");
+    assert!(
+        why.starts_with("The debug container could not start: ") && why.contains("nope.invalid"),
+        "{why}"
+    );
+
+    // The dev cluster's image with a shell, loaded into kind (Docker Hub's
+    // pull limits make busybox unreliable here).
+    let name = m
+        .start_debug(&dns.key, "coredns", "docker.io/library/web:1.2")
+        .blocking_recv()
+        .unwrap()
+        .expect("a running debug container");
+    assert!(name.starts_with("debugger-"), "{name}");
+    let (shell, mut events) = m.attach_debug(&dns.key, &name, 100, 30);
+    let mut out = String::new();
+    shell.write(b"\n".to_vec());
+    shell_until(&mut events, &mut out, "the prompt", |o, _| o.contains("# "));
+    // It sees the target's processes: CoreDNS is process 1.
+    shell.write(b"read -r -d '' c < /proc/1/cmdline; echo pid1=$c\n".to_vec());
+    shell_until(&mut events, &mut out, "CoreDNS's process", |o, _| {
+        o.contains("pid1=/coredns")
+    });
+    shell.write(b"exit\n".to_vec());
+    let end = shell_until(&mut events, &mut out, "the exit", |_, e| e.is_some());
+    assert_eq!(end, Some(None));
+}
