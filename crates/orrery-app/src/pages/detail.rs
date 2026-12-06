@@ -1802,7 +1802,7 @@ impl Render for DetailPage {
                                 crate::assets::object_icon(self.key.kind).and_then(|icon| {
                                     crate::assets::icon_image(icon, 30., scale, cx)
                                 }),
-                                |d, image| d.child(img(image).size(px(30.)).flex_none()),
+                                |d, (image, draw)| d.child(img(image).size(draw).flex_none()),
                             )
                             .child(
                                 mono()

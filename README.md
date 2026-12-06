@@ -475,7 +475,8 @@ the initial load timings (it creates 3,000 ConfigMaps in `orrery-bulk` once).
 ## Licenses
 
 Apache-2.0. Bundled fonts: Inter and JetBrains Mono (SIL Open Font License, see
-`crates/orrery-app/assets/fonts`). Icons: Lucide via gpui-kit, and the Kubernetes
+`crates/orrery-app/assets/fonts`). Icons: Lucide via gpui-kit (ISC; licence in
+`crates/orrery-app/assets/icons/Lucide-LICENSE.txt`), and the Kubernetes
 community resource icons (Apache-2.0, recoloured; see
 `crates/orrery-app/assets/icons/k8s`).
 

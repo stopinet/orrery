@@ -91,7 +91,12 @@ jobs:
             -d NoticesPath=packaging/THIRD-PARTY-NOTICES.txt `
             -d RustNoticesPath=target/RUST-NOTICES.txt `
             -o "dist/Orrery-$env:VERSION-windows-x64.msi"
-          Compress-Archive -Path target/release/orrery.exe, LICENSE, packaging/THIRD-PARTY-NOTICES.txt, target/RUST-NOTICES.txt `
+          # LICENSE gets an extension so that Windows opens it as text.
+          $zip = 'zip'
+          New-Item -ItemType Directory -Force $zip | Out-Null
+          Copy-Item target/release/orrery.exe, packaging/THIRD-PARTY-NOTICES.txt, target/RUST-NOTICES.txt $zip
+          Copy-Item LICENSE (Join-Path $zip LICENSE.txt)
+          Compress-Archive -Path (Join-Path $zip '*') `
             -DestinationPath "dist/Orrery-$env:VERSION-windows-x64.zip"
       - uses: actions/upload-artifact@v4
         with:

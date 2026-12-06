@@ -63,9 +63,11 @@ assets = [
     { source = "../../packaging/linux/icons/256.png", dest = "/usr/share/icons/hicolor/256x256/apps/dev.orrery.Orrery.png", mode = "644" },
     { source = "../../packaging/linux/icons/512.png", dest = "/usr/share/icons/hicolor/512x512/apps/dev.orrery.Orrery.png", mode = "644" },
     { source = "assets/icons/orrery-logo.svg", dest = "/usr/share/icons/hicolor/scalable/apps/dev.orrery.Orrery.svg", mode = "644" },
-    { source = "../../LICENSE", dest = "/usr/share/licenses/orrery/LICENSE", mode = "644", doc = true },
-    { source = "../../packaging/THIRD-PARTY-NOTICES.txt", dest = "/usr/share/licenses/orrery/THIRD-PARTY-NOTICES.txt", mode = "644", doc = true },
-    { source = "../../target/RUST-NOTICES.txt", dest = "/usr/share/licenses/orrery/RUST-NOTICES.txt", mode = "644", doc = true },
+    # Plain files, not %doc: installs that skip documentation (dnf's
+    # tsflags=nodocs, common in container images) must still get the notices.
+    { source = "../../LICENSE", dest = "/usr/share/licenses/orrery/LICENSE", mode = "644" },
+    { source = "../../packaging/THIRD-PARTY-NOTICES.txt", dest = "/usr/share/licenses/orrery/THIRD-PARTY-NOTICES.txt", mode = "644" },
+    { source = "../../target/RUST-NOTICES.txt", dest = "/usr/share/licenses/orrery/RUST-NOTICES.txt", mode = "644" },
 ]
 
 [package.metadata.generate-rpm.requires]

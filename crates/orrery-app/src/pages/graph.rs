@@ -389,12 +389,20 @@ impl GraphPanel {
                     .flex()
                     .items_center()
                     .pl(px(9. * z))
-                    .child(div().size(px(28. * z)).flex_none().when_some(
-                        node_icon(n).filter(|_| !is_group).and_then(|icon| {
-                            crate::assets::icon_image(icon, 28. * z, self.scale, cx)
-                        }),
-                        |d, image| d.child(img(image).size_full()),
-                    )),
+                    .child(
+                        div()
+                            .size(px(28. * z))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when_some(
+                                node_icon(n).filter(|_| !is_group).and_then(|icon| {
+                                    crate::assets::icon_image(icon, 28. * z, self.scale, cx)
+                                }),
+                                |d, (image, draw)| d.child(img(image).size(draw).flex_none()),
+                            ),
+                    ),
             )
             .child(
                 v_flex()

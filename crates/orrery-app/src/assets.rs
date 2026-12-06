@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use gpui_kit::assets::AllAssets;
 use gpui_kit::{
-    App, AssetSource, DevicePixels, Global, RenderImage, Result, SharedString, SvgSize, size,
+    App, AssetSource, DevicePixels, Global, Pixels, RenderImage, Result, SharedString, SvgSize, px,
+    size,
 };
 
 pub const ORBIT_ICON: &str = "orrery/orbit.svg";
@@ -73,19 +74,36 @@ struct IconImages(HashMap<(&'static str, i32), Option<Arc<RenderImage>>>);
 
 impl Global for IconImages {}
 
-/// The kind icon at `path` as an image for drawing `logical` pixels wide in a
-/// window of `scale`. Sizes round up to 4 device pixels, so a graph's zoom
-/// makes at most a few dozen sizes of each icon.
+/// The device pixels to rasterise an icon meant to be `logical` pixels wide
+/// in a window of `scale` at, and the logical size that shows them 1:1. Sizes
+/// go in steps of 4 device pixels: a graph's zoom (up to 2, so 112 pixels on
+/// a 2x screen) then makes at most 28 sizes of each icon, about 12 MB for
+/// all of them at worst, which the cache keeps for good.
+fn icon_size(logical: f32, scale: f32) -> (i32, Pixels) {
+    let device = ((logical * scale / 4.).round() as i32).max(1) * 4;
+    (device, px(device as f32 / scale))
+}
+
+/// The kind icon at `path` as an image to draw about `logical` pixels wide
+/// in a window of `scale`, with the size to draw it at (within 2 device
+/// pixels of `logical`) so that it is not scaled again.
 pub fn icon_image(
     path: &'static str,
     logical: f32,
     scale: f32,
     cx: &mut App,
-) -> Option<Arc<RenderImage>> {
-    let device = ((logical * scale / 4.).ceil() as i32).max(1) * 4;
-    if let Some(image) = cx.default_global::<IconImages>().0.get(&(path, device)) {
-        return image.clone();
-    }
+) -> Option<(Arc<RenderImage>, Pixels)> {
+    let (device, draw) = icon_size(logical, scale);
+    let image = cx
+        .default_global::<IconImages>()
+        .0
+        .get(&(path, device))
+        .cloned()
+        .unwrap_or_else(|| rasterise(path, device, cx))?;
+    Some((image, draw))
+}
+
+fn rasterise(path: &'static str, device: i32, cx: &mut App) -> Option<Arc<RenderImage>> {
     let (_, _, _, bytes) = KIND_ICONS.iter().find(|(_, _, p, _)| *p == path)?;
     let renderer = cx.svg_renderer();
     let image = renderer
@@ -187,10 +205,30 @@ mod tests {
         ] {
             assert!(notices.contains(licence.trim_end()));
         }
-        assert!(notices.contains("ISC License"), "Lucide");
+        // Lucide's icons come through gpui-kit-assets; its licence is kept
+        // beside the other asset licences.
+        assert!(notices.contains(include_str!("../assets/icons/Lucide-LICENSE.txt").trim_end()));
         assert_eq!(
             include_str!("../../../LICENSE"),
             include_str!("../assets/icons/k8s/LICENSE")
         );
+    }
+
+    #[test]
+    fn icons_are_drawn_at_the_size_they_were_rasterised() {
+        for scale in [1., 1.25, 1.5, 2.] {
+            for zoom in [0.25, 0.6, 0.9, 1., 1.3, 2.] {
+                let logical = 28. * zoom;
+                let (device, draw) = icon_size(logical, scale);
+                assert_eq!(device % 4, 0);
+                assert!((f32::from(draw) * scale - device as f32).abs() < 1e-3);
+                assert!(
+                    (device as f32 - logical * scale).abs() <= 2.,
+                    "{logical} x{scale}"
+                );
+            }
+        }
+        assert_eq!(icon_size(28., 1.), (28, px(28.)));
+        assert_eq!(icon_size(30., 1.).0, 32);
     }
 }
