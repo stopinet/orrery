@@ -305,14 +305,21 @@ pub fn available(obj: &Object) -> Vec<Action> {
 
 /// Why a button is greyed out when the cluster said the user may not `verb`
 /// `resource` (a plural such as "deployments") in `namespace`.
-pub fn denial(verb: &str, resource: &str, namespace: Option<&str>) -> String {
-    let what = match verb {
-        "delete" => "delete",
-        _ => "change",
+pub fn denial(
+    verb: &str,
+    resource: &str,
+    subresource: Option<&str>,
+    namespace: Option<&str>,
+) -> String {
+    let what = match (verb, subresource) {
+        (_, Some("exec")) => format!("open shells in {resource}"),
+        (_, Some("portforward")) => format!("forward ports of {resource}"),
+        ("delete", _) => format!("delete {resource}"),
+        _ => format!("change {resource}"),
     };
     match namespace {
-        Some(ns) => format!("Your account may not {what} {resource} in {ns}"),
-        None => format!("Your account may not {what} {resource}"),
+        Some(ns) => format!("Your account may not {what} in {ns}"),
+        None => format!("Your account may not {what}"),
     }
 }
 
@@ -669,12 +676,20 @@ mod tests {
         assert_eq!(Action::Restart.verb(), "patch");
         assert_eq!(Action::Reconcile.verb(), "patch");
         assert_eq!(
-            denial("patch", "deployments", Some("payments")),
+            denial("patch", "deployments", None, Some("payments")),
             "Your account may not change deployments in payments"
         );
         assert_eq!(
-            denial("delete", "pods", None),
+            denial("delete", "pods", None, None),
             "Your account may not delete pods"
+        );
+        assert_eq!(
+            denial("create", "pods", Some("exec"), Some("web")),
+            "Your account may not open shells in pods in web"
+        );
+        assert_eq!(
+            denial("create", "pods", Some("portforward"), None),
+            "Your account may not forward ports of pods"
         );
     }
 }

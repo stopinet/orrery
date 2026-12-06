@@ -116,6 +116,15 @@ pub struct ContainerInfo {
     pub last_terminated: Option<(i32, String)>,
     pub requests: Resources,
     pub limits: Resources,
+    /// The TCP ports the container declares (the ones a forward can reach).
+    pub ports: Vec<ContainerPort>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContainerPort {
+    pub port: u16,
+    /// The port's name, when it has one (`http`, `metrics`).
+    pub name: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

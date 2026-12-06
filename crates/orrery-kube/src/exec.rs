@@ -1,0 +1,253 @@
+//! Interactive shells in containers (`kubectl exec -it`).
+//!
+//! A [`ShellSession`] runs one exec stream with a terminal: bytes typed go to
+//! the container's stdin, its output comes back as [`ShellEvent`]s, and the
+//! terminal's size follows the view. Dropping the session ends the stream.
+
+use futures::SinkExt;
+use k8s_openapi::api::core::v1::Pod;
+use kube::Client;
+use kube::api::{Api, AttachParams, TerminalSize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::runtime::Handle;
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+
+/// Prefers bash, as `kubectl exec` users usually type it by hand.
+const SHELL: [&str; 3] = [
+    "sh",
+    "-c",
+    "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi",
+];
+
+#[derive(Clone, Debug)]
+pub struct ShellRequest {
+    pub namespace: String,
+    pub pod: String,
+    pub container: String,
+    /// The terminal's size in cells when it opens.
+    pub cols: u16,
+    pub rows: u16,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ShellEvent {
+    /// What the container wrote to the terminal.
+    Output(Vec<u8>),
+    /// The shell ended: why, when it was not a plain exit.
+    Ended(Option<String>),
+}
+
+/// Where a shell's output and end arrive.
+pub type ShellEvents = mpsc::UnboundedReceiver<ShellEvent>;
+
+/// A running shell. Dropping it closes the stream.
+pub struct ShellSession {
+    input: mpsc::UnboundedSender<Vec<u8>>,
+    resize: mpsc::UnboundedSender<(u16, u16)>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl ShellSession {
+    /// Starts the shell; its output and end arrive on the returned receiver.
+    pub(crate) fn start(client: Client, handle: &Handle, req: ShellRequest) -> (Self, ShellEvents) {
+        let (input, input_rx) = mpsc::unbounded_channel();
+        let (resize, resize_rx) = mpsc::unbounded_channel();
+        let (events, events_rx) = mpsc::unbounded_channel();
+        let api: Api<Pod> = Api::namespaced(client, &req.namespace);
+        let task = handle.spawn(async move {
+            let end = run(api, &req, input_rx, resize_rx, &events).await;
+            tracing::info!(
+                target: "orrery::exec",
+                pod = %req.pod, container = %req.container, end = ?end, "shell ended"
+            );
+            let _ = events.send(ShellEvent::Ended(end));
+        });
+        let session = Self {
+            input,
+            resize,
+            task: Some(task),
+        };
+        (session, events_rx)
+    }
+
+    /// A session that only reports why it could not start.
+    pub(crate) fn failed(why: String) -> (Self, ShellEvents) {
+        let (input, _) = mpsc::unbounded_channel();
+        let (resize, _) = mpsc::unbounded_channel();
+        let (events, events_rx) = mpsc::unbounded_channel();
+        let _ = events.send(ShellEvent::Ended(Some(why)));
+        let session = Self {
+            input,
+            resize,
+            task: None,
+        };
+        (session, events_rx)
+    }
+
+    /// Sends typed (or pasted) bytes to the shell.
+    pub fn write(&self, bytes: Vec<u8>) {
+        let _ = self.input.send(bytes);
+    }
+
+    /// Tells the shell the terminal is now `cols` by `rows` cells.
+    pub fn resize(&self, cols: u16, rows: u16) {
+        let _ = self.resize.send((cols, rows));
+    }
+}
+
+impl Drop for ShellSession {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// Runs the exec stream until the shell or the connection ends; `None` for a
+/// clean exit, else the reason.
+async fn run(
+    api: Api<Pod>,
+    req: &ShellRequest,
+    mut input: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut resize: mpsc::UnboundedReceiver<(u16, u16)>,
+    events: &mpsc::UnboundedSender<ShellEvent>,
+) -> Option<String> {
+    tracing::info!(
+        target: "orrery::exec",
+        namespace = %req.namespace, pod = %req.pod, container = %req.container,
+        "opening shell"
+    );
+    let params = AttachParams::interactive_tty().container(req.container.clone());
+    let mut process = match api.exec(&req.pod, SHELL, &params).await {
+        Ok(p) => p,
+        Err(e) => return Some(exec_error(&e)),
+    };
+    let (Some(mut stdin), Some(mut stdout)) = (process.stdin(), process.stdout()) else {
+        return Some("The shell opened without a terminal".into());
+    };
+    let mut size = process.terminal_size();
+    let status = process.take_status();
+    if let Some(size) = size.as_mut() {
+        let _ = size
+            .send(TerminalSize {
+                width: req.cols,
+                height: req.rows,
+            })
+            .await;
+    }
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        tokio::select! {
+            read = stdout.read(&mut buf) => match read {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if events.send(ShellEvent::Output(buf[..n].to_vec())).is_err() {
+                        return None;
+                    }
+                }
+            },
+            Some(bytes) = input.recv() => {
+                if stdin.write_all(&bytes).await.is_err() {
+                    break;
+                }
+            }
+            Some((cols, rows)) = resize.recv() => {
+                if let Some(size) = size.as_mut() {
+                    let _ = size.send(TerminalSize { width: cols, height: rows }).await;
+                }
+            }
+        }
+    }
+    // The status says how the shell ended: a non-zero exit, or why the
+    // container would not run it.
+    let status = match status {
+        Some(s) => s.await,
+        None => None,
+    };
+    status.and_then(|s| (s.status.as_deref() != Some("Success")).then(|| ended(&s)))
+}
+
+const NO_SHELL: &str = "This container has no shell (sh)";
+
+/// Whether an exec failed for want of `sh` (distroless images).
+fn no_shell(message: &str) -> bool {
+    message.contains("executable file not found") || message.contains("no such file or directory")
+}
+
+/// Why a shell ended, from the exec status (a non-zero exit code, or the
+/// server's message).
+fn ended(status: &k8s_openapi::apimachinery::pkg::apis::meta::v1::Status) -> String {
+    let code = status
+        .details
+        .as_ref()
+        .and_then(|d| d.causes.as_ref())
+        .and_then(|c| c.iter().find(|c| c.reason.as_deref() == Some("ExitCode")))
+        .and_then(|c| c.message.clone());
+    match (code, status.message.as_deref()) {
+        (Some(code), _) => format!("The shell exited with code {code}"),
+        // The runtime reports a missing `sh` here, once the stream is open.
+        (None, Some(m)) if no_shell(m) => NO_SHELL.into(),
+        (None, Some(m)) if !m.is_empty() => crate::manager::capitalized(m),
+        _ => "The shell ended with an error".into(),
+    }
+}
+
+/// A failed exec request as a sentence: most often a container without `sh`
+/// (distroless images) or one that is not running.
+fn exec_error(e: &kube::Error) -> String {
+    let text = crate::session::error_chain(e);
+    if no_shell(&text) {
+        return NO_SHELL.into();
+    }
+    if let kube::Error::Api(status) = e
+        && !status.message.is_empty()
+    {
+        return crate::manager::capitalized(&status.message);
+    }
+    crate::manager::capitalized(&text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::{Status, StatusCause, StatusDetails};
+
+    fn failure(message: &str, exit: Option<&str>) -> Status {
+        Status {
+            status: Some("Failure".into()),
+            message: Some(message.into()),
+            details: exit.map(|code| StatusDetails {
+                causes: Some(vec![StatusCause {
+                    reason: Some("ExitCode".into()),
+                    message: Some(code.into()),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ends_are_explained() {
+        assert_eq!(
+            ended(&failure(
+                "command terminated with non-zero exit code",
+                Some("3")
+            )),
+            "The shell exited with code 3"
+        );
+        // containerd's words for an image without sh, after the stream opened.
+        let missing = "Internal error occurred: error executing command in container: failed to \
+                       exec in container: failed to start exec \"1190\": OCI runtime exec failed: \
+                       exec failed: unable to start container process: exec: \"sh\": executable \
+                       file not found in $PATH: unknown";
+        assert_eq!(ended(&failure(missing, None)), NO_SHELL);
+        assert_eq!(
+            ended(&failure("container not running", None)),
+            "Container not running"
+        );
+        assert_eq!(ended(&failure("", None)), "The shell ended with an error");
+    }
+}

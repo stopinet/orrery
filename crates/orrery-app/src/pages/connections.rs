@@ -23,6 +23,31 @@ impl ConnectionsPage {
     }
 }
 
+impl ConnectionsPage {
+    /// The running port-forwards, of every cluster.
+    fn render_forwards(&self, cx: &App) -> Option<Div> {
+        let forwards = self.state.read(cx).manager.forwards();
+        if forwards.is_empty() {
+            return None;
+        }
+        let mut card = card().child(
+            div()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child("Port forwards"),
+        );
+        for f in &forwards {
+            card = card.child(
+                h_flex()
+                    .gap(px(10.))
+                    .child(cluster_chip(&f.pod.cluster))
+                    .child(crate::pages::forwards::forward_row(&self.state, f, true)),
+            );
+        }
+        Some(card)
+    }
+}
+
 impl Render for ConnectionsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let clusters = self.state.read(cx).clusters.clone();
@@ -137,6 +162,7 @@ impl Render for ConnectionsPage {
                     )),
             )
             .child(table)
+            .children(self.render_forwards(cx))
             .child(
                 card()
                     .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).child("More providers"))

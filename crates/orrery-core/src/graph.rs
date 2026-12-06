@@ -2776,6 +2776,7 @@ pub(crate) mod tests {
             last_terminated: Some((1, "Error".into())),
             requests: Resources::default(),
             limits: Resources::default(),
+            ports: Vec::new(),
         };
         let mut p = pod(c.as_str(), "ns", "api-x", "CrashLoopBackOff");
         let node = |p: &Object| {
@@ -2925,6 +2926,7 @@ pub(crate) mod tests {
                 last_terminated: last,
                 requests: Resources::default(),
                 limits: Resources::default(),
+                ports: Vec::new(),
             }
         };
         let mut p = pod(c.as_str(), "ns", "api-x", "Init:CrashLoopBackOff");

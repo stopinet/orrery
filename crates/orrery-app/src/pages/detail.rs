@@ -19,6 +19,7 @@ use crate::pages::compare::ComparePanel;
 use crate::pages::graph::GraphPanel;
 use crate::pages::logs::LogsPanel;
 use crate::pages::revisions::RevisionsPanel;
+use crate::pages::shell::ShellPanel;
 use crate::rewatch::Rewatch;
 use crate::state::{AppState, StoreTick};
 use crate::theme::*;
@@ -29,6 +30,7 @@ use crate::widgets::*;
 pub enum Tab {
     Summary,
     Logs,
+    Shell,
     Graph,
     Revisions,
     Yaml,
@@ -55,6 +57,7 @@ pub struct DetailPage {
     state: Entity<AppState>,
     tab: Tab,
     logs: Option<Entity<LogsPanel>>,
+    shell: Option<Entity<ShellPanel>>,
     graph: Option<Entity<GraphPanel>>,
     revisions: Option<Entity<RevisionsPanel>>,
     compare: Option<Entity<ComparePanel>>,
@@ -96,6 +99,7 @@ impl DetailPage {
             state,
             tab: if is_pod { Tab::Logs } else { Tab::Summary },
             logs: None,
+            shell: None,
             graph: None,
             revisions: None,
             compare: None,
@@ -204,6 +208,12 @@ impl DetailPage {
         self.state.read(cx).remember_tab(&self.key, tab);
         match tab {
             Tab::Logs => self.ensure_logs(window, cx),
+            Tab::Shell => {
+                if self.shell.is_none() {
+                    let (key, state) = (self.key.clone(), self.state.clone());
+                    self.shell = Some(cx.new(|cx| ShellPanel::new(state, key, cx)));
+                }
+            }
             Tab::Graph => {
                 if self.graph.is_none() {
                     let (key, state) = (self.key.clone(), self.state.clone());
@@ -1375,6 +1385,9 @@ impl DetailPage {
                             ),
                     );
                 col = col.child(ctrs).child(grid);
+                if let Some(ports) = crate::pages::forwards::ports_card(&self.state, o, cx) {
+                    col = col.child(ports);
+                }
                 if !compact && let Some(usage) = self.render_usage(o, cx) {
                     col = col.child(usage);
                 }
@@ -1673,6 +1686,9 @@ impl Render for DetailPage {
         if is_pod || orrery_core::logs::has_pod_logs(self.key.kind) {
             tab_list.push((Tab::Logs, "Logs"));
         }
+        if is_pod {
+            tab_list.push((Tab::Shell, "Shell"));
+        }
         if orrery_core::graph::has_graph(self.key.kind) {
             tab_list.push((Tab::Graph, "Graph"));
         }
@@ -1742,6 +1758,10 @@ impl Render for DetailPage {
                         .h_full()
                         .children(self.logs.clone()),
                 )
+                .into_any_element(),
+            Tab::Shell => div()
+                .size_full()
+                .children(self.shell.clone())
                 .into_any_element(),
             Tab::Graph => div()
                 .size_full()

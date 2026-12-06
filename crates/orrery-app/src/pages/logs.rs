@@ -1067,6 +1067,7 @@ mod tests {
                     last_terminated: None,
                     requests: Resources::default(),
                     limits: Resources::default(),
+                    ports: Vec::new(),
                 });
             }
         }

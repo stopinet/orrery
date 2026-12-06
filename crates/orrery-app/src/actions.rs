@@ -351,9 +351,9 @@ impl Render for UnlockForm {
                     .child(pill("Production", c(DANGER_TEXT), c(DANGER_BG))),
             )
             .child(div().text_size(px(13.)).text_color(c(TEXT_SOFT)).child(
-                "Reconcile, Suspend, Resume, Restart and Delete pod become available \
-                         for this cluster until you lock it again or quit Orrery. Each change \
-                         still asks first.",
+                "Reconcile, Suspend, Resume, Restart, Delete pod and pod shells become \
+                         available for this cluster until you lock it again or quit Orrery. \
+                         Each change still asks first; locking closes open shells.",
             ))
             .child(caption("Type the context name to confirm"))
             .child(Input::new(&self.input))

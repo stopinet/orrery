@@ -1,0 +1,281 @@
+//! A pod's Shell tab: a terminal running bash (or sh) in one of its
+//! containers.
+//!
+//! A shell can change anything in the container, so it is treated as a
+//! change: production clusters need Allow changes first, the account must be
+//! allowed to exec, and a shell open when production is locked again is
+//! closed.
+
+use gpui_kit::component::h_flex;
+use gpui_kit::component::v_flex;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use orrery_core::ObjectKey;
+use orrery_core::object::ContainerState;
+
+use crate::actions::open_unlock;
+use crate::state::AppState;
+use crate::terminal::TerminalView;
+use crate::theme::*;
+use crate::widgets::*;
+
+pub struct ShellPanel {
+    state: Entity<AppState>,
+    pod: ObjectKey,
+    /// The chosen container; the first running one until picked.
+    container: Option<String>,
+    terminal: Option<Entity<TerminalView>>,
+    /// The container the open (or last) terminal runs in.
+    opened_in: String,
+    /// Why the last shell was closed by Orrery, not by the shell.
+    closed: Option<&'static str>,
+    _subs: Vec<Subscription>,
+}
+
+impl ShellPanel {
+    pub fn new(state: Entity<AppState>, pod: ObjectKey, cx: &mut Context<Self>) -> Self {
+        let subs = vec![cx.observe(&state, |this: &mut Self, _, cx| {
+            this.close_if_blocked(cx);
+            cx.notify();
+        })];
+        Self {
+            state,
+            pod,
+            container: None,
+            terminal: None,
+            opened_in: String::new(),
+            closed: None,
+            _subs: subs,
+        }
+    }
+
+    /// The pod's containers that can run a shell: not init containers.
+    fn containers(&self, cx: &App) -> Vec<(String, bool)> {
+        let store = &self.state.read(cx).store;
+        store
+            .get(&self.pod)
+            .and_then(|o| {
+                o.pod().map(|p| {
+                    p.containers
+                        .iter()
+                        .filter(|c| !c.init)
+                        .map(|c| {
+                            let running = matches!(c.state, ContainerState::Running { .. });
+                            (c.name.clone(), running)
+                        })
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
+    }
+
+    fn chosen(&self, cx: &App) -> Option<String> {
+        let containers = self.containers(cx);
+        self.container
+            .clone()
+            .filter(|c| containers.iter().any(|(n, _)| n == c))
+            .or_else(|| {
+                containers
+                    .iter()
+                    .find(|(_, running)| *running)
+                    .or(containers.first())
+                    .map(|(n, _)| n.clone())
+            })
+    }
+
+    fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(container) = self.chosen(cx) else {
+            return;
+        };
+        let manager = self.state.read(cx).manager.clone();
+        let pod = self.pod.clone();
+        let name = container.clone();
+        let terminal = cx.new(|cx| {
+            TerminalView::new(
+                move |cols, rows| manager.open_shell(&pod, &name, cols, rows),
+                cx,
+            )
+        });
+        // The tab shows whether the shell is still running.
+        self._subs
+            .push(cx.observe(&terminal, |_, _, cx| cx.notify()));
+        let focus = terminal.read(cx).focus_handle().clone();
+        window.focus(&focus, cx);
+        self.terminal = Some(terminal);
+        self.opened_in = container;
+        self.closed = None;
+        cx.notify();
+    }
+
+    fn close(&mut self, cx: &mut Context<Self>) {
+        self.terminal = None;
+        // Drops the terminal's observer with it.
+        self._subs.truncate(1);
+        cx.notify();
+    }
+
+    /// Ends a running shell once changes are blocked again (production
+    /// locked, cluster gone).
+    fn close_if_blocked(&mut self, cx: &mut Context<Self>) {
+        let running = self
+            .terminal
+            .as_ref()
+            .is_some_and(|t| t.read(cx).ended().is_none());
+        if running
+            && let Some(why) = self
+                .state
+                .read(cx)
+                .manager
+                .change_blocked(&self.pod.cluster)
+        {
+            self.close(cx);
+            self.closed = Some(why);
+        }
+    }
+}
+
+impl Render for ShellPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let manager = self.state.read(cx).manager.clone();
+        let blocked = manager.shell_blocked(&self.pod);
+        let containers = self.containers(cx);
+        let chosen = self.chosen(cx);
+        let ended = self
+            .terminal
+            .as_ref()
+            .and_then(|t| t.read(cx).ended().map(|why| why.map(str::to_string)));
+        let running = self.terminal.is_some() && ended.is_none();
+
+        let mut bar = h_flex().gap(px(8.)).flex_wrap();
+        // Containers to pick, when there is a choice.
+        if containers.len() > 1 {
+            for (name, is_running) in &containers {
+                let on = chosen.as_deref() == Some(name.as_str());
+                let name = name.clone();
+                bar = bar.child(
+                    h_flex()
+                        .id(SharedString::from(format!("shell-ctr-{name}")))
+                        .h(px(28.))
+                        .px(px(10.))
+                        .gap(px(6.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(c(if on { ACCENT } else { CONTROL_BORDER }))
+                        .bg(c(CONTROL_BG))
+                        .text_size(px(12.5))
+                        .text_color(c(if *is_running { TEXT } else { MUTED }))
+                        .cursor_pointer()
+                        .child(mono().child(name.clone()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.container = Some(name.clone());
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+        let label = if self.terminal.is_some() && chosen.as_deref() == Some(&self.opened_in) {
+            "Reconnect"
+        } else {
+            "Open shell"
+        };
+        let can_open = blocked.is_none() && chosen.is_some();
+        // While the shell runs, Open is offered only for another container.
+        let same = chosen.as_deref() == Some(self.opened_in.as_str());
+        bar = bar.when(!(running && same), |bar| {
+            bar.child(match (&blocked, can_open) {
+                (_, true) => primary_btn("shell-open", label)
+                    .h(px(28.))
+                    .on_click(cx.listener(|this, _, window, cx| this.open(window, cx)))
+                    .into_any_element(),
+                (Some(why), false) => {
+                    let why = SharedString::from(why.clone());
+                    disabled_btn("shell-open", label)
+                        .h(px(28.))
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(why.clone())
+                                .build(window, cx)
+                        })
+                        .into_any_element()
+                }
+                (None, false) => disabled_btn("shell-open", label)
+                    .h(px(28.))
+                    .into_any_element(),
+            })
+        });
+        if running {
+            bar = bar.child(
+                btn("shell-close", "Close")
+                    .h(px(28.))
+                    .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+            );
+        }
+        // Production: allowing changes is offered right here.
+        let locked = orrery_core::actions::needs_unlock(&self.pod.cluster)
+            && !manager.changes_allowed(&self.pod.cluster);
+        if locked {
+            let state = self.state.clone();
+            let cluster = self.pod.cluster.clone();
+            bar = bar.child(btn("shell-unlock", "Allow changes…").h(px(28.)).on_click(
+                move |_, window, cx| open_unlock(state.clone(), cluster.clone(), window, cx),
+            ));
+        }
+        let status: Option<(String, u32)> = match (&ended, self.closed, &blocked) {
+            (Some(Some(why)), _, _) => Some((why.clone(), WARNING)),
+            (Some(None), _, _) => Some(("The shell exited".into(), MUTED)),
+            (None, Some(why), _) if self.terminal.is_none() => {
+                Some((format!("Shell closed: {why}"), WARNING))
+            }
+            (None, _, Some(why)) if self.terminal.is_none() => Some((why.clone(), MUTED)),
+            _ => None,
+        };
+        // A shell that ended before writing anything never started: its
+        // reason is shown in place of an empty terminal.
+        let shown = self
+            .terminal
+            .as_ref()
+            .filter(|t| ended.is_none() || t.read(cx).had_output());
+        let status = status.filter(|_| shown.is_some() || self.terminal.is_none());
+
+        let body: AnyElement = match (shown, &ended) {
+            (Some(t), _) => div()
+                .size_full()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(c(BORDER))
+                .overflow_hidden()
+                .child(t.clone())
+                .into_any_element(),
+            (None, Some(why)) => empty_state(
+                "Could not open a shell",
+                why.clone()
+                    .unwrap_or_else(|| "The shell exited at once.".into()),
+            )
+            .into_any_element(),
+            (None, None) if containers.is_empty() => empty_state(
+                "No containers",
+                "This pod has no container to open a shell in.",
+            )
+            .into_any_element(),
+            (None, None) => empty_state(
+                "No shell open",
+                "Opens bash (or sh) in the container. What you type runs there, \
+                 with the container's own permissions.",
+            )
+            .into_any_element(),
+        };
+        v_flex()
+            .size_full()
+            .gap(px(10.))
+            .child(bar)
+            .when_some(status, |d, (text, color)| {
+                d.child(
+                    div()
+                        .text_size(px(12.5))
+                        .text_color(c(color))
+                        .line_clamp(2)
+                        .child(text),
+                )
+            })
+            .child(div().flex_1().min_h_0().child(body))
+    }
+}

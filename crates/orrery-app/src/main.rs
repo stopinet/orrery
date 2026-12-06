@@ -13,6 +13,7 @@ mod rewatch;
 mod shellenv;
 mod sidebar;
 mod state;
+mod terminal;
 mod theme;
 mod throttle;
 mod titlebar;
@@ -71,6 +72,19 @@ fn main() {
                 KeyBinding::new(k[2], GoForward, None),
                 KeyBinding::new(k[3], Quit, None),
             ]);
+            // In a pod's shell these keys belong to the shell (ctrl-k kills
+            // the line, ctrl-[ is Escape, alt-arrows move by word).
+            cx.bind_keys(
+                ["alt-left", "alt-right"]
+                    .into_iter()
+                    .chain(
+                        cfg!(not(target_os = "macos"))
+                            .then_some(k)
+                            .into_iter()
+                            .flatten(),
+                    )
+                    .map(|key| KeyBinding::new(key, NoAction, Some("Terminal"))),
+            );
             cx.on_action(|_: &Quit, cx| cx.quit());
 
             let manager = orrery_kube::ClusterManager::start();

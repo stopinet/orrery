@@ -5,6 +5,7 @@
 //! receivers (all runtime-agnostic, so the GPUI executor can await them).
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,6 +17,8 @@ use orrery_core::{ClusterId, ClusterInfo, Kind, Object, ObjectKey, SessionState,
 use tokio::runtime::Runtime;
 use tokio::sync::{oneshot, watch};
 
+use crate::exec::{ShellRequest, ShellSession};
+use crate::forward::{ForwardInfo, PortForward};
 use crate::kubeconfig::{self, KubeconfigSet};
 use crate::logs::{LogRequest, LogSession};
 use crate::session::{ClusterSession, IDLE_WATCH_TIMEOUT, Shared, builtin_resource};
@@ -32,10 +35,14 @@ pub struct ClusterManager {
     writable: Mutex<BTreeSet<ClusterId>>,
     /// What the cluster said the user may do (see [`Self::denied`]).
     access: Arc<Mutex<AccessCache>>,
+    /// Running port-forwards, until stopped or Orrery quits.
+    forwards: Mutex<Vec<PortForward>>,
+    next_forward: AtomicU64,
 }
 
 /// One question to the cluster: may the user `verb` `resource` of `group`
-/// in `namespace`? Asked per connection (`generation`): the account can be
+/// (or its `subresource`, such as a pod's `exec`) in `namespace`? Asked per
+/// connection (`generation`): the account can be
 /// another one after any reconnect, a sign-in or a refreshed credential.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct AccessQuestion {
@@ -43,6 +50,7 @@ struct AccessQuestion {
     generation: u64,
     group: String,
     resource: String,
+    subresource: Option<&'static str>,
     namespace: Option<String>,
     verb: &'static str,
 }
@@ -189,6 +197,8 @@ impl ClusterManager {
             synthetic,
             writable: Mutex::new(BTreeSet::new()),
             access: Default::default(),
+            forwards: Mutex::new(Vec::new()),
+            next_forward: AtomicU64::new(1),
         })
     }
 
@@ -416,6 +426,125 @@ impl ClusterManager {
     /// when it cannot; the cluster-info channel fires once an answer comes.
     /// Cheap to call on every frame.
     pub fn denied(&self, key: &ObjectKey, action: Action) -> Option<String> {
+        self.access_denied(key, action.verb(), None)
+    }
+
+    /// Why a shell cannot be opened in pod `key` right now: changes are
+    /// blocked on its cluster (a shell can change anything in the
+    /// container, so it counts as a change), or the account may not exec.
+    /// Asks the cluster like [`Self::denied`].
+    pub fn shell_blocked(&self, key: &ObjectKey) -> Option<String> {
+        if let Some(why) = self.change_blocked(&key.cluster) {
+            return Some(why.to_string());
+        }
+        self.access_denied(key, "create", Some("exec"))
+    }
+
+    /// Opens a shell in `container` of pod `key`, in a terminal of `cols` by
+    /// `rows` cells. Refused, as an at once ended session, when
+    /// [`Self::change_blocked`] says so.
+    pub fn open_shell(
+        &self,
+        key: &ObjectKey,
+        container: &str,
+        cols: u16,
+        rows: u16,
+    ) -> (ShellSession, crate::exec::ShellEvents) {
+        if let Some(why) = self.change_blocked(&key.cluster) {
+            return ShellSession::failed(why.to_string());
+        }
+        let Some(client) = self.session(&key.cluster).and_then(|s| s.client()) else {
+            return ShellSession::failed("The cluster is not connected".into());
+        };
+        let req = ShellRequest {
+            namespace: key.namespace.as_deref().unwrap_or_default().to_string(),
+            pod: key.name.to_string(),
+            container: container.to_string(),
+            cols,
+            rows,
+        };
+        ShellSession::start(client, self.runtime.handle(), req)
+    }
+
+    /// Why ports of pod `key` cannot be forwarded right now: the cluster is
+    /// not connected (or not a real one), or the account may not.
+    /// Forwarding reads, so it needs no allowing on production clusters.
+    pub fn forward_blocked(&self, key: &ObjectKey) -> Option<String> {
+        if self.is_synthetic(&key.cluster) {
+            return Some("The performance test cluster has no ports to forward".into());
+        }
+        match self.session(&key.cluster) {
+            Some(s) if s.info().state.is_usable() => {}
+            _ => return Some("The cluster is not connected".into()),
+        }
+        self.access_denied(key, "create", Some("portforward"))
+    }
+
+    /// Forwards 127.0.0.1:`local_port` (any free port for 0) to `port` of pod
+    /// `key` until [`Self::stop_forward`] or Orrery quits. Without a local
+    /// port, the pod's port number is used when it is free (as
+    /// `kubectl port-forward` does), else any free port.
+    pub fn start_forward(
+        &self,
+        key: &ObjectKey,
+        port: u16,
+        local_port: Option<u16>,
+    ) -> Result<ForwardInfo, String> {
+        if let Some(why) = self.forward_blocked(key) {
+            return Err(why);
+        }
+        let client = self
+            .session(&key.cluster)
+            .and_then(|s| s.client())
+            .ok_or("The cluster is not connected")?;
+        let id = self.next_forward.fetch_add(1, Ordering::Relaxed);
+        let shared = self.shared.clone();
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || shared.notify_info());
+        let start = |local| {
+            PortForward::start(
+                client.clone(),
+                self.runtime.handle(),
+                id,
+                key.clone(),
+                port,
+                local,
+                notify.clone(),
+            )
+        };
+        let forward = match local_port {
+            Some(local) => start(local)?,
+            // Ports below 1024 need privileges; taken ones fail too.
+            None => start(port).or_else(|_| start(0))?,
+        };
+        let info = forward.info();
+        self.forwards.lock().unwrap().push(forward);
+        self.shared.notify_info();
+        Ok(info)
+    }
+
+    /// The running forwards, oldest first.
+    pub fn forwards(&self) -> Vec<ForwardInfo> {
+        self.forwards
+            .lock()
+            .unwrap()
+            .iter()
+            .map(PortForward::info)
+            .collect()
+    }
+
+    pub fn stop_forward(&self, id: u64) {
+        self.forwards.lock().unwrap().retain(|f| f.info().id != id);
+        self.shared.notify_info();
+    }
+
+    /// Why the account may not `verb` the resource of `key` (or its
+    /// `subresource`), as far as the cluster said; see [`Self::denied`].
+    fn access_denied(
+        &self,
+        key: &ObjectKey,
+        verb: &'static str,
+        subresource: Option<&'static str>,
+    ) -> Option<String> {
         if self.is_synthetic(&key.cluster) {
             return None;
         }
@@ -433,8 +562,9 @@ impl ClusterManager {
             generation,
             group: ar.group.clone(),
             resource: ar.plural.clone(),
+            subresource,
             namespace: key.namespace.as_deref().map(str::to_string),
-            verb: action.verb(),
+            verb,
         };
         let (shown, ask) = self.access.lock().unwrap().lookup(&q, Instant::now());
         if ask {
@@ -604,7 +734,7 @@ fn action_error(err: &kube::Error) -> String {
 /// `text` with a capital first letter: refusals are shown as a sentence of
 /// their own. The API server's messages start in lower case ("pods \"web\" is
 /// forbidden: ...").
-fn capitalized(text: &str) -> String {
+pub(crate) fn capitalized(text: &str) -> String {
     let mut chars = text.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
@@ -622,6 +752,7 @@ async fn review(client: kube::Client, q: &AccessQuestion) -> Answer {
             resource_attributes: Some(ResourceAttributes {
                 group: Some(q.group.clone()),
                 resource: Some(q.resource.clone()),
+                subresource: q.subresource.map(str::to_string),
                 namespace: q.namespace.clone(),
                 verb: Some(q.verb.into()),
                 ..Default::default()
@@ -639,6 +770,7 @@ async fn review(client: kube::Client, q: &AccessQuestion) -> Answer {
             Some(_) => Answer::Denied(orrery_core::actions::denial(
                 q.verb,
                 &q.resource,
+                q.subresource,
                 q.namespace.as_deref(),
             )),
             None => Answer::Unknown,
@@ -702,6 +834,7 @@ mod tests {
             generation: 1,
             group: "apps".into(),
             resource: "deployments".into(),
+            subresource: None,
             namespace: Some(ns.into()),
             verb: "patch",
         }
@@ -733,8 +866,13 @@ mod tests {
             cache.lookup(&q, t0 + ACCESS_TTL),
             (Some(denied.clone()), false)
         );
-        // Other namespaces are separate questions.
+        // Other namespaces are separate questions, and so are subresources.
         assert_eq!(cache.lookup(&question("web"), t0), (None, true));
+        let exec = AccessQuestion {
+            subresource: Some("exec"),
+            ..q.clone()
+        };
+        assert_eq!(cache.lookup(&exec, t0), (None, true));
         // A failed question is asked again soon, not after the full TTL.
         let other = question("other");
         assert_eq!(cache.lookup(&other, t0), (None, true));

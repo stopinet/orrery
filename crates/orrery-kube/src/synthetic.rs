@@ -112,6 +112,7 @@ pub fn populate(store: &Store, n: usize) -> ClusterInfo {
                     last_terminated: None,
                     requests: req,
                     limits: lim,
+                    ports: Vec::new(),
                 }],
                 requests: req,
                 limits: lim,

@@ -13,8 +13,9 @@ use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
 use kube::core::DynamicObject;
 use orrery_core::object::{
-    Condition, ContainerInfo, ContainerState, EventInfo, FluxInfo, FluxRef, IngressInfo, NodeInfo,
-    OwnerRef, PodInfo, PodPhase, PodRefs, Resources, ServiceInfo, WorkloadInfo,
+    Condition, ContainerInfo, ContainerPort, ContainerState, EventInfo, FluxInfo, FluxRef,
+    IngressInfo, NodeInfo, OwnerRef, PodInfo, PodPhase, PodRefs, Resources, ServiceInfo,
+    WorkloadInfo,
 };
 use orrery_core::quantity::{parse_cpu_milli, parse_mem_bytes};
 use orrery_core::{ClusterId, Kind, Object, ObjectData, ObjectKey};
@@ -128,7 +129,23 @@ fn container_info(c: &Container, status: Option<&ContainerStatus>, init: bool) -
         last_terminated,
         requests,
         limits,
+        ports: container_ports(c),
     }
+}
+
+/// The TCP ports a container declares; port-forwarding carries TCP only.
+fn container_ports(c: &Container) -> Vec<ContainerPort> {
+    c.ports
+        .iter()
+        .flatten()
+        .filter(|p| p.protocol.as_deref().is_none_or(|p| p == "TCP"))
+        .filter_map(|p| {
+            Some(ContainerPort {
+                port: u16::try_from(p.container_port).ok().filter(|p| *p > 0)?,
+                name: p.name.clone().filter(|n| !n.is_empty()),
+            })
+        })
+        .collect()
 }
 
 /// kubectl-style pod status (mirrors `kubectl get pods` STATUS column).

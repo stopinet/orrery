@@ -884,14 +884,202 @@ fn permissions_are_asked_of_the_cluster_before_a_change() {
             },
         );
 
+        // Shells and port-forwards are asked about as the pod subresources
+        // they are (`view` has neither).
+        let pod = key(&viewer, Kind::Pod, "anything");
+        wait_for("the viewer's shell denied", Duration::from_secs(10), || {
+            m.shell_blocked(&pod).as_deref()
+                == Some("Your account may not open shells in pods in payments")
+        });
+        wait_for(
+            "the viewer's forward denied",
+            Duration::from_secs(10),
+            || {
+                m.forward_blocked(&pod).as_deref()
+                    == Some("Your account may not forward ports of pods in payments")
+            },
+        );
+
         // The admin may; the answer stays "not denied" once it came.
         let admin = key(&dev(), Kind::Deployment, "payment-api");
         assert_eq!(m.denied(&admin, Action::Restart), None);
+        let admin_pod = key(&dev(), Kind::Pod, "anything");
+        assert_eq!(m.shell_blocked(&admin_pod), None);
+        assert_eq!(m.forward_blocked(&admin_pod), None);
         std::thread::sleep(Duration::from_secs(2));
         assert_eq!(m.denied(&admin, Action::Restart), None);
+        assert_eq!(m.shell_blocked(&admin_pod), None);
+        assert_eq!(m.forward_blocked(&admin_pod), None);
     }));
     cleanup();
     if let Err(e) = result {
         std::panic::resume_unwind(e);
     }
+}
+
+/// Reads shell events until `done` holds for everything written so far.
+fn shell_until(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<orrery_kube::ShellEvent>,
+    output: &mut String,
+    what: &str,
+    done: impl Fn(&str, Option<&Option<String>>) -> bool,
+) -> Option<Option<String>> {
+    let mut ended = None;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(20) {
+        while let Ok(event) = events.try_recv() {
+            match event {
+                orrery_kube::ShellEvent::Output(bytes) => {
+                    output.push_str(&String::from_utf8_lossy(&bytes))
+                }
+                orrery_kube::ShellEvent::Ended(why) => ended = Some(why),
+            }
+        }
+        if done(output, ended.as_ref()) {
+            return ended;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("timed out waiting for {what}; output {output:?}, ended {ended:?}");
+}
+
+#[test]
+#[ignore]
+fn shells_and_port_forwards_reach_the_pod() {
+    use std::io::{Read, Write};
+
+    let m = manager();
+    let store = m.store();
+    m.watch(&[dev()], &[Kind::Pod]);
+    // A ready web pod that is not going away: an earlier test restarts the
+    // web Deployment, whose old pod still reads Running while it stops.
+    let settled = |p: &orrery_core::Object| {
+        p.label("app") == Some("web")
+            && p.pod().is_some_and(|i| {
+                !i.deleting && &*i.status == "Running" && i.containers.iter().all(|c| c.ready)
+            })
+    };
+    wait_for("a ready web pod", Duration::from_secs(60), || {
+        store.list(&[dev()], Kind::Pod).iter().any(|p| settled(p))
+    });
+    let web = store
+        .list(&[dev()], Kind::Pod)
+        .into_iter()
+        .find(|p| settled(p))
+        .expect("a ready web pod");
+    let key = web.key.clone();
+
+    // Production needs allowing first; forwarding reads, so it does not.
+    let prod_pod = ObjectKey::new(prod(), Kind::Pod, Some("payments"), "anything");
+    assert_eq!(
+        m.shell_blocked(&prod_pod).as_deref(),
+        Some("Production is read-only until you allow changes")
+    );
+    let (_refused, mut refused) = m.open_shell(&prod_pod, "web", 80, 24);
+    let mut out = String::new();
+    let end = shell_until(&mut refused, &mut out, "the refusal", |_, e| e.is_some());
+    assert_eq!(
+        end,
+        Some(Some(
+            "Production is read-only until you allow changes".into()
+        ))
+    );
+
+    // A shell: what is typed runs, at the size asked for (the dev images
+    // have bash, which keeps $LINES and $COLUMNS to the terminal's size).
+    let (shell, mut events) = m.open_shell(&key, "web", 100, 30);
+    let mut out = String::new();
+    // The size reaches the terminal a moment after the stream opens (as with
+    // kubectl), so the command waits for the prompt, as a person would.
+    shell_until(&mut events, &mut out, "the prompt", |o, _| o.contains("# "));
+    std::thread::sleep(Duration::from_millis(300));
+    shell.write(b"echo orrery-$((6*7)) size=$LINES,$COLUMNS\n".to_vec());
+    shell_until(&mut events, &mut out, "the echo", |o, _| {
+        o.contains("orrery-42 size=30,100")
+    });
+    shell.resize(120, 40);
+    // Bash reads the new size on SIGWINCH, before the next prompt.
+    std::thread::sleep(Duration::from_millis(500));
+    shell.write(b"echo size=$LINES,$COLUMNS\n".to_vec());
+    shell_until(&mut events, &mut out, "the new size", |o, _| {
+        o.contains("size=40,120")
+    });
+
+    // A forward to CoreDNS's health endpoint, which every kind cluster has.
+    m.watch(&[dev()], &[Kind::Pod]);
+    let dns = store
+        .list(&[dev()], Kind::Pod)
+        .into_iter()
+        .find(|p| p.label("k8s-app") == Some("kube-dns") && p.status_text() == "Running")
+        .expect("a running CoreDNS pod");
+    let forward = m.start_forward(&dns.key, 8080, Some(0)).expect("forward");
+    assert_eq!(forward.local.ip().to_string(), "127.0.0.1");
+    let mut body = String::new();
+    wait_for(
+        "an answer through the forward",
+        Duration::from_secs(20),
+        || {
+            body.clear();
+            let Ok(mut c) = std::net::TcpStream::connect(forward.local) else {
+                return false;
+            };
+            let _ = c.write_all(b"GET /health HTTP/1.0\r\n\r\n");
+            let _ = c.read_to_string(&mut body);
+            body.starts_with("HTTP/1.") && body.contains("200")
+        },
+    );
+    assert!(body.trim_end().ends_with("OK"), "CoreDNS's health: {body}");
+    wait_for("the connection to close", Duration::from_secs(5), || {
+        m.forwards().iter().all(|f| f.connections == 0)
+    });
+    assert_eq!(m.forwards()[0].error, None);
+
+    // A taken local port is refused at once.
+    let taken = m.start_forward(&dns.key, 8080, Some(forward.local.port()));
+    assert_eq!(
+        taken.err().as_deref(),
+        Some(format!("Local port {} is already in use", forward.local.port()).as_str())
+    );
+
+    // A port nothing listens on: the connection closes and says why.
+    let closed = m.start_forward(&key, 18099, None).expect("forward");
+    // Without a local port: the pod's port number while free, else any.
+    assert_eq!(closed.local.port(), 18099);
+    let again = m.start_forward(&key, 18099, None).expect("forward");
+    assert_ne!(again.local.port(), 18099);
+    m.stop_forward(again.id);
+    let mut c = std::net::TcpStream::connect(closed.local).unwrap();
+    let _ = c.write_all(b"hello");
+    let mut rest = Vec::new();
+    let _ = c.read_to_end(&mut rest);
+    wait_for(
+        "the refusal through the forward",
+        Duration::from_secs(20),
+        || {
+            m.forwards()
+                .iter()
+                .find(|f| f.id == closed.id)
+                .is_some_and(|f| f.error.is_some())
+        },
+    );
+    let error = m
+        .forwards()
+        .into_iter()
+        .find(|f| f.id == closed.id)
+        .unwrap()
+        .error;
+    assert!(error.unwrap().contains("18099"), "names the port");
+
+    // Stopping closes the listener.
+    m.stop_forward(forward.id);
+    m.stop_forward(closed.id);
+    assert!(m.forwards().is_empty());
+    wait_for("the listener to close", Duration::from_secs(5), || {
+        std::net::TcpStream::connect(forward.local).is_err()
+    });
+
+    // The exit code of the shell is reported.
+    shell.write(b"exit 3\n".to_vec());
+    let end = shell_until(&mut events, &mut out, "the exit", |_, e| e.is_some());
+    assert_eq!(end, Some(Some("The shell exited with code 3".into())));
 }

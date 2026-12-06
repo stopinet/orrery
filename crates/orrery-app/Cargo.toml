@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 gpui-kit.workspace = true
+alacritty_terminal.workspace = true
 orrery-core.workspace = true
 orrery-kube.workspace = true
 serde_json.workspace = true
