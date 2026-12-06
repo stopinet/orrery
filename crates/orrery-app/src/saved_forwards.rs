@@ -61,8 +61,26 @@ pub fn init(state: Entity<AppState>, cx: &mut App) {
         let start = std::time::Instant::now();
         while !pending.is_empty() && start.elapsed() < RESTORE_FOR {
             cx.background_executor().timer(Duration::from_secs(1)).await;
-            let manager = cx.update(|cx| state.read(cx).manager.clone());
+            let (manager, wanted) = cx.update(|cx| {
+                let saved = cx.global::<SavedForwards>();
+                let wanted = if saved.restore {
+                    saved.forwards.clone()
+                } else {
+                    Vec::new()
+                };
+                (state.read(cx).manager.clone(), wanted)
+            });
+            // Restoring was turned off, or the user stopped one meanwhile.
+            pending.retain(|s| wanted.contains(s));
+            let running = manager.forwards();
             pending.retain(|s| {
+                // The user started it again meanwhile.
+                if running
+                    .iter()
+                    .any(|f| f.target == s.target && f.port == s.port)
+                {
+                    return false;
+                }
                 // Not yet: the cluster is not connected (or the account may
                 // not forward, which may change once it has said so).
                 if manager.forward_blocked(&s.target).is_some() {

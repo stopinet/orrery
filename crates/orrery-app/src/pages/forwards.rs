@@ -212,7 +212,7 @@ fn small(b: Stateful<Div>) -> Stateful<Div> {
     b.h(px(24.)).px(px(8.)).text_size(px(12.))
 }
 
-/// `pod/name` or `svc/name`, with the namespace.
+/// `namespace/name` for a pod, `namespace/svc/name` for a Service.
 fn target_label(key: &ObjectKey) -> String {
     let prefix = if key.kind == Kind::Service {
         "svc/"

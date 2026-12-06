@@ -192,10 +192,13 @@ async fn serve(
                             let (pod, pod_port) = match &target {
                                 Target::Pod(pod) => (pod.clone(), port),
                                 Target::Service(service) => {
-                                    let backend =
-                                        backend(client.clone(), &namespace, service, port).await?;
-                                    *state.via.lock().unwrap() = Some(backend.0.clone());
-                                    backend
+                                    let found =
+                                        backend(client.clone(), &namespace, service, port).await;
+                                    // The pod this connection went to; none
+                                    // when no pod could be found.
+                                    *state.via.lock().unwrap() =
+                                        found.as_ref().ok().map(|b| b.0.clone());
+                                    found?
                                 }
                             };
                             let api: Api<Pod> = Api::namespaced(client, &namespace);

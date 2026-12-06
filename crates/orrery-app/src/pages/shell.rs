@@ -239,11 +239,17 @@ impl Render for ShellPanel {
         } else {
             "Open shell"
         };
-        let can_open = blocked.is_none() && chosen.is_some();
+        // While a debug container starts, its shell is about to open here.
+        let open_blocked = blocked.clone().or_else(|| {
+            self.starting_debug
+                .as_ref()
+                .map(|_| "A debug container is starting".to_string())
+        });
+        let can_open = open_blocked.is_none() && chosen.is_some();
         // While the shell runs, Open is offered only for another container.
         let same = chosen.as_deref() == Some(self.opened_in.as_str());
         bar = bar.when(!(running && same), |bar| {
-            bar.child(match (&blocked, can_open) {
+            bar.child(match (&open_blocked, can_open) {
                 (_, true) => primary_btn("shell-open", label)
                     .h(px(28.))
                     .on_click(cx.listener(|this, _, window, cx| this.open(window, cx)))

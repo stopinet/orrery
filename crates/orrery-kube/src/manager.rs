@@ -559,14 +559,23 @@ impl ClusterManager {
             Some(s) if s.info().state.is_usable() => {}
             _ => return Some("The cluster is not connected".into()),
         }
-        // A Service is forwarded to its pods, so it is the pods' permission.
-        let pods = ObjectKey::new(
-            key.cluster.clone(),
-            Kind::Pod,
-            key.namespace.as_deref(),
-            &key.name,
-        );
-        self.access_denied(&pods, "create", Some("portforward"))
+        // A Service is forwarded to its pods, so it is the pods' permission;
+        // finding them reads the Service and its EndpointSlices.
+        let in_namespace = |kind| {
+            ObjectKey::new(
+                key.cluster.clone(),
+                kind,
+                key.namespace.as_deref(),
+                &key.name,
+            )
+        };
+        let denied = self.access_denied(&in_namespace(Kind::Pod), "create", Some("portforward"));
+        if key.kind != Kind::Service {
+            return denied;
+        }
+        denied
+            .or_else(|| self.access_denied(key, "get", None))
+            .or_else(|| self.access_denied(&in_namespace(Kind::EndpointSlice), "list", None))
     }
 
     /// Forwards 127.0.0.1:`local_port` (any free port for 0) to `port` of pod

@@ -221,6 +221,7 @@ impl TerminalView {
     fn output(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         self.had_output |= !bytes.is_empty();
         self.parser.advance(&mut self.term, bytes);
+        self.recheck_search();
         let events = std::mem::take(&mut *self.events.0.lock().unwrap());
         for event in events {
             match event {
@@ -333,6 +334,8 @@ impl TerminalView {
                 regex: None,
                 current: None,
                 place: None,
+                stale: false,
+                counted: std::time::Instant::now(),
                 _sub: sub,
             });
         }
@@ -378,6 +381,19 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// After output: the text moved up under the match shown, so it is found
+    /// again near where it was, and the count is redone soon.
+    fn recheck_search(&mut self) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        search.stale = true;
+        let (Some(regex), Some(current)) = (search.regex.as_mut(), search.current.clone()) else {
+            return;
+        };
+        search.current = still_or_nearest(&self.term, regex, &current);
+    }
+
     /// Scrolls the match shown into view and counts the matches.
     fn reveal(&mut self) {
         let Some(search) = self.search.as_mut() else {
@@ -389,6 +405,8 @@ impl TerminalView {
         };
         self.term.scroll_to_point(*current.start());
         search.place = Some(place_of(&self.term, regex, &current));
+        search.stale = false;
+        search.counted = std::time::Instant::now();
     }
 
     /// The find bar: the query, where the match shown is among all, and
@@ -399,6 +417,8 @@ impl TerminalView {
         let place = match (search.place, has_query) {
             (_, false) => String::new(),
             (None, true) => "No matches".into(),
+            // Past the first matches counted: only how many there are.
+            (Some((0, n)), true) => format!("{n}+ matches"),
             (Some((i, n)), true) if n >= MAX_COUNTED => format!("{i} of {n}+"),
             (Some((i, n)), true) => format!("{i} of {n}"),
         };
@@ -414,6 +434,8 @@ impl TerminalView {
                 .border_1()
                 .border_color(c(CONTROL_BORDER))
                 .bg(c(CONTROL_BG))
+                // Clicks on the bar are not the terminal's (or its program's).
+                .occlude()
                 .on_key_down(cx.listener(|t, e: &KeyDownEvent, w, cx| {
                     if e.keystroke.key == "escape" {
                         t.close_search(w, cx);
@@ -534,6 +556,13 @@ impl TerminalView {
     }
 
     fn mouse_move(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+        // A button released outside the terminal: its release is sent now.
+        if e.pressed_button.is_none()
+            && let Some(code) = self.mouse_button.take()
+        {
+            let cell = self.screen_cell(e.position);
+            self.report(code, cell, false, e.modifiers);
+        }
         if self.reports_mouse(e.modifiers) {
             let mode = *self.term.mode();
             let cell = self.screen_cell(e.position);
@@ -605,6 +634,18 @@ impl TerminalView {
 
     /// Lays out what is on screen: shaped text and backgrounds in pixels.
     fn frame(&mut self, window: &mut Window, focused: bool) -> Frame {
+        // The count, redone after output at most a few times a second.
+        if let Some(search) = self.search.as_mut()
+            && search.stale
+            && search.counted.elapsed() >= RECOUNT_EVERY
+        {
+            search.stale = false;
+            search.counted = std::time::Instant::now();
+            search.place = match (search.regex.as_mut(), &search.current) {
+                (Some(regex), Some(current)) => Some(place_of(&self.term, regex, current)),
+                _ => None,
+            };
+        }
         // Matches on screen, to highlight.
         let (found, current) = match self.search.as_mut() {
             Some(Search {
@@ -783,6 +824,8 @@ async fn read(this: WeakEntity<TerminalView>, mut events: ShellEvents, cx: &mut 
 
 /// Matches counted at most (and highlighted on screen at most).
 const MAX_COUNTED: usize = 1000;
+/// How often the count is redone while output arrives.
+const RECOUNT_EVERY: std::time::Duration = std::time::Duration::from_millis(300);
 
 struct Search {
     input: Entity<InputState>,
@@ -790,8 +833,12 @@ struct Search {
     regex: Option<RegexSearch>,
     /// The match shown.
     current: Option<Match>,
-    /// Its place among all matches (1-based), and how many there are.
+    /// Its place among all matches (1-based; 0 past [`MAX_COUNTED`]), and
+    /// how many there are.
     place: Option<(usize, usize)>,
+    /// Output arrived since `place` was counted, at `counted`.
+    stale: bool,
+    counted: std::time::Instant,
     _sub: Subscription,
 }
 
@@ -817,6 +864,16 @@ fn next_match<T>(
             term.search_next(regex, origin, Direction::Right, Side::Left, None)
         }
     }
+}
+
+/// `current` while its text still matches, else the nearest match above
+/// where it was (output moved the text up under it).
+fn still_or_nearest<T>(term: &Term<T>, regex: &mut RegexSearch, current: &Match) -> Option<Match> {
+    let still = term.regex_search_right(regex, *current.start(), *current.end());
+    if still.as_ref() == Some(current) {
+        return still;
+    }
+    next_match(term, regex, Some(current), true)
 }
 
 /// Where `current` is among all matches, top first (1-based; 0 when it is
@@ -1785,6 +1842,24 @@ mod tests {
         assert_eq!(place_of(&t, &mut exact, &only), (1, 1));
         let mut missing = RegexSearch::new(&literal("axb")).unwrap();
         assert_eq!(next_match(&t, &mut missing, None, true), None);
+    }
+
+    #[test]
+    fn a_match_moved_by_output_is_found_again_nearby() {
+        let mut t = term(20, 3);
+        feed(&mut t, b"one\r\nneedle 1\r\nthree");
+        let mut regex = RegexSearch::new("needle").unwrap();
+        let found = next_match(&t, &mut regex, None, true).unwrap();
+        assert_eq!(*found.start(), GridPoint::new(Line(1), Column(0)));
+        // Unchanged output: the same match.
+        assert_eq!(
+            still_or_nearest(&t, &mut regex, &found),
+            Some(found.clone())
+        );
+        // Two more lines move "needle 1" up by two.
+        feed(&mut t, b"\r\nfour\r\nfive");
+        let moved = still_or_nearest(&t, &mut regex, &found).unwrap();
+        assert_eq!(*moved.start(), GridPoint::new(Line(-1), Column(0)));
     }
 
     #[test]
