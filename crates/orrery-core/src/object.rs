@@ -285,6 +285,8 @@ pub struct ServiceInfo {
     pub cluster_ip: Option<String>,
     pub external: Option<String>,
     pub ports: String,
+    /// The TCP ports, which can be forwarded.
+    pub tcp_ports: Vec<ContainerPort>,
     /// `spec.selector`: the pods this Service sends traffic to (empty when it has
     /// none, e.g. ExternalName or manually managed endpoints).
     pub selector: Vec<(String, String)>,

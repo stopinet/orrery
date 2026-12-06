@@ -26,21 +26,74 @@ impl ConnectionsPage {
 impl ConnectionsPage {
     /// The running port-forwards, of every cluster.
     fn render_forwards(&self, cx: &App) -> Option<Div> {
-        let forwards = self.state.read(cx).manager.forwards();
-        if forwards.is_empty() {
+        let manager = self.state.read(cx).manager.clone();
+        let forwards = manager.forwards();
+        let restoring = crate::saved_forwards::restoring(cx);
+        if forwards.is_empty() && !restoring {
             return None;
         }
+        // Whether the forwards come back at the next start.
+        let restore = h_flex()
+            .id("fwd-restore")
+            .h(px(24.))
+            .px(px(8.))
+            .gap(px(6.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(c(if restoring { ACCENT } else { CONTROL_BORDER }))
+            .bg(c(CONTROL_BG))
+            .text_size(px(12.))
+            .text_color(c(if restoring { TEXT } else { MUTED }))
+            .cursor_pointer()
+            .child(if restoring {
+                "Restore at start: on"
+            } else {
+                "Restore at start: off"
+            })
+            .tooltip(|window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(
+                    "On: forwards you start are started again, on the same local ports, \
+                     the next time Orrery starts.",
+                )
+                .build(window, cx)
+            })
+            .on_click(move |_, _, cx| {
+                let running = manager
+                    .forwards()
+                    .into_iter()
+                    .map(|f| crate::saved_forwards::Saved {
+                        target: f.target,
+                        port: f.port,
+                        local: f.local.port(),
+                    })
+                    .collect();
+                crate::saved_forwards::set_restore(!restoring, running, cx);
+                cx.refresh_windows();
+            });
         let mut card = card().child(
-            div()
-                .text_size(px(13.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("Port forwards"),
+            h_flex()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Port forwards"),
+                )
+                .child(restore),
         );
+        if forwards.is_empty() {
+            card = card.child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(c(MUTED))
+                    .child("None running. Forward a port from a pod's or Service's page."),
+            );
+        }
         for f in &forwards {
             card = card.child(
                 h_flex()
                     .gap(px(10.))
-                    .child(cluster_chip(&f.pod.cluster))
+                    .child(cluster_chip(&f.target.cluster))
                     .child(crate::pages::forwards::forward_row(&self.state, f, true)),
             );
         }

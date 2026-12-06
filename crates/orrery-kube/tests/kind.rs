@@ -1152,3 +1152,91 @@ fn debug_containers_give_a_shell_to_a_pod_without_one() {
     let end = shell_until(&mut events, &mut out, "the exit", |_, e| e.is_some());
     assert_eq!(end, Some(None));
 }
+
+#[test]
+#[ignore]
+fn services_forward_to_a_ready_pod() {
+    use std::io::{Read, Write};
+
+    let m = manager();
+    wait_for("the dev cluster", Duration::from_secs(60), || {
+        m.clusters()
+            .iter()
+            .any(|c| c.id == dev() && c.state.is_usable())
+    });
+    // kube-dns's metrics port, served by CoreDNS.
+    let dns = ObjectKey::new(dev(), Kind::Service, Some("kube-system"), "kube-dns");
+    let forward = m.start_forward(&dns, 9153, Some(0)).expect("forward");
+    let mut body = String::new();
+    wait_for(
+        "metrics through the Service",
+        Duration::from_secs(20),
+        || {
+            body.clear();
+            let Ok(mut c) = std::net::TcpStream::connect(forward.local) else {
+                return false;
+            };
+            let _ = c.write_all(b"GET /metrics HTTP/1.0\r\n\r\n");
+            let _ = c.read_to_string(&mut body);
+            body.starts_with("HTTP/1.") && body.contains("coredns_")
+        },
+    );
+    wait_for("the connection to close", Duration::from_secs(5), || {
+        m.forwards().iter().all(|f| f.connections == 0)
+    });
+    let info = m
+        .forwards()
+        .into_iter()
+        .find(|f| f.id == forward.id)
+        .unwrap();
+    assert!(
+        info.via
+            .as_deref()
+            .is_some_and(|p| p.starts_with("coredns-")),
+        "{info:?}"
+    );
+    assert_eq!(info.error, None);
+
+    // payments/web sends port 80 to its pods' port named http (8080): the
+    // pod is asked for 8080, which nothing listens on there.
+    let web = ObjectKey::new(dev(), Kind::Service, Some("payments"), "web");
+    let to_web = m.start_forward(&web, 80, Some(0)).expect("forward");
+    let mut c = std::net::TcpStream::connect(to_web.local).unwrap();
+    let _ = c.write_all(b"hello");
+    let _ = c.shutdown(std::net::Shutdown::Write);
+    let mut rest = Vec::new();
+    let _ = c.read_to_end(&mut rest);
+    wait_for("the refusal", Duration::from_secs(20), || {
+        m.forwards()
+            .iter()
+            .find(|f| f.id == to_web.id)
+            .is_some_and(|f| f.error.is_some())
+    });
+    let info = m
+        .forwards()
+        .into_iter()
+        .find(|f| f.id == to_web.id)
+        .unwrap();
+    assert!(info.error.as_deref().unwrap().contains("8080"), "{info:?}");
+    assert!(info.via.as_deref().is_some_and(|p| p.starts_with("web-")));
+
+    // A port the Service does not have.
+    let wrong = m.start_forward(&web, 81, Some(0)).expect("forward");
+    let mut c = std::net::TcpStream::connect(wrong.local).unwrap();
+    let mut rest = Vec::new();
+    let _ = c.read_to_end(&mut rest);
+    wait_for("the error", Duration::from_secs(20), || {
+        m.forwards()
+            .iter()
+            .find(|f| f.id == wrong.id)
+            .is_some_and(|f| f.error.is_some())
+    });
+    let info = m.forwards().into_iter().find(|f| f.id == wrong.id).unwrap();
+    assert_eq!(
+        info.error.as_deref(),
+        Some("Service web has no TCP port 81")
+    );
+    for f in m.forwards() {
+        m.stop_forward(f.id);
+    }
+}

@@ -1,6 +1,10 @@
 //! Port-forwarding (`kubectl port-forward`): a local TCP port whose
 //! connections each open a forwarding stream to a port of a pod.
 //!
+//! A Service is forwarded to one of its ready pods, chosen for each new
+//! connection from its EndpointSlices, so a forward outlives the pods behind
+//! it (`kubectl port-forward svc/…` picks one pod once).
+//!
 //! The listener binds on 127.0.0.1 only, so nothing else on the network can
 //! use the forward. Dropping a [`PortForward`] closes the listener and every
 //! connection through it.
@@ -10,10 +14,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Pod, Service};
+use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::Client;
-use kube::api::Api;
-use orrery_core::ObjectKey;
+use kube::api::{Api, ListParams};
+use orrery_core::{Kind, ObjectKey};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Handle;
 use tokio::task::{JoinHandle, JoinSet};
@@ -22,9 +27,12 @@ use tokio::task::{JoinHandle, JoinSet};
 #[derive(Clone, Debug, PartialEq)]
 pub struct ForwardInfo {
     pub id: u64,
-    /// The pod forwarded to.
-    pub pod: ObjectKey,
+    /// The pod or Service forwarded to.
+    pub target: ObjectKey,
+    /// Its port (a Service's own port, not its pods').
     pub port: u16,
+    /// For a Service: the pod the last connection went to.
+    pub via: Option<String>,
     /// Where to connect: always on 127.0.0.1.
     pub local: SocketAddr,
     /// Connections open right now.
@@ -37,7 +45,7 @@ pub struct ForwardInfo {
 /// A running forward. Dropping it stops it.
 pub struct PortForward {
     id: u64,
-    pod: ObjectKey,
+    target: ObjectKey,
     port: u16,
     local: SocketAddr,
     state: Arc<State>,
@@ -47,6 +55,7 @@ pub struct PortForward {
 struct State {
     connections: AtomicUsize,
     error: Mutex<Option<String>>,
+    via: Mutex<Option<String>>,
     /// Called when the connections or the error change, so they are shown.
     notify: Notify,
 }
@@ -63,13 +72,13 @@ const ERROR_GRACE: Duration = Duration::from_millis(500);
 
 impl PortForward {
     /// Listens on 127.0.0.1:`local_port` (any free port for 0) and forwards
-    /// each connection to `port` of `pod`. Fails at once when the local port
-    /// is taken.
+    /// each connection to `port` of `target`, a pod or a Service. Fails at
+    /// once when the local port is taken.
     pub(crate) fn start(
         client: ClientSource,
         handle: &Handle,
         id: u64,
-        pod: ObjectKey,
+        target: ObjectKey,
         port: u16,
         local_port: u16,
         notify: Notify,
@@ -87,28 +96,33 @@ impl PortForward {
         let local = listener
             .local_addr()
             .map_err(|e| format!("Could not listen: {e}"))?;
-        let namespace = pod.namespace.as_deref().unwrap_or_default().to_string();
+        let namespace = target.namespace.as_deref().unwrap_or_default().to_string();
         let state = Arc::new(State {
             connections: AtomicUsize::new(0),
             error: Mutex::new(None),
+            via: Mutex::new(None),
             notify,
         });
-        let name = pod.name.to_string();
+        let to = match target.kind {
+            Kind::Service => Target::Service(target.name.to_string()),
+            _ => Target::Pod(target.name.to_string()),
+        };
         let task = handle.spawn(serve(
             listener,
             client,
             namespace.clone(),
-            name,
+            to,
             port,
             state.clone(),
         ));
         tracing::info!(
             target: "orrery::forward",
-            pod = %pod.name, namespace = %namespace, port, local = %local, "forwarding"
+            kind = target.kind.meta().kind, name = %target.name, namespace = %namespace,
+            port, local = %local, "forwarding"
         );
         Ok(Self {
             id,
-            pod,
+            target,
             port,
             local,
             state,
@@ -119,8 +133,9 @@ impl PortForward {
     pub fn info(&self) -> ForwardInfo {
         ForwardInfo {
             id: self.id,
-            pod: self.pod.clone(),
+            target: self.target.clone(),
             port: self.port,
+            via: self.state.via.lock().unwrap().clone(),
             local: self.local,
             connections: self.state.connections.load(Ordering::Relaxed),
             error: self.state.error.lock().unwrap().clone(),
@@ -132,11 +147,17 @@ impl Drop for PortForward {
     fn drop(&mut self) {
         tracing::info!(
             target: "orrery::forward",
-            pod = %self.pod.name, port = self.port, local = %self.local, "forward stopped"
+            name = %self.target.name, port = self.port, local = %self.local, "forward stopped"
         );
         // The connections live in the task's JoinSet, so they end with it.
         self.task.abort();
     }
+}
+
+#[derive(Clone)]
+enum Target {
+    Pod(String),
+    Service(String),
 }
 
 /// Accepts connections until aborted, each forwarded on its own stream.
@@ -144,7 +165,7 @@ async fn serve(
     listener: StdListener,
     client: ClientSource,
     namespace: String,
-    pod: String,
+    target: Target,
     port: u16,
     state: Arc<State>,
 ) {
@@ -161,17 +182,26 @@ async fn serve(
             accepted = listener.accept() => match accepted {
                 Ok((socket, _)) => {
                     let client = client();
-                    let (namespace, pod, state) = (namespace.clone(), pod.clone(), state.clone());
+                    let (namespace, target, state) =
+                        (namespace.clone(), target.clone(), state.clone());
                     connections.spawn(async move {
                         state.connections.fetch_add(1, Ordering::Relaxed);
                         (state.notify)();
-                        let result = match client {
-                            Some(client) => {
-                                let api: Api<Pod> = Api::namespaced(client, &namespace);
-                                forward(socket, &api, &pod, port).await
-                            }
-                            None => Err("The cluster is not connected".into()),
-                        };
+                        let result = async {
+                            let client = client.ok_or("The cluster is not connected")?;
+                            let (pod, pod_port) = match &target {
+                                Target::Pod(pod) => (pod.clone(), port),
+                                Target::Service(service) => {
+                                    let backend =
+                                        backend(client.clone(), &namespace, service, port).await?;
+                                    *state.via.lock().unwrap() = Some(backend.0.clone());
+                                    backend
+                                }
+                            };
+                            let api: Api<Pod> = Api::namespaced(client, &namespace);
+                            forward(socket, &api, &pod, pod_port).await
+                        }
+                        .await;
                         state.connections.fetch_sub(1, Ordering::Relaxed);
                         // The latest outcome: a working connection clears an
                         // older failure.
@@ -187,6 +217,63 @@ async fn serve(
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
         }
     }
+}
+
+/// The ready pod, and its port, that `port` of Service `service` sends a new
+/// connection to.
+async fn backend(
+    client: Client,
+    namespace: &str,
+    service: &str,
+    port: u16,
+) -> Result<(String, u16), String> {
+    let refused = |e: kube::Error| crate::manager::capitalized(&crate::session::error_chain(&e));
+    let svc = Api::<Service>::namespaced(client.clone(), namespace)
+        .get(service)
+        .await
+        .map_err(refused)?;
+    let service_port = svc
+        .spec
+        .as_ref()
+        .and_then(|s| s.ports.as_ref())
+        .and_then(|ports| {
+            ports.iter().find(|p| {
+                p.port == i32::from(port) && p.protocol.as_deref().unwrap_or("TCP") == "TCP"
+            })
+        })
+        .ok_or_else(|| format!("Service {service} has no TCP port {port}"))?;
+    let slices = Api::<EndpointSlice>::namespaced(client, namespace)
+        .list(&ListParams::default().labels(&format!("kubernetes.io/service-name={service}")))
+        .await
+        .map_err(refused)?;
+    pick_backend(&slices.items, service_port.name.as_deref())
+        .ok_or_else(|| format!("No ready pod serves port {port} of Service {service}"))
+}
+
+/// The first ready pod in `slices` with the Service port named `port_name`
+/// (unnamed: the only one), and the pod's port number for it.
+fn pick_backend(slices: &[EndpointSlice], port_name: Option<&str>) -> Option<(String, u16)> {
+    let wanted = port_name.unwrap_or_default();
+    slices.iter().find_map(|slice| {
+        let port = slice.ports.iter().flatten().find(|p| {
+            p.name.as_deref().unwrap_or_default() == wanted
+                && p.protocol.as_deref().unwrap_or("TCP") == "TCP"
+        })?;
+        let number = u16::try_from(port.port?).ok()?;
+        slice.endpoints.iter().find_map(|e| {
+            // An endpoint without a ready condition counts as ready.
+            let ready = e.conditions.as_ref().and_then(|c| c.ready) != Some(false);
+            let terminating = e.conditions.as_ref().and_then(|c| c.terminating) == Some(true);
+            let pod = e
+                .target_ref
+                .as_ref()
+                .filter(|r| r.kind.as_deref() == Some("Pod"))?;
+            if !ready || terminating {
+                return None;
+            }
+            Some((pod.name.clone()?, number))
+        })
+    })
 }
 
 /// Copies one local connection to and from `port` of `pod` until either side
@@ -227,4 +314,77 @@ async fn forward(
     };
     forwarder.abort();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use k8s_openapi::api::core::v1::ObjectReference;
+    use k8s_openapi::api::discovery::v1::{Endpoint, EndpointConditions, EndpointPort};
+
+    fn endpoint(pod: &str, ready: Option<bool>, terminating: Option<bool>) -> Endpoint {
+        Endpoint {
+            conditions: Some(EndpointConditions {
+                ready,
+                terminating,
+                ..Default::default()
+            }),
+            target_ref: Some(ObjectReference {
+                kind: Some("Pod".into()),
+                name: Some(pod.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn slice(ports: &[(Option<&str>, i32)], endpoints: Vec<Endpoint>) -> EndpointSlice {
+        EndpointSlice {
+            ports: Some(
+                ports
+                    .iter()
+                    .map(|(name, port)| EndpointPort {
+                        name: name.map(Into::into),
+                        port: Some(*port),
+                        protocol: Some("TCP".into()),
+                        ..Default::default()
+                    })
+                    .collect(),
+            ),
+            endpoints,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn services_go_to_a_ready_pod_on_the_named_port() {
+        let slices = vec![
+            slice(
+                &[(Some("http"), 8080), (Some("metrics"), 9090)],
+                vec![
+                    endpoint("web-old", Some(true), Some(true)),
+                    endpoint("web-starting", Some(false), None),
+                    endpoint("web-1", Some(true), None),
+                ],
+            ),
+            slice(&[(Some("http"), 8080)], vec![endpoint("web-2", None, None)]),
+        ];
+        // Terminating and unready pods are passed over; the named port's
+        // number is the pod's (a Service's targetPort may be a name).
+        assert_eq!(
+            pick_backend(&slices, Some("http")),
+            Some(("web-1".into(), 8080))
+        );
+        assert_eq!(
+            pick_backend(&slices, Some("metrics")),
+            Some(("web-1".into(), 9090))
+        );
+        assert_eq!(pick_backend(&slices, Some("grpc")), None);
+        // An unnamed Service port matches the slice's unnamed port.
+        let unnamed = vec![slice(&[(None, 80)], vec![endpoint("solo", None, None)])];
+        assert_eq!(pick_backend(&unnamed, None), Some(("solo".into(), 80)));
+        // No ready pod at all.
+        let none = vec![slice(&[(None, 80)], vec![endpoint("x", Some(false), None)])];
+        assert_eq!(pick_backend(&none, None), None);
+    }
 }

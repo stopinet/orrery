@@ -1512,6 +1512,11 @@ impl DetailPage {
                     col = col.child(causes);
                 }
                 col = col.child(info);
+                if o.key.kind == Kind::Service
+                    && let Some(ports) = crate::pages::forwards::ports_card(&self.state, o, cx)
+                {
+                    col = col.child(ports);
+                }
                 if !compact && let Some(usage) = self.render_usage(o, cx) {
                     col = col.child(usage);
                 }

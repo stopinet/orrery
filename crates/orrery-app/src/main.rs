@@ -9,6 +9,7 @@ mod pace;
 mod pages;
 mod palette;
 mod rewatch;
+mod saved_forwards;
 #[cfg(any(target_os = "macos", test))]
 mod shellenv;
 mod sidebar;
@@ -89,6 +90,7 @@ fn main() {
 
             let manager = orrery_kube::ClusterManager::start();
             let state = cx.new(|cx| state::AppState::new(manager, cx));
+            saved_forwards::init(state.clone(), cx);
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

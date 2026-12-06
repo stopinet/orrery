@@ -547,9 +547,10 @@ impl ClusterManager {
         ShellSession::start(client, self.runtime.handle(), req)
     }
 
-    /// Why ports of pod `key` cannot be forwarded right now: the cluster is
-    /// not connected (or not a real one), or the account may not.
-    /// Forwarding reads, so it needs no allowing on production clusters.
+    /// Why ports of pod or Service `key` cannot be forwarded right now: the
+    /// cluster is not connected (or not a real one), or the account may not
+    /// forward to pods in its namespace. Forwarding reads, so it needs no
+    /// allowing on production clusters.
     pub fn forward_blocked(&self, key: &ObjectKey) -> Option<String> {
         if self.is_synthetic(&key.cluster) {
             return Some("The performance test cluster has no ports to forward".into());
@@ -558,11 +559,18 @@ impl ClusterManager {
             Some(s) if s.info().state.is_usable() => {}
             _ => return Some("The cluster is not connected".into()),
         }
-        self.access_denied(key, "create", Some("portforward"))
+        // A Service is forwarded to its pods, so it is the pods' permission.
+        let pods = ObjectKey::new(
+            key.cluster.clone(),
+            Kind::Pod,
+            key.namespace.as_deref(),
+            &key.name,
+        );
+        self.access_denied(&pods, "create", Some("portforward"))
     }
 
     /// Forwards 127.0.0.1:`local_port` (any free port for 0) to `port` of pod
-    /// `key` until [`Self::stop_forward`] or Orrery quits. Without a local
+    /// or Service `key` until [`Self::stop_forward`] or Orrery quits. Without a local
     /// port, the pod's port number is used when it is free (as
     /// `kubectl port-forward` does), else any free port.
     pub fn start_forward(

@@ -742,6 +742,21 @@ pub fn service(cluster: &ClusterId, s: &Service) -> Object {
         cluster_ip: spec.and_then(|s| s.cluster_ip.clone()),
         external,
         ports,
+        tcp_ports: spec
+            .and_then(|s| s.ports.as_ref())
+            .map(|ports| {
+                ports
+                    .iter()
+                    .filter(|p| p.protocol.as_deref().unwrap_or("TCP") == "TCP")
+                    .filter_map(|p| {
+                        Some(ContainerPort {
+                            port: u16::try_from(p.port).ok().filter(|n| *n > 0)?,
+                            name: p.name.clone().filter(|n| !n.is_empty()),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         selector: spec
             .and_then(|s| s.selector.as_ref())
             .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
