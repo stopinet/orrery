@@ -115,6 +115,28 @@ pub struct GraphPanel {
 }
 
 impl GraphPanel {
+    /// Pans while the left button is held after a press on the graph, once
+    /// the pointer has moved more than a few pixels.
+    fn drag_to(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let Some((start, pan)) = self.drag else {
+            return;
+        };
+        if e.pressed_button != Some(MouseButton::Left) {
+            self.drag = None;
+            return;
+        }
+        let d = e.position - start;
+        if f32::from(d.x).abs() + f32::from(d.y).abs() > 3. {
+            self.dragged = true;
+            // Its hover-out would come mid-drag and be ignored.
+            self.hovered = None;
+        }
+        if self.dragged {
+            self.view.pan = pan + d;
+            cx.notify();
+        }
+    }
+
     pub fn new(key: ObjectKey, state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let tick = state.read(cx).tick.clone();
         let subs = vec![cx.observe(&tick, |_, _: Entity<StoreTick>, cx| cx.notify())];
@@ -673,9 +695,25 @@ impl Render for GraphPanel {
             .collect();
         let viewport = self.viewport.clone();
         let panel = cx.entity().downgrade();
+        let tracker = panel.clone();
         let edges_canvas = canvas(
             move |bounds, _, _| bounds,
             move |bounds, _, window, cx| {
+                // A pan follows the pointer wherever it goes, also over the
+                // toolbar, which hides the panel from listeners on it.
+                let mover = tracker.clone();
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ = mover.update(cx, |this, cx| this.drag_to(e, cx));
+                    }
+                });
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
+                        // `dragged` stays until the next press: a click that
+                        // ends a pan must not open what is under it.
+                        let _ = tracker.update(cx, |this, _| this.drag = None);
+                    }
+                });
                 let first = viewport.get().is_none();
                 viewport.set(Some(bounds));
                 if first {
@@ -760,10 +798,10 @@ impl Render for GraphPanel {
             .p(px(4.))
             .rounded(px(8.))
             // Opaque so nodes panned underneath do not show through, and
-            // occluding so a click on it does not also open the node under it
-            // (or start a pan).
+            // blocking the mouse so a click on it does not also open the node
+            // under it (or start a pan); scrolling still pans and zooms.
             .bg(c(TABLE))
-            .occlude()
+            .block_mouse_except_scroll()
             .gap(px(6.))
             .items_center()
             // Objects (and problems) may still appear while kinds load: say so
@@ -856,37 +894,8 @@ impl Render for GraphPanel {
                     this.dragged = false;
                 }),
             )
-            .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, _, cx| {
-                if let Some((start, pan)) = this.drag {
-                    if e.pressed_button != Some(MouseButton::Left) {
-                        this.drag = None;
-                        return;
-                    }
-                    let d = e.position - start;
-                    if f32::from(d.x).abs() + f32::from(d.y).abs() > 3. {
-                        this.dragged = true;
-                        // Its hover-out would come mid-drag and be ignored.
-                        this.hovered = None;
-                    }
-                    if this.dragged {
-                        this.view.pan = pan + d;
-                        cx.notify();
-                    }
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| {
-                    this.drag = None;
-                }),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| {
-                    this.drag = None;
-                    this.dragged = false;
-                }),
-            )
+            // Moves and the release are followed window-wide (see the edges
+            // canvas), so a pan carries on over the toolbar and outside.
             .child(edges_canvas)
             .children(nodes)
             .child(toolbar)
@@ -894,8 +903,6 @@ impl Render for GraphPanel {
                 // One line, cut short rather than running past the panel.
                 h_flex().absolute().bottom(px(4.)).left(px(8.)).right(px(8.)).child(
                 div()
-                    // Like the toolbar: clicks on it are not for a node beneath.
-                    .occlude()
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
