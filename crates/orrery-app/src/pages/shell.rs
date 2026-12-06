@@ -209,6 +209,42 @@ impl Render for ShellPanel {
                     .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
             );
         }
+        // macOS: whether Option types characters or is Meta (Linux and
+        // Windows always treat Alt as Meta; AltGr types either way).
+        if cfg!(target_os = "macos") {
+            let meta = crate::terminal::option_as_meta(cx);
+            bar = bar.child(
+                h_flex()
+                    .id("shell-option-meta")
+                    .h(px(28.))
+                    .px(px(10.))
+                    .gap(px(6.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(c(if meta { ACCENT } else { CONTROL_BORDER }))
+                    .bg(c(CONTROL_BG))
+                    .text_size(px(12.5))
+                    .text_color(c(if meta { TEXT } else { MUTED }))
+                    .cursor_pointer()
+                    .child(if meta {
+                        "Option as Meta: on"
+                    } else {
+                        "Option as Meta: off"
+                    })
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(
+                            "On: Option+letter sends Escape and the letter (word moves in \
+                             bash). Off: Option types the character your layout makes, \
+                             such as [ or @.",
+                        )
+                        .build(window, cx)
+                    })
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        cx.set_global(crate::terminal::OptionAsMeta(!meta));
+                        cx.notify();
+                    })),
+            );
+        }
         // Production: allowing changes is offered right here.
         let locked = orrery_core::actions::needs_unlock(&self.pod.cluster)
             && !manager.changes_allowed(&self.pod.cluster);

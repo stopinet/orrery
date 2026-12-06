@@ -214,7 +214,12 @@ view across clusters.
   word, triple-click a line); Ctrl+Shift+C / Ctrl+Shift+V copy and paste (⌘C / ⌘V
   on macOS, Shift+Insert pastes too), and pastes are bracketed when the shell asks,
   so a pasted block is not run line by line. Programs that copy with OSC 52 (vim,
-  tmux) reach the clipboard; nothing in the container can read it. While the
+  tmux) reach the clipboard; nothing in the container can read it. Alt+letter
+  is Meta (Escape and the letter, for readline's word moves) on Linux and
+  Windows; on macOS Option types the character your layout makes (`[`, `@`, `{`
+  on German and other layouts) unless *Option as Meta* is switched on in the tab
+  (or `ORRERY_OPTION_AS_META=1`; `0` turns Alt as Meta off elsewhere). AltGr
+  always types its character. While the
   terminal has focus, Ctrl+K, Ctrl+[ ], Ctrl+Q and Alt+←/→ go to the shell (the
   palette is still on the Search box). A shell can change anything in the
   container, so it is a change: production needs *Allow changes…* first (offered
@@ -462,7 +467,8 @@ the production unlock, paused Deployments and `OnDelete` updates read from the
 cluster, palette queries that start with an action, when commands are listed above
 resources, how long the cluster's answer on permissions is kept and when it is asked
 again) with RFC 3339 timestamps, and the shell and forwards: the bytes each key
-sends (application cursor mode, modifiers, Alt on macOS), bracketed paste, the
+sends (application cursor mode, modifiers, Option and AltGr characters against
+Alt as Meta, the default per platform), bracketed paste, the
 terminal palette, what the screen is drawn from (runs, backgrounds, the cursor,
 wide characters, scrollback), how a shell's end is explained, which ports can be
 forwarded and which containers serve.

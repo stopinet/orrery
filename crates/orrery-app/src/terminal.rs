@@ -38,6 +38,37 @@ const ANSI: [u32; 16] = [
 const CURSOR: u32 = 0xC9D1D9;
 const SELECTION: u32 = 0x2D4A70;
 
+/// Whether Option (Alt) is Meta: Alt+letter sends Escape and the letter
+/// (readline's word moves, Emacs) rather than the character the keyboard
+/// layout makes with it. Linux and Windows treat Alt as Meta; on macOS Option
+/// types characters (`[`, `@` and `{` on German and other layouts), so it is
+/// Meta only when asked: the Shell tab's switch, or `ORRERY_OPTION_AS_META=1`.
+/// AltGr always types its character.
+pub struct OptionAsMeta(pub bool);
+
+impl Global for OptionAsMeta {}
+
+/// The current choice: the switch if it was used, else the default.
+pub fn option_as_meta(cx: &App) -> bool {
+    cx.try_global::<OptionAsMeta>().map_or_else(
+        || {
+            default_option_as_meta(
+                std::env::var("ORRERY_OPTION_AS_META").ok().as_deref(),
+                cfg!(target_os = "macos"),
+            )
+        },
+        |o| o.0,
+    )
+}
+
+fn default_option_as_meta(env: Option<&str>, macos: bool) -> bool {
+    match env.map(str::trim) {
+        Some("1" | "true" | "yes") => true,
+        Some("0" | "false" | "no") => false,
+        _ => !macos,
+    }
+}
+
 /// Opens the shell once the view knows its size in cells.
 type Opener = Box<dyn FnOnce(u16, u16) -> (ShellSession, ShellEvents)>;
 
@@ -234,7 +265,7 @@ impl TerminalView {
             self.copy(cx);
         } else if paste {
             self.paste(cx);
-        } else if let Some(bytes) = key_bytes(ks, *self.term.mode()) {
+        } else if let Some(bytes) = key_bytes(ks, *self.term.mode(), option_as_meta(cx)) {
             self.type_bytes(bytes);
         } else {
             // Not for the shell: app shortcuts (cmd-… on macOS) still work.
@@ -774,8 +805,17 @@ impl ColorsExt for Colors {
 
 /// What a terminal sends for a key, or `None` for keys the shell does not get
 /// (app shortcuts, bare modifiers).
-fn key_bytes(ks: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
+fn key_bytes(ks: &Keystroke, mode: TermMode, option_meta: bool) -> Option<Vec<u8>> {
     let m = ks.modifiers;
+    // A character the layout makes with Alt: AltGr (Ctrl+Alt on Windows,
+    // which must not become a control code), or Option on macOS unless it is
+    // Meta. Plain Alt+letter types the letter itself, so it is not one.
+    let composed = ks.key_char.as_deref().filter(|ch| {
+        m.alt
+            && (m.control || !option_meta)
+            && ks.key.chars().count() == 1
+            && ch.to_lowercase() != ks.key.to_lowercase()
+    });
     if m.platform || m.function && ks.key.len() == 1 {
         return None;
     }
@@ -842,6 +882,7 @@ fn key_bytes(ks: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
         "f10" => tilde(21),
         "f11" => tilde(23),
         "f12" => tilde(24),
+        _ if composed.is_some() => composed?.as_bytes().to_vec(),
         key if m.control => {
             let mut chars = key.chars();
             let (Some(ch), None) = (chars.next(), chars.next()) else {
@@ -861,8 +902,9 @@ fn key_bytes(ks: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
             };
             alt(vec![code])
         }
-        // Alt-letter is ESC and the letter. On macOS the typed character of
-        // option-b is "∫", so the key itself is used.
+        // Alt (Meta) and a letter is ESC and the letter. With Option as Meta
+        // on macOS the typed character of option-b is "∫", so the key itself
+        // is used.
         key if m.alt && key.chars().count() == 1 => {
             let key = if m.shift {
                 key.to_uppercase()
@@ -920,47 +962,123 @@ mod tests {
         ansi::Processor::<ansi::StdSyncHandler>::new().advance(term, bytes);
     }
 
+    /// With Alt as Meta (Linux and Windows).
+    fn kb(ks: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
+        key_bytes(ks, mode, true)
+    }
+
+    fn mods(control: bool, alt: bool, shift: bool) -> Modifiers {
+        Modifiers {
+            control,
+            alt,
+            shift,
+            ..Default::default()
+        }
+    }
+
+    fn raw(m: Modifiers, key: &str, ch: Option<&str>) -> Keystroke {
+        Keystroke {
+            modifiers: m,
+            key: key.into(),
+            key_char: ch.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn option_and_altgr_type_their_characters() {
+        let none = TermMode::empty();
+        let option = mods(false, true, false);
+        // macOS, Option not Meta: a German layout's option-5 is "[", option-l
+        // is "@", and option-b is "∫" (no ESC in front).
+        assert_eq!(
+            key_bytes(&raw(option, "5", Some("[")), none, false),
+            Some(b"[".to_vec())
+        );
+        assert_eq!(
+            key_bytes(&raw(option, "l", Some("@")), none, false),
+            Some(b"@".to_vec())
+        );
+        assert_eq!(
+            key_bytes(&raw(option, "b", Some("∫")), none, false),
+            Some("∫".as_bytes().to_vec())
+        );
+        // Option as Meta: ESC and the key.
+        assert_eq!(
+            key_bytes(&raw(option, "b", Some("∫")), none, true),
+            Some(b"\x1bb".to_vec())
+        );
+        assert_eq!(
+            key_bytes(&raw(mods(false, true, true), "b", Some("ı")), none, true),
+            Some(b"\x1bB".to_vec())
+        );
+        // Linux Alt types the letter itself: Meta either way.
+        assert_eq!(
+            key_bytes(&raw(option, "b", Some("b")), none, false),
+            Some(b"\x1bb".to_vec())
+        );
+        assert_eq!(
+            key_bytes(&raw(option, ".", Some(".")), none, true),
+            Some(b"\x1b.".to_vec())
+        );
+        // Windows AltGr is Ctrl+Alt: AltGr+Q on a German layout is "@", not
+        // Ctrl-Q, whatever Meta is; AltGr+8 is "[".
+        let altgr = mods(true, true, false);
+        assert_eq!(
+            key_bytes(&raw(altgr, "q", Some("@")), none, true),
+            Some(b"@".to_vec())
+        );
+        assert_eq!(
+            key_bytes(&raw(altgr, "8", Some("[")), none, false),
+            Some(b"[".to_vec())
+        );
+        // A real Ctrl+Alt+letter makes no character: ESC and the control code.
+        assert_eq!(
+            key_bytes(&raw(altgr, "b", None), none, true),
+            Some(b"\x1b\x02".to_vec())
+        );
+    }
+
+    #[test]
+    fn option_is_meta_except_on_macos_unless_asked() {
+        assert!(default_option_as_meta(None, false));
+        assert!(!default_option_as_meta(None, true));
+        assert!(default_option_as_meta(Some("1"), true));
+        assert!(!default_option_as_meta(Some("0"), false));
+        assert!(!default_option_as_meta(Some("maybe"), true));
+    }
+
     #[test]
     fn keys_become_terminal_bytes() {
         let none = TermMode::empty();
-        assert_eq!(key_bytes(&typed("a", "a"), none), Some(b"a".to_vec()));
-        assert_eq!(key_bytes(&typed("shift-a", "A"), none), Some(b"A".to_vec()));
-        assert_eq!(key_bytes(&key("enter"), none), Some(b"\r".to_vec()));
-        assert_eq!(key_bytes(&key("backspace"), none), Some(vec![0x7f]));
-        assert_eq!(key_bytes(&key("ctrl-c"), none), Some(vec![3]));
-        assert_eq!(key_bytes(&key("ctrl-d"), none), Some(vec![4]));
-        assert_eq!(key_bytes(&key("ctrl-k"), none), Some(vec![11]));
-        assert_eq!(key_bytes(&key("ctrl-["), none), Some(vec![0x1b]));
+        assert_eq!(kb(&typed("a", "a"), none), Some(b"a".to_vec()));
+        assert_eq!(kb(&typed("shift-a", "A"), none), Some(b"A".to_vec()));
+        assert_eq!(kb(&key("enter"), none), Some(b"\r".to_vec()));
+        assert_eq!(kb(&key("backspace"), none), Some(vec![0x7f]));
+        assert_eq!(kb(&key("ctrl-c"), none), Some(vec![3]));
+        assert_eq!(kb(&key("ctrl-d"), none), Some(vec![4]));
+        assert_eq!(kb(&key("ctrl-k"), none), Some(vec![11]));
+        assert_eq!(kb(&key("ctrl-["), none), Some(vec![0x1b]));
+        assert_eq!(kb(&typed("alt-b", "b"), none), Some(b"\x1bb".to_vec()));
+        // With Option as Meta, macOS's "∫" for option-b is still ESC b.
+        assert_eq!(kb(&typed("alt-b", "∫"), none), Some(b"\x1bb".to_vec()));
         assert_eq!(
-            key_bytes(&typed("alt-b", "b"), none),
-            Some(b"\x1bb".to_vec())
-        );
-        // macOS types "∫" for option-b; the shell still gets ESC b.
-        assert_eq!(
-            key_bytes(&typed("alt-b", "∫"), none),
-            Some(b"\x1bb".to_vec())
-        );
-        assert_eq!(
-            key_bytes(&typed("alt-shift-b", "ı"), none),
+            kb(&typed("alt-shift-b", "ı"), none),
             Some(b"\x1bB".to_vec())
         );
-        assert_eq!(key_bytes(&key("shift-tab"), none), Some(b"\x1b[Z".to_vec()));
-        assert_eq!(key_bytes(&key("up"), none), Some(b"\x1b[A".to_vec()));
-        assert_eq!(
-            key_bytes(&key("ctrl-left"), none),
-            Some(b"\x1b[1;5D".to_vec())
-        );
-        assert_eq!(key_bytes(&key("delete"), none), Some(b"\x1b[3~".to_vec()));
-        assert_eq!(key_bytes(&key("f1"), none), Some(b"\x1bOP".to_vec()));
-        assert_eq!(key_bytes(&key("f12"), none), Some(b"\x1b[24~".to_vec()));
+        assert_eq!(kb(&key("shift-tab"), none), Some(b"\x1b[Z".to_vec()));
+        assert_eq!(kb(&key("up"), none), Some(b"\x1b[A".to_vec()));
+        assert_eq!(kb(&key("ctrl-left"), none), Some(b"\x1b[1;5D".to_vec()));
+        assert_eq!(kb(&key("delete"), none), Some(b"\x1b[3~".to_vec()));
+        assert_eq!(kb(&key("f1"), none), Some(b"\x1bOP".to_vec()));
+        assert_eq!(kb(&key("f12"), none), Some(b"\x1b[24~".to_vec()));
         // Application cursor mode (less, vim) changes the arrows.
         assert_eq!(
-            key_bytes(&key("up"), TermMode::APP_CURSOR),
+            kb(&key("up"), TermMode::APP_CURSOR),
             Some(b"\x1bOA".to_vec())
         );
         // App shortcuts and bare modifiers are not for the shell.
-        assert_eq!(key_bytes(&typed("cmd-c", "c"), none), None);
-        assert_eq!(key_bytes(&key("shift"), none), None);
+        assert_eq!(kb(&typed("cmd-c", "c"), none), None);
+        assert_eq!(kb(&key("shift"), none), None);
     }
 
     #[test]
