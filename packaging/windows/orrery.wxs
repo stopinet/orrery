@@ -5,7 +5,8 @@
 
   Built by .github/workflows/release.yml:
     wix build packaging/windows/orrery.wxs -arch x64 -d Version=0.1.0 -d Manufacturer="..." \
-      -d ExePath=target/release/orrery.exe -d IconPath=crates/orrery-app/assets/orrery.ico -o Orrery.msi
+      -d ExePath=target/release/orrery.exe -d IconPath=crates/orrery-app/assets/orrery.ico \
+      -d LicensePath=LICENSE -d NoticesPath=packaging/THIRD-PARTY-NOTICES.txt -o Orrery.msi
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package
@@ -36,6 +37,8 @@
          and their folders are removed on uninstall (once empty). -->
     <Component Id="Orrery" Directory="INSTALLFOLDER" Guid="49995c69-0b09-4e5c-8bae-692bb105defb">
       <File Id="OrreryExe" Source="$(ExePath)" Name="orrery.exe" />
+      <File Id="License" Source="$(LicensePath)" Name="LICENSE.txt" />
+      <File Id="Notices" Source="$(NoticesPath)" Name="THIRD-PARTY-NOTICES.txt" />
       <Shortcut
           Id="StartMenuShortcut"
           Directory="ProgramMenuFolder"

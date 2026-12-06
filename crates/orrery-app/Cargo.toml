@@ -40,6 +40,8 @@ assets = [
     ["../../packaging/linux/icons/256.png", "usr/share/icons/hicolor/256x256/apps/dev.orrery.Orrery.png", "644"],
     ["../../packaging/linux/icons/512.png", "usr/share/icons/hicolor/512x512/apps/dev.orrery.Orrery.png", "644"],
     ["assets/icons/orrery-logo.svg", "usr/share/icons/hicolor/scalable/apps/dev.orrery.Orrery.svg", "644"],
+    ["../../LICENSE", "usr/share/doc/orrery/", "644"],
+    ["../../packaging/THIRD-PARTY-NOTICES.txt", "usr/share/doc/orrery/", "644"],
 ]
 
 [package.metadata.generate-rpm]
@@ -59,6 +61,8 @@ assets = [
     { source = "../../packaging/linux/icons/256.png", dest = "/usr/share/icons/hicolor/256x256/apps/dev.orrery.Orrery.png", mode = "644" },
     { source = "../../packaging/linux/icons/512.png", dest = "/usr/share/icons/hicolor/512x512/apps/dev.orrery.Orrery.png", mode = "644" },
     { source = "assets/icons/orrery-logo.svg", dest = "/usr/share/icons/hicolor/scalable/apps/dev.orrery.Orrery.svg", mode = "644" },
+    { source = "../../LICENSE", dest = "/usr/share/licenses/orrery/LICENSE", mode = "644", doc = true },
+    { source = "../../packaging/THIRD-PARTY-NOTICES.txt", dest = "/usr/share/licenses/orrery/THIRD-PARTY-NOTICES.txt", mode = "644", doc = true },
 ]
 
 [package.metadata.generate-rpm.requires]

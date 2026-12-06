@@ -133,4 +133,23 @@ mod tests {
         assert_eq!(object_icon(Kind::HelmChartRelease), None);
         assert_eq!(object_icon(Kind::Kustomization), None);
     }
+
+    /// The notices shipped in every package carry the licence of each
+    /// bundled work, word for word, and Orrery's own licence is the one the
+    /// Kubernetes icons are under.
+    #[test]
+    fn packaged_notices_carry_every_bundled_licence() {
+        let notices = include_str!("../../../packaging/THIRD-PARTY-NOTICES.txt");
+        for licence in [
+            include_str!("../assets/fonts/Inter-LICENSE.txt"),
+            include_str!("../assets/fonts/JetBrainsMono-OFL.txt"),
+        ] {
+            assert!(notices.contains(licence.trim_end()));
+        }
+        assert!(notices.contains("ISC License"), "Lucide");
+        assert_eq!(
+            include_str!("../../../LICENSE"),
+            include_str!("../assets/icons/k8s/LICENSE")
+        );
+    }
 }

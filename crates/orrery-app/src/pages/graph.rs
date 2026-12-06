@@ -377,17 +377,24 @@ impl GraphPanel {
                     }))
             })
             .child(div().w(px(3. * z)).h_full().flex_none().bg(accent))
-            .when_some(node_icon(n).filter(|_| !is_group), |d, icon| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .pl(px(9. * z))
-                        .child(img(icon).size(px(28. * z)).flex_none()),
-                )
-            })
+            // The slot is kept on nodes without an icon (groups, Flux objects),
+            // so names line up down a column of mixed kinds.
+            .child(
+                div()
+                    .flex_none()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .pl(px(9. * z))
+                    .child(
+                        div()
+                            .size(px(28. * z))
+                            .flex_none()
+                            .when_some(node_icon(n).filter(|_| !is_group), |d, icon| {
+                                d.child(img(icon).size_full())
+                            }),
+                    ),
+            )
             .child(
                 v_flex()
                     .flex_1()

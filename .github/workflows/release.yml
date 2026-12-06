@@ -66,8 +66,10 @@ jobs:
             -d "Version=$env:VERSION" -d "Manufacturer=$env:AUTHOR" `
             -d ExePath=target/release/orrery.exe `
             -d IconPath=crates/orrery-app/assets/orrery.ico `
+            -d LicensePath=LICENSE `
+            -d NoticesPath=packaging/THIRD-PARTY-NOTICES.txt `
             -o "dist/Orrery-$env:VERSION-windows-x64.msi"
-          Compress-Archive -Path target/release/orrery.exe `
+          Compress-Archive -Path target/release/orrery.exe, LICENSE, packaging/THIRD-PARTY-NOTICES.txt `
             -DestinationPath "dist/Orrery-$env:VERSION-windows-x64.zip"
       - uses: actions/upload-artifact@v4
         with:
@@ -134,6 +136,7 @@ jobs:
           stage="orrery-$VERSION-linux-x86_64"
           mkdir -p "$stage/icons"
           cp target/release/orrery packaging/linux/dev.orrery.Orrery.desktop "$stage/"
+          cp LICENSE packaging/THIRD-PARTY-NOTICES.txt "$stage/"
           cp crates/orrery-app/assets/icons/orrery-logo.svg "$stage/icons/dev.orrery.Orrery.svg"
           cp packaging/linux/icons/256.png "$stage/icons/dev.orrery.Orrery.png"
           tar -czf "dist/$stage.tar.gz" "$stage"

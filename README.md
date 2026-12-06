@@ -478,3 +478,10 @@ Apache-2.0. Bundled fonts: Inter and JetBrains Mono (SIL Open Font License, see
 `crates/orrery-app/assets/fonts`). Icons: Lucide via gpui-kit, and the Kubernetes
 community resource icons (Apache-2.0, recoloured; see
 `crates/orrery-app/assets/icons/k8s`).
+
+`LICENSE` and `packaging/THIRD-PARTY-NOTICES.txt` (the licence of each bundled
+font and icon set, word for word) ship in every package: in
+`/usr/share/doc/orrery` (deb), `/usr/share/licenses/orrery` (rpm), beside the
+binary (tar.gz, zip and the Windows install folder) and in
+`Orrery.app/Contents/Resources` (macOS). A test fails if the notices fall out of
+step with the licence files in `crates/orrery-app/assets`.

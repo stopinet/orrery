@@ -19,6 +19,7 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/orrery"
 chmod 755 "$app/Contents/MacOS/orrery"
 cp "$here/Orrery.icns" "$app/Contents/Resources/Orrery.icns"
+cp "$here/../../LICENSE" "$here/../THIRD-PARTY-NOTICES.txt" "$app/Contents/Resources/"
 # Escaped for XML, then for the sed replacement.
 fill() {
   local v=$1
