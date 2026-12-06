@@ -8,7 +8,14 @@
 //! Selecting text with the mouse always selects (programs that ask for mouse
 //! reports do not get them). Copy and paste: ctrl-shift-c / ctrl-shift-v
 //! (cmd-c / cmd-v on macOS); shift-insert pastes too.
+//!
+//! Typed characters come through the platform's text input (gpui's input
+//! handler), not as keys: that is where dead keys (´ then e is é), compose
+//! sequences and input methods deliver what they make. What is still being
+//! composed is drawn at the cursor until it is done. Keys that are not text
+//! (Enter, arrows, Ctrl and Meta combinations) are turned into bytes here.
 
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
@@ -116,6 +123,9 @@ pub struct TerminalView {
     origin: Point<Pixels>,
     cell: Size<Pixels>,
     selecting: bool,
+    /// What a dead key or input method is still composing, drawn at the
+    /// cursor; sent once composed.
+    marked: Option<String>,
     /// Wheel movement not yet a whole line.
     scroll_rest: Pixels,
     _reader: Option<Task<()>>,
@@ -146,6 +156,7 @@ impl TerminalView {
             origin: Point::default(),
             cell: size_of_cell(px(8.)),
             selecting: false,
+            marked: None,
             scroll_rest: px(0.),
             _reader: None,
         }
@@ -261,11 +272,16 @@ impl TerminalView {
             m.control && m.shift && ks.key == "c",
             (m.control && m.shift && ks.key == "v") || (m.shift && ks.key == "insert"),
         );
+        let meta = option_as_meta(cx);
         if copy {
             self.copy(cx);
         } else if paste {
             self.paste(cx);
-        } else if let Some(bytes) = key_bytes(ks, *self.term.mode(), option_as_meta(cx)) {
+        } else if platform_types(ks, meta, Os::CURRENT) {
+            // The text comes through the input handler (once: Windows sends
+            // it as a character message whatever is done with the key).
+            return;
+        } else if let Some(bytes) = key_bytes(ks, *self.term.mode(), meta) {
             self.type_bytes(bytes);
         } else {
             // Not for the shell: app shortcuts (cmd-… on macOS) still work.
@@ -273,6 +289,26 @@ impl TerminalView {
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    /// The cursor's cell on screen (row, column), following the scrollback.
+    fn cursor_cell(&self) -> (usize, usize) {
+        let point = self.term.grid().cursor.point;
+        let offset = self.term.grid().display_offset() as i32;
+        let row = (point.line.0 + offset).clamp(0, self.size.rows as i32 - 1) as usize;
+        (row, point.column.0)
+    }
+
+    /// The window bounds of `cells` cells from the cursor on.
+    fn cursor_bounds(&self, cells: Range<usize>) -> Bounds<Pixels> {
+        let (row, col) = self.cursor_cell();
+        let origin = self.origin
+            + point(
+                self.cell.width * (col + cells.start) as f32,
+                self.cell.height * row as f32,
+            );
+        let width = self.cell.width * cells.len().max(1) as f32;
+        Bounds::new(origin, size(width, self.cell.height))
     }
 
     /// The grid cell under a window position, clamped to the grid.
@@ -436,10 +472,34 @@ impl TerminalView {
             };
             (parts, c(CURSOR))
         });
+        // Text being composed, underlined over the cursor.
+        let marked = self.marked.as_ref().map(|text| {
+            let fg = c(TEXT);
+            let run = TextRun {
+                len: text.len(),
+                font: mono_font(),
+                color: fg,
+                background_color: None,
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(fg),
+                    wavy: false,
+                }),
+                strikethrough: None,
+            };
+            let cells = text.chars().map(unicode_width).sum::<usize>();
+            let bounds = self.cursor_bounds(0..cells);
+            let line =
+                window
+                    .text_system()
+                    .shape_line(text.clone().into(), px(FONT_SIZE), &[run], None);
+            (bounds, line)
+        });
         Frame {
             rects,
             texts,
             cursor,
+            marked,
         }
     }
 }
@@ -482,6 +542,7 @@ struct Frame {
     rects: Vec<(Bounds<Pixels>, Hsla)>,
     texts: Vec<(Point<Pixels>, ShapedLine)>,
     cursor: Option<(Vec<Bounds<Pixels>>, Hsla)>,
+    marked: Option<(Bounds<Pixels>, ShapedLine)>,
 }
 
 impl Focusable for TerminalView {
@@ -490,9 +551,110 @@ impl Focusable for TerminalView {
     }
 }
 
+/// The platform's text input: typed characters, and what dead keys and input
+/// methods compose. The terminal has no editable text of its own, so the only
+/// text offered is what is being composed, at the cursor.
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let marked = self.marked.as_deref()?;
+        let utf16: Vec<u16> = marked.encode_utf16().collect();
+        let range = range.start.min(utf16.len())..range.end.min(utf16.len());
+        *adjusted = Some(range.clone());
+        Some(String::from_utf16_lossy(&utf16[range]))
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let end = self.marked.as_deref().map_or(0, utf16_len);
+        Some(UTF16Selection {
+            range: end..end,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.marked.as_deref().map(|m| 0..utf16_len(m))
+    }
+
+    /// Composing was abandoned (a click, focus moving away): nothing is sent.
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.marked.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Typed or composed text, sent to the shell; an empty text only ends
+    /// composing.
+    fn replace_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked = None;
+        if !text.is_empty() {
+            self.type_bytes(text.as_bytes().to_vec());
+        }
+        cx.notify();
+    }
+
+    /// What is being composed so far.
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _: Option<Range<usize>>,
+        text: &str,
+        _: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked = Some(text.to_string()).filter(|t| !t.is_empty());
+        cx.notify();
+    }
+
+    /// Where the input method puts its window: at the cursor.
+    fn bounds_for_range(
+        &mut self,
+        range: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        // Roughly one column per UTF-16 unit of the composed text.
+        let len = self.marked.as_deref().map_or(0, utf16_len);
+        let before = range.start.min(len);
+        Some(self.cursor_bounds(before..before + range.len()))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+fn utf16_len(s: &str) -> usize {
+    s.encode_utf16().count()
+}
+
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity();
+        let input = this.clone();
+        let focus = self.focus.clone();
         let focused = self.focus.is_focused(window);
         div()
             .id("terminal")
@@ -526,7 +688,13 @@ impl Render for TerminalView {
                             t.frame(window, focused)
                         })
                     },
-                    |_, frame: Frame, window, cx| {
+                    move |bounds, frame: Frame, window, cx| {
+                        // Typed text, dead keys and input methods.
+                        window.handle_input(
+                            &focus,
+                            ElementInputHandler::new(bounds, input.clone()),
+                            cx,
+                        );
                         for (bounds, color) in frame.rects {
                             window.paint_quad(fill(bounds, color));
                         }
@@ -539,6 +707,17 @@ impl Render for TerminalView {
                             for bounds in parts {
                                 window.paint_quad(fill(bounds, color));
                             }
+                        }
+                        if let Some((bounds, line)) = frame.marked {
+                            window.paint_quad(fill(bounds, c(TABLE)));
+                            let _ = line.paint(
+                                bounds.origin,
+                                px(LINE_HEIGHT),
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            );
                         }
                     },
                 )
@@ -905,7 +1084,9 @@ fn key_bytes(ks: &Keystroke, mode: TermMode, option_meta: bool) -> Option<Vec<u8
         // Alt (Meta) and a letter is ESC and the letter. With Option as Meta
         // on macOS the typed character of option-b is "∫", so the key itself
         // is used.
-        key if m.alt && key.chars().count() == 1 => {
+        // Without Meta, a key that makes no character (macOS dead keys such
+        // as option-e) is left to the input method.
+        key if m.alt && key.chars().count() == 1 && (option_meta || ks.key_char.is_some()) => {
             let key = if m.shift {
                 key.to_uppercase()
             } else {
@@ -919,6 +1100,48 @@ fn key_bytes(ks: &Keystroke, mode: TermMode, option_meta: bool) -> Option<Vec<u8
         }
     };
     Some(bytes)
+}
+
+/// The platforms differ in which keys bring text through the input handler.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Os {
+    Linux,
+    Mac,
+    Windows,
+}
+
+impl Os {
+    const CURRENT: Os = if cfg!(target_os = "macos") {
+        Os::Mac
+    } else if cfg!(target_os = "windows") {
+        Os::Windows
+    } else {
+        Os::Linux
+    };
+}
+
+/// Whether the platform delivers a key's text through the input handler when
+/// the key itself is left alone, so the view must not send it as well.
+///
+/// - Linux sends text for keys with no modifier but Shift (AltGr is not one).
+/// - macOS sends what the key types unless Ctrl or Cmd is held; Option counts
+///   only when it types a character (Option not Meta).
+/// - Windows sends the character of every key that makes one, even ones the
+///   view handles; Alt alone makes none, AltGr (Ctrl+Alt) does.
+fn platform_types(ks: &Keystroke, option_meta: bool, os: Os) -> bool {
+    let m = ks.modifiers;
+    let Some(text) = ks.key_char.as_deref() else {
+        return false;
+    };
+    if text.is_empty() || text.chars().any(char::is_control) || m.platform || m.function {
+        return false;
+    }
+    let composed = ks.key.chars().count() == 1 && text.to_lowercase() != ks.key.to_lowercase();
+    match os {
+        Os::Linux => !m.control && !m.alt,
+        Os::Mac => !m.control && (!m.alt || (!option_meta && composed)),
+        Os::Windows => m.control == m.alt && (!m.alt || composed),
+    }
 }
 
 /// Pasted text as typed: bracketed when the shell asked for it (so it is not
@@ -1035,6 +1258,60 @@ mod tests {
         assert_eq!(
             key_bytes(&raw(altgr, "b", None), none, true),
             Some(b"\x1b\x02".to_vec())
+        );
+    }
+
+    #[test]
+    fn typed_text_is_left_to_the_platform_once() {
+        use Os::*;
+        let types = |m, key, ch, meta, os| platform_types(&raw(m, key, ch), meta, os);
+        let plain = Modifiers::default();
+        let shift = mods(false, false, true);
+        let ctrl = mods(true, false, false);
+        let alt = mods(false, true, false);
+        let altgr = mods(true, true, false);
+        for os in [Linux, Mac, Windows] {
+            // Letters, shifted letters, space and composed characters.
+            assert!(types(plain, "a", Some("a"), true, os), "{os:?}");
+            assert!(types(shift, "a", Some("A"), true, os), "{os:?}");
+            assert!(types(plain, "space", Some(" "), true, os), "{os:?}");
+            assert!(types(plain, "eacute", Some("é"), true, os), "{os:?}");
+            // Not text: control codes, keys without a character, Meta.
+            assert!(!types(ctrl, "c", Some("c"), true, os), "{os:?}");
+            assert!(!types(plain, "enter", Some("\r"), true, os), "{os:?}");
+            assert!(!types(plain, "tab", Some("\t"), true, os), "{os:?}");
+            assert!(!types(plain, "up", None, true, os), "{os:?}");
+            assert!(!types(alt, "b", Some("b"), true, os), "{os:?}");
+            assert!(!types(alt, "b", Some("∫"), true, os), "{os:?}");
+            let cmd = Modifiers {
+                platform: true,
+                ..Default::default()
+            };
+            assert!(!types(cmd, "v", Some("v"), true, os), "{os:?}");
+        }
+        // Option typing a character on macOS when it is not Meta; Linux and
+        // Windows never send text for Alt alone.
+        assert!(types(alt, "5", Some("["), false, Mac));
+        assert!(!types(alt, "b", Some("b"), false, Mac));
+        assert!(!types(alt, "5", Some("["), false, Linux));
+        assert!(!types(alt, "5", Some("["), false, Windows));
+        // Windows AltGr (Ctrl+Alt) typing "@"; elsewhere Ctrl+Alt is no text.
+        assert!(types(altgr, "q", Some("@"), true, Windows));
+        assert!(!types(altgr, "b", Some("b"), true, Windows));
+        assert!(!types(altgr, "q", Some("@"), true, Linux));
+        assert!(!types(altgr, "q", Some("@"), true, Mac));
+    }
+
+    #[test]
+    fn option_dead_keys_go_to_the_input_method() {
+        let none = TermMode::empty();
+        let option = mods(false, true, false);
+        // macOS option-e (a dead key: no character yet) without Meta.
+        assert_eq!(key_bytes(&raw(option, "e", None), none, false), None);
+        // As Meta it is ESC e.
+        assert_eq!(
+            key_bytes(&raw(option, "e", None), none, true),
+            Some(b"\x1be".to_vec())
         );
     }
 

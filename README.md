@@ -219,7 +219,9 @@ view across clusters.
   Windows; on macOS Option types the character your layout makes (`[`, `@`, `{`
   on German and other layouts) unless *Option as Meta* is switched on in the tab
   (or `ORRERY_OPTION_AS_META=1`; `0` turns Alt as Meta off elsewhere). AltGr
-  always types its character. While the
+  always types its character. Dead keys, compose sequences and input methods
+  work: ´ then e types é, and what is still being composed is shown underlined
+  at the cursor until it is done. While the
   terminal has focus, Ctrl+K, Ctrl+[ ], Ctrl+Q and Alt+←/→ go to the shell (the
   palette is still on the Search box). A shell can change anything in the
   container, so it is a change: production needs *Allow changes…* first (offered
@@ -468,7 +470,8 @@ cluster, palette queries that start with an action, when commands are listed abo
 resources, how long the cluster's answer on permissions is kept and when it is asked
 again) with RFC 3339 timestamps, and the shell and forwards: the bytes each key
 sends (application cursor mode, modifiers, Option and AltGr characters against
-Alt as Meta, the default per platform), bracketed paste, the
+Alt as Meta, the default per platform, which keys' text each platform's text
+input delivers instead, so none is typed twice), bracketed paste, the
 terminal palette, what the screen is drawn from (runs, backgrounds, the cursor,
 wide characters, scrollback), how a shell's end is explained, which ports can be
 forwarded and which containers serve.
