@@ -1653,7 +1653,8 @@ impl DetailPage {
 }
 
 impl Render for DetailPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let scale = window.scale_factor();
         let object = self.object(cx);
         let is_pod = self.key.kind == Kind::Pod;
         let event_count = self
@@ -1797,9 +1798,12 @@ impl Render for DetailPage {
                         h_flex()
                             .gap(px(12.))
                             .min_w_0()
-                            .when_some(crate::assets::object_icon(self.key.kind), |d, icon| {
-                                d.child(img(icon).size(px(30.)).flex_none())
-                            })
+                            .when_some(
+                                crate::assets::object_icon(self.key.kind).and_then(|icon| {
+                                    crate::assets::icon_image(icon, 30., scale, cx)
+                                }),
+                                |d, image| d.child(img(image).size(px(30.)).flex_none()),
+                            )
                             .child(
                                 mono()
                                     .text_size(px(20.))

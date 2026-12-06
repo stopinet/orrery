@@ -3,9 +3,13 @@
 //! Lucide catalog.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::Arc;
 
 use gpui_kit::assets::AllAssets;
-use gpui_kit::{AssetSource, Result, SharedString};
+use gpui_kit::{
+    App, AssetSource, DevicePixels, Global, RenderImage, Result, SharedString, SvgSize, size,
+};
 
 pub const ORBIT_ICON: &str = "orrery/orbit.svg";
 
@@ -59,6 +63,43 @@ pub fn kind_icon(group: &str, kind: &str) -> Option<&'static str> {
         .iter()
         .find(|(g, k, _, _)| *g == group && *k == kind)
         .map(|(_, _, path, _)| *path)
+}
+
+/// Kind icons rasterised at the size they are drawn, by (asset path, device
+/// pixels). `img()` would rasterise an SVG at twice its own size (about 136
+/// pixels for these) and leave the GPU to shrink that, which blurs it.
+#[derive(Default)]
+struct IconImages(HashMap<(&'static str, i32), Option<Arc<RenderImage>>>);
+
+impl Global for IconImages {}
+
+/// The kind icon at `path` as an image for drawing `logical` pixels wide in a
+/// window of `scale`. Sizes round up to 4 device pixels, so a graph's zoom
+/// makes at most a few dozen sizes of each icon.
+pub fn icon_image(
+    path: &'static str,
+    logical: f32,
+    scale: f32,
+    cx: &mut App,
+) -> Option<Arc<RenderImage>> {
+    let device = ((logical * scale / 4.).ceil() as i32).max(1) * 4;
+    if let Some(image) = cx.default_global::<IconImages>().0.get(&(path, device)) {
+        return image.clone();
+    }
+    let (_, _, _, bytes) = KIND_ICONS.iter().find(|(_, _, p, _)| *p == path)?;
+    let renderer = cx.svg_renderer();
+    let image = renderer
+        .parse_svg(bytes)
+        .and_then(|svg| {
+            let px = DevicePixels(device);
+            renderer.render_parsed(&svg, SvgSize::Size(size(px, px)))
+        })
+        .inspect_err(|e| tracing::warn!("kind icon {path}: {e}"))
+        .ok();
+    cx.default_global::<IconImages>()
+        .0
+        .insert((path, device), image.clone());
+    image
 }
 
 pub struct OrreryAssets;

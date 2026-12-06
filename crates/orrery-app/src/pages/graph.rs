@@ -109,6 +109,8 @@ pub struct GraphPanel {
     /// The node under the pointer when its object is drawn more than once
     /// (index and id: the id is checked against a rebuilt graph).
     hovered: Option<(usize, String)>,
+    /// The window's scale factor at the last render, for sizing icons.
+    scale: f32,
     _subs: Vec<Subscription>,
 }
 
@@ -123,6 +125,7 @@ impl GraphPanel {
             view,
             drag: None,
             dragged: false,
+            scale: 1.,
             viewport: Rc::new(Cell::new(None)),
             graph: Throttled::new(REBUILD_EVERY),
             reveal: None,
@@ -386,14 +389,12 @@ impl GraphPanel {
                     .flex()
                     .items_center()
                     .pl(px(9. * z))
-                    .child(
-                        div()
-                            .size(px(28. * z))
-                            .flex_none()
-                            .when_some(node_icon(n).filter(|_| !is_group), |d, icon| {
-                                d.child(img(icon).size_full())
-                            }),
-                    ),
+                    .child(div().size(px(28. * z)).flex_none().when_some(
+                        node_icon(n).filter(|_| !is_group).and_then(|icon| {
+                            crate::assets::icon_image(icon, 28. * z, self.scale, cx)
+                        }),
+                        |d, image| d.child(img(image).size_full()),
+                    )),
             )
             .child(
                 v_flex()
@@ -541,7 +542,8 @@ fn reveal(
 }
 
 impl Render for GraphPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.scale = window.scale_factor();
         let state = self.state.read(cx);
         let store = state.store.clone();
         let info = state
