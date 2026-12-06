@@ -934,6 +934,33 @@ mod tests {
     }
 
     #[test]
+    fn only_tcp_ports_can_be_forwarded() {
+        let c: Container = serde_json::from_value(json!({
+            "name": "app",
+            "ports": [
+                {"containerPort": 8080, "name": "http"},
+                {"containerPort": 53, "protocol": "UDP", "name": "dns"},
+                {"containerPort": 9090, "protocol": "TCP", "name": ""},
+                {"containerPort": 0}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            container_ports(&c),
+            [
+                ContainerPort {
+                    port: 8080,
+                    name: Some("http".into())
+                },
+                ContainerPort {
+                    port: 9090,
+                    name: None
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn crashloop_pod() {
         let p: Pod = serde_json::from_value(json!({
             "metadata": {"name": "api-1", "namespace": "payments", "uid": "u1",

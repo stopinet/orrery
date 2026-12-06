@@ -8,6 +8,7 @@
 use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdListener};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use k8s_openapi::api::core::v1::Pod;
 use kube::Client;
@@ -51,13 +52,21 @@ struct State {
 }
 
 type Notify = Arc<dyn Fn() + Send + Sync>;
+/// The cluster's client as it is now: a session replaces its client when it
+/// reconnects or signs in again, and each connection must use the current one.
+pub(crate) type ClientSource = Arc<dyn Fn() -> Option<Client> + Send + Sync>;
+
+/// How long a finished copy waits for the cluster's word on the port: a
+/// refused port closes the stream and reports on the error stream at about
+/// the same moment.
+const ERROR_GRACE: Duration = Duration::from_millis(500);
 
 impl PortForward {
     /// Listens on 127.0.0.1:`local_port` (any free port for 0) and forwards
     /// each connection to `port` of `pod`. Fails at once when the local port
     /// is taken.
     pub(crate) fn start(
-        client: Client,
+        client: ClientSource,
         handle: &Handle,
         id: u64,
         pod: ObjectKey,
@@ -79,14 +88,20 @@ impl PortForward {
             .local_addr()
             .map_err(|e| format!("Could not listen: {e}"))?;
         let namespace = pod.namespace.as_deref().unwrap_or_default().to_string();
-        let api: Api<Pod> = Api::namespaced(client, &namespace);
         let state = Arc::new(State {
             connections: AtomicUsize::new(0),
             error: Mutex::new(None),
             notify,
         });
         let name = pod.name.to_string();
-        let task = handle.spawn(serve(listener, api, name, port, state.clone()));
+        let task = handle.spawn(serve(
+            listener,
+            client,
+            namespace.clone(),
+            name,
+            port,
+            state.clone(),
+        ));
         tracing::info!(
             target: "orrery::forward",
             pod = %pod.name, namespace = %namespace, port, local = %local, "forwarding"
@@ -125,7 +140,14 @@ impl Drop for PortForward {
 }
 
 /// Accepts connections until aborted, each forwarded on its own stream.
-async fn serve(listener: StdListener, api: Api<Pod>, pod: String, port: u16, state: Arc<State>) {
+async fn serve(
+    listener: StdListener,
+    client: ClientSource,
+    namespace: String,
+    pod: String,
+    port: u16,
+    state: Arc<State>,
+) {
     let listener = match TcpListener::from_std(listener) {
         Ok(l) => l,
         Err(e) => {
@@ -138,11 +160,18 @@ async fn serve(listener: StdListener, api: Api<Pod>, pod: String, port: u16, sta
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((socket, _)) => {
-                    let (api, pod, state) = (api.clone(), pod.clone(), state.clone());
+                    let client = client();
+                    let (namespace, pod, state) = (namespace.clone(), pod.clone(), state.clone());
                     connections.spawn(async move {
                         state.connections.fetch_add(1, Ordering::Relaxed);
                         (state.notify)();
-                        let result = forward(socket, &api, &pod, port).await;
+                        let result = match client {
+                            Some(client) => {
+                                let api: Api<Pod> = Api::namespaced(client, &namespace);
+                                forward(socket, &api, &pod, port).await
+                            }
+                            None => Err("The cluster is not connected".into()),
+                        };
                         state.connections.fetch_sub(1, Ordering::Relaxed);
                         // The latest outcome: a working connection clears an
                         // older failure.
@@ -178,14 +207,23 @@ async fn forward(
     let errors = forwarder
         .take_error(port)
         .ok_or("The cluster opened no error stream for the port")?;
+    tokio::pin!(errors);
     let result = tokio::select! {
         copied = tokio::io::copy_bidirectional(&mut socket, &mut upstream) => {
-            copied.map(|_| ()).map_err(|e| format!("The connection broke: {e}"))
+            match copied {
+                // A refused port also ends the copy, often first: its error
+                // follows on the error stream.
+                Ok(_) => match tokio::time::timeout(ERROR_GRACE, &mut errors).await {
+                    Ok(Some(message)) => Err(crate::manager::capitalized(&message)),
+                    _ => Ok(()),
+                },
+                Err(e) => Err(format!("The connection broke: {e}")),
+            }
         }
         // The cluster reports a refused or unreachable port here ("connection
         // refused" when nothing listens on it in the pod). `None` means the
         // stream ended without one: this branch is then skipped.
-        Some(message) = errors => Err(crate::manager::capitalized(&message)),
+        Some(message) = &mut errors => Err(crate::manager::capitalized(&message)),
     };
     forwarder.abort();
     result

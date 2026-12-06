@@ -120,6 +120,15 @@ pub struct ContainerInfo {
     pub ports: Vec<ContainerPort>,
 }
 
+impl ContainerInfo {
+    /// Whether the container serves while the pod runs: an app container, or
+    /// an init container still running (a native sidecar, which has
+    /// `restartPolicy: Always`). Finished init containers do not.
+    pub fn serves(&self) -> bool {
+        !self.init || matches!(self.state, ContainerState::Running { .. })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContainerPort {
     pub port: u16,
@@ -717,6 +726,35 @@ pub(crate) mod testutil {
 mod tests {
     use super::testutil::pod;
     use super::*;
+
+    #[test]
+    fn native_sidecars_serve_and_finished_init_containers_do_not() {
+        let container = |init, state| ContainerInfo {
+            name: "c".into(),
+            image: String::new(),
+            init,
+            ready: true,
+            restarts: 0,
+            state,
+            last_terminated: None,
+            requests: Resources::default(),
+            limits: Resources::default(),
+            ports: Vec::new(),
+        };
+        let running = || ContainerState::Running { started_at: None };
+        let done = || ContainerState::Terminated {
+            exit_code: 0,
+            reason: "Completed".into(),
+            finished_at: None,
+        };
+        assert!(container(false, running()).serves());
+        assert!(
+            container(false, done()).serves(),
+            "an app container, even stopped"
+        );
+        assert!(container(true, running()).serves(), "a native sidecar");
+        assert!(!container(true, done()).serves());
+    }
 
     #[test]
     fn pod_classes() {

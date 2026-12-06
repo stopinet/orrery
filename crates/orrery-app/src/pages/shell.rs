@@ -29,6 +29,8 @@ pub struct ShellPanel {
     opened_in: String,
     /// Why the last shell was closed by Orrery, not by the shell.
     closed: Option<&'static str>,
+    /// Watches the open terminal, so the tab shows when its shell ends.
+    _terminal_sub: Option<Subscription>,
     _subs: Vec<Subscription>,
 }
 
@@ -45,11 +47,13 @@ impl ShellPanel {
             terminal: None,
             opened_in: String::new(),
             closed: None,
+            _terminal_sub: None,
             _subs: subs,
         }
     }
 
-    /// The pod's containers that can run a shell: not init containers.
+    /// The pod's containers that can run a shell: app containers and native
+    /// sidecars, not finished init containers.
     fn containers(&self, cx: &App) -> Vec<(String, bool)> {
         let store = &self.state.read(cx).store;
         store
@@ -58,7 +62,7 @@ impl ShellPanel {
                 o.pod().map(|p| {
                     p.containers
                         .iter()
-                        .filter(|c| !c.init)
+                        .filter(|c| c.serves())
                         .map(|c| {
                             let running = matches!(c.state, ContainerState::Running { .. });
                             (c.name.clone(), running)
@@ -97,8 +101,7 @@ impl ShellPanel {
             )
         });
         // The tab shows whether the shell is still running.
-        self._subs
-            .push(cx.observe(&terminal, |_, _, cx| cx.notify()));
+        self._terminal_sub = Some(cx.observe(&terminal, |_, _, cx| cx.notify()));
         let focus = terminal.read(cx).focus_handle().clone();
         window.focus(&focus, cx);
         self.terminal = Some(terminal);
@@ -109,27 +112,24 @@ impl ShellPanel {
 
     fn close(&mut self, cx: &mut Context<Self>) {
         self.terminal = None;
-        // Drops the terminal's observer with it.
-        self._subs.truncate(1);
+        self._terminal_sub = None;
         cx.notify();
     }
 
-    /// Ends a running shell once changes are blocked again (production
-    /// locked, cluster gone).
+    /// Ends a running shell once production is locked again. A passing
+    /// reconnect of the cluster's watches leaves it alone: the shell has its
+    /// own connection, and says so itself if that breaks.
     fn close_if_blocked(&mut self, cx: &mut Context<Self>) {
         let running = self
             .terminal
             .as_ref()
             .is_some_and(|t| t.read(cx).ended().is_none());
-        if running
-            && let Some(why) = self
-                .state
-                .read(cx)
-                .manager
-                .change_blocked(&self.pod.cluster)
-        {
+        let cluster = &self.pod.cluster;
+        let locked = orrery_core::actions::needs_unlock(cluster)
+            && !self.state.read(cx).manager.changes_allowed(cluster);
+        if running && locked {
             self.close(cx);
-            self.closed = Some(why);
+            self.closed = Some("Production is read-only until you allow changes");
         }
     }
 }

@@ -4,7 +4,8 @@ A native, multi-cluster Kubernetes desktop client written in Rust: GPUI through
 [gpui-kit](https://github.com/longbridge/gpui-kit) for a GPU-rendered UI,
 [kube-rs](https://kube.rs) for the cluster layer. This is **v0.1, the MVP**:
 read-only apart from a few confirmed actions (reconcile, suspend and resume Flux
-objects, restart a workload, delete a pod), every kubeconfig context as an independent live session, and one combined
+objects, restart a workload, delete a pod), a shell in a container and port
+forwarding, every kubeconfig context as an independent live session, and one combined
 view across clusters.
 
 ![Cluster hub](docs/screenshots/hub.png)
@@ -192,8 +193,8 @@ view across clusters.
   ignored: `kind-orrery-prod`, `gke_acme_europe-west1_prd`, `…:cluster/payments-prod2`
   are; `nonprod`, `preprod` and `product-dev` are not). Set `ORRERY_PRODUCTION` to
   other comma-separated words to choose (`ORRERY_PRODUCTION=prod,live`), or to an
-  empty value for none. Editing YAML, scaling, rollback, exec and port forwarding
-  are not offered.
+  empty value for none. Opening a shell counts as a change too (see below).
+  Editing YAML, scaling and rollback are not offered.
 - **Logs**: follow, container picker (or all containers), previous instance, all
   replicas merged and colour-coded per pod, search, wrap, error lines highlighted.
   Search keeps lines that contain every word, in any order and ignoring case;
@@ -204,6 +205,33 @@ view across clusters.
   Deployments, StatefulSets, DaemonSets, ReplicaSets, Jobs, CronJobs and Services have
   a *Logs* tab too: all their pods (up to 20) merged, with new pods picked up while
   following and deleted ones marked *gone*; a chip per pod hides or shows its lines.
+- **Shell**: a pod's *Shell* tab opens bash (or `sh` where there is no bash) in
+  one of its containers (app containers and native sidecars; a chip per container
+  when there is a choice). The terminal is `alacritty_terminal`'s emulator drawn in
+  the app: 256 and true colours, bold, italic, underline, wide characters, 10,000
+  lines of scrollback (mouse wheel; full-screen programs such as `less` get arrow
+  keys instead), and the size follows the view. Drag to select (double-click a
+  word, triple-click a line); Ctrl+Shift+C / Ctrl+Shift+V copy and paste (⌘C / ⌘V
+  on macOS, Shift+Insert pastes too), and pastes are bracketed when the shell asks,
+  so a pasted block is not run line by line. Programs that copy with OSC 52 (vim,
+  tmux) reach the clipboard; nothing in the container can read it. While the
+  terminal has focus, Ctrl+K, Ctrl+[ ], Ctrl+Q and Alt+←/→ go to the shell (the
+  palette is still on the Search box). A shell can change anything in the
+  container, so it is a change: production needs *Allow changes…* first (offered
+  on the tab), the account must be allowed to `create pods/exec` (asked of the
+  cluster), and locking production again closes open shells. The shell keeps
+  running while you switch tabs; *Close* ends it, and when it ends the tab says
+  how (an exit code, a broken connection, a container without a shell).
+- **Port forwarding**: the pod's *Ports* card lists the TCP ports its containers
+  declare, each with *Forward*. A forward listens on 127.0.0.1 only, on the pod's
+  port number when that is free (else any free port), and shows its address, open
+  connections and the last connection's failure (nothing listening, pod gone),
+  with *Open* (in the browser), *Copy* and *Stop*. Forwards run until stopped or
+  Orrery quits, wherever you browse; *Connections* lists all of them. Forwarding
+  changes nothing in the cluster, so production does not need *Allow changes*,
+  but the account must be allowed to `create pods/portforward`. Each connection
+  uses the cluster's current credentials, so a forward keeps working after a
+  reconnect or sign-in.
 - **Health**: per-cluster pod status, nodes ready, warning events (1 h), CPU/memory
   used vs allocatable with a requested marker and, once nodes are polled, a
   15-minute sparkline of the cluster's summed node usage (a node missing from one
@@ -226,7 +254,7 @@ view across clusters.
   production* are commands for every production cluster.
 
 Out of scope for v0.1 (designed for, not built): editing/applying YAML, scaling,
-rollback, exec, port forwarding, split panes, Helm repositories (they live in the local Helm config, not
+rollback, split panes, Helm repositories (they live in the local Helm config, not
 the cluster), the Tailscale / NetBird / Cloudflare providers, plugins.
 
 ## Install
@@ -289,6 +317,7 @@ icon for Explorer, the taskbar and Alt+Tab (`crates/orrery-app/build.rs` embeds
 `assets/orrery.ico` when building with the MSVC toolchain, the Rust default on Windows).
 
 Keyboard: Ctrl+K / ⌘K palette, Alt+←/→ or Ctrl/⌘+[ ] back and forward, Esc closes the palette.
+In a pod's shell those keys (except ⌘ ones on macOS) go to the shell; see *Shell* above.
 
 ## Releasing
 
@@ -328,7 +357,8 @@ crates/
   orrery-app      GPUI / gpui-kit views only (no kube-rs imports)
   orrery-core     domain types, shared Store, view models (filter/sort, gauges, health, search, logs)
   orrery-kube     ClusterManager + one ClusterSession per context: client, discovery,
-                  lazy watches, metrics poller, logs (kube-rs + tokio)
+                  lazy watches, metrics poller, logs, shells and port-forwards
+                  (kube-rs + tokio)
   orrery-connect  ConnectionProvider trait + Direct provider
 ```
 
@@ -359,6 +389,10 @@ crates/
 - All I/O runs on a tokio runtime owned by `ClusterManager`. The UI awaits
   runtime-agnostic watch channels on the GPUI executor and coalesces store changes
   to one update per frame; it never awaits a network call.
+- A shell is one exec stream (`orrery_kube::exec`) whose bytes the app feeds to
+  an `alacritty_terminal` grid (`orrery-app/src/terminal.rs`); typed bytes are
+  written on their own task, so a large paste cannot stall the output. Port-forwards
+  (`orrery_kube::forward`) belong to the `ClusterManager`, not to a page.
 - kube-rs always takes its proxy from the session's `ConnectionProvider`
   (`proxy_url()`); `Direct` returns none. Future providers only need to expose a
   local SOCKS5 or HTTP proxy.
@@ -427,7 +461,11 @@ OCI Helm repositories, which context names are production and `ORRERY_PRODUCTION
 the production unlock, paused Deployments and `OnDelete` updates read from the
 cluster, palette queries that start with an action, when commands are listed above
 resources, how long the cluster's answer on permissions is kept and when it is asked
-again) with RFC 3339 timestamps.
+again) with RFC 3339 timestamps, and the shell and forwards: the bytes each key
+sends (application cursor mode, modifiers, Alt on macOS), bracketed paste, the
+terminal palette, what the screen is drawn from (runs, backgrounds, the cursor,
+wide characters, scrollback), how a shell's end is explained, which ports can be
+forwarded and which containers serve.
 
 Integration tests run against the kind clusters (sessions and discovery, combined
 pod watch with problem pods, watch latency, log streaming across replicas, Secret
@@ -435,7 +473,11 @@ redaction and fingerprinting for Compare, a Deployment's revisions, offline and 
 resource discovery with printer columns, and the actions: restart, delete pod and
 Flux reconcile, suspend and resume, a stale uid refused for each kind of request,
 a restart refused when the Deployment was paused after the dialog took its copy,
-and a production cluster refused until changes are allowed and again once locked):
+a production cluster refused until changes are allowed and again once locked,
+and a shell and port-forwards: what is typed runs at the size asked for and follows
+a resize, the exit code, a production shell refused, a forward answered through
+CoreDNS, a taken local port, the pod's port number used when free, a refused port
+reported, and the listener closed on stop):
 
 ```bash
 cargo test -p orrery-kube --test kind -- --ignored --test-threads=1

@@ -493,10 +493,12 @@ impl ClusterManager {
         if let Some(why) = self.forward_blocked(key) {
             return Err(why);
         }
-        let client = self
+        let session = self
             .session(&key.cluster)
-            .and_then(|s| s.client())
-            .ok_or("The cluster is not connected")?;
+            .filter(|s| s.client().is_some())
+            .ok_or("The cluster is not connected")?
+            .clone();
+        let client: crate::forward::ClientSource = Arc::new(move || session.client());
         let id = self.next_forward.fetch_add(1, Ordering::Relaxed);
         let shared = self.shared.clone();
         let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || shared.notify_info());

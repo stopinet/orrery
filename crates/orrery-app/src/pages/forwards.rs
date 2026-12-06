@@ -33,6 +33,7 @@ pub fn ports_card(state: &Entity<AppState>, pod: &Object, cx: &App) -> Option<Di
     let mut ports: Vec<(u16, Option<String>, String)> = info
         .containers
         .iter()
+        .filter(|c| c.serves())
         .flat_map(|c| {
             c.ports
                 .iter()
@@ -46,7 +47,7 @@ pub fn ports_card(state: &Entity<AppState>, pod: &Object, cx: &App) -> Option<Di
     }
     let blocked = manager.forward_blocked(&pod.key).map(SharedString::from);
     // Containers are named only when there is more than one.
-    let many = info.containers.iter().filter(|c| !c.init).count() > 1;
+    let many = info.containers.iter().filter(|c| c.serves()).count() > 1;
     let mut card = card().child(
         div()
             .text_size(px(13.))

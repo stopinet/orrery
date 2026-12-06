@@ -136,19 +136,38 @@ async fn run(
             })
             .await;
     }
+    // Typed bytes are written apart from the reading: a large paste into a
+    // shell that echoes it would otherwise wait on a full output pipe that
+    // nobody reads.
+    let mut writer = tokio::spawn(async move {
+        while let Some(bytes) = input.recv().await {
+            stdin.write_all(&bytes).await?;
+        }
+        Ok::<(), std::io::Error>(())
+    });
+    let mut writing = true;
+    // Why the stream broke, when it did (not a plain end of output).
+    let mut broke = None;
     let mut buf = vec![0u8; 16 * 1024];
     loop {
         tokio::select! {
             read = stdout.read(&mut buf) => match read {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
                 Ok(n) => {
                     if events.send(ShellEvent::Output(buf[..n].to_vec())).is_err() {
+                        writer.abort();
                         return None;
                     }
                 }
+                Err(e) => {
+                    broke = Some(format!("The connection broke: {e}"));
+                    break;
+                }
             },
-            Some(bytes) = input.recv() => {
-                if stdin.write_all(&bytes).await.is_err() {
+            written = &mut writer, if writing => {
+                writing = false;
+                if let Ok(Err(e)) = written {
+                    broke = Some(format!("The connection broke: {e}"));
                     break;
                 }
             }
@@ -159,20 +178,27 @@ async fn run(
             }
         }
     }
+    writer.abort();
     // The status says how the shell ended: a non-zero exit, or why the
-    // container would not run it.
+    // container would not run it. Without one, the stream was cut.
     let status = match status {
         Some(s) => s.await,
         None => None,
     };
-    status.and_then(|s| (s.status.as_deref() != Some("Success")).then(|| ended(&s)))
+    match status {
+        Some(s) => (s.status.as_deref() != Some("Success")).then(|| ended(&s)),
+        None => broke,
+    }
 }
 
 const NO_SHELL: &str = "This container has no shell (sh)";
 
-/// Whether an exec failed for want of `sh` (distroless images).
+/// Whether an exec failed for want of `sh` (distroless images), not for
+/// another missing file (a working directory, say).
 fn no_shell(message: &str) -> bool {
-    message.contains("executable file not found") || message.contains("no such file or directory")
+    message.contains("\"sh\"")
+        && (message.contains("executable file not found")
+            || message.contains("no such file or directory"))
 }
 
 /// Why a shell ended, from the exec status (a non-zero exit code, or the

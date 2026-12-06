@@ -1050,6 +1050,9 @@ fn shells_and_port_forwards_reach_the_pod() {
     m.stop_forward(again.id);
     let mut c = std::net::TcpStream::connect(closed.local).unwrap();
     let _ = c.write_all(b"hello");
+    // Done sending, as a client that half-closes after its request: the copy
+    // can then end with the cluster's refusal still on its way.
+    let _ = c.shutdown(std::net::Shutdown::Write);
     let mut rest = Vec::new();
     let _ = c.read_to_end(&mut rest);
     wait_for(

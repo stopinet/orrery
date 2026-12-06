@@ -861,6 +861,16 @@ fn key_bytes(ks: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
             };
             alt(vec![code])
         }
+        // Alt-letter is ESC and the letter. On macOS the typed character of
+        // option-b is "∫", so the key itself is used.
+        key if m.alt && key.chars().count() == 1 => {
+            let key = if m.shift {
+                key.to_uppercase()
+            } else {
+                key.to_string()
+            };
+            alt(key.into_bytes())
+        }
         _ => {
             let text = ks.key_char.as_deref()?;
             alt(text.as_bytes().to_vec())
@@ -924,6 +934,15 @@ mod tests {
         assert_eq!(
             key_bytes(&typed("alt-b", "b"), none),
             Some(b"\x1bb".to_vec())
+        );
+        // macOS types "∫" for option-b; the shell still gets ESC b.
+        assert_eq!(
+            key_bytes(&typed("alt-b", "∫"), none),
+            Some(b"\x1bb".to_vec())
+        );
+        assert_eq!(
+            key_bytes(&typed("alt-shift-b", "ı"), none),
+            Some(b"\x1bB".to_vec())
         );
         assert_eq!(key_bytes(&key("shift-tab"), none), Some(b"\x1b[Z".to_vec()));
         assert_eq!(key_bytes(&key("up"), none), Some(b"\x1b[A".to_vec()));
