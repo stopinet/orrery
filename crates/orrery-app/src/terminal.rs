@@ -472,8 +472,9 @@ impl TerminalView {
             };
             (parts, c(CURSOR))
         });
-        // Text being composed, underlined over the cursor.
-        let marked = self.marked.as_ref().map(|text| {
+        // Text being composed, underlined over the cursor (only while
+        // focused: typing goes elsewhere otherwise).
+        let marked = self.marked.as_ref().filter(|_| focused).map(|text| {
             let fg = c(TEXT);
             let run = TextRun {
                 len: text.len(),
@@ -562,11 +563,9 @@ impl EntityInputHandler for TerminalView {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<String> {
-        let marked = self.marked.as_deref()?;
-        let utf16: Vec<u16> = marked.encode_utf16().collect();
-        let range = range.start.min(utf16.len())..range.end.min(utf16.len());
-        *adjusted = Some(range.clone());
-        Some(String::from_utf16_lossy(&utf16[range]))
+        let (text, range) = utf16_slice(self.marked.as_deref()?, range);
+        *adjusted = Some(range);
+        Some(text)
     }
 
     fn selected_text_range(
@@ -586,9 +585,11 @@ impl EntityInputHandler for TerminalView {
         self.marked.as_deref().map(|m| 0..utf16_len(m))
     }
 
-    /// Composing was abandoned (a click, focus moving away): nothing is sent.
+    /// Composing ends with the text as it stands (a click while composing,
+    /// on Linux and macOS): it is sent.
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        if self.marked.take().is_some() {
+        if let Some(text) = self.marked.take() {
+            self.type_bytes(text.into_bytes());
             cx.notify();
         }
     }
@@ -619,6 +620,10 @@ impl EntityInputHandler for TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.marked = Some(text.to_string()).filter(|t| !t.is_empty());
+        // Composing happens at the cursor, so it is shown.
+        if self.marked.is_some() {
+            self.term.scroll_display(Scroll::Bottom);
+        }
         cx.notify();
     }
 
@@ -644,6 +649,15 @@ impl EntityInputHandler for TerminalView {
     ) -> Option<usize> {
         None
     }
+}
+
+/// The part of `s` in a UTF-16 range, clamped to `s` (a backwards range is
+/// empty), and the range used.
+fn utf16_slice(s: &str, range: Range<usize>) -> (String, Range<usize>) {
+    let utf16: Vec<u16> = s.encode_utf16().collect();
+    let end = range.end.min(utf16.len());
+    let range = range.start.min(end)..end;
+    (String::from_utf16_lossy(&utf16[range.clone()]), range)
 }
 
 fn utf16_len(s: &str) -> usize {
@@ -1300,6 +1314,18 @@ mod tests {
         assert!(!types(altgr, "b", Some("b"), true, Windows));
         assert!(!types(altgr, "q", Some("@"), true, Linux));
         assert!(!types(altgr, "q", Some("@"), true, Mac));
+    }
+
+    #[test]
+    fn composed_text_is_sliced_in_utf16_units() {
+        assert_eq!(utf16_slice("é𝄞a", 0..1), ("é".into(), 0..1));
+        assert_eq!(utf16_slice("é𝄞a", 1..3), ("𝄞".into(), 1..3));
+        assert_eq!(utf16_slice("é𝄞a", 3..9), ("a".into(), 3..4));
+        // Backwards or past the end: empty, never a panic.
+        #[allow(clippy::reversed_empty_ranges)]
+        let backwards = 3..1;
+        assert_eq!(utf16_slice("é𝄞a", backwards), ("".into(), 1..1));
+        assert_eq!(utf16_slice("é", 5..7), ("".into(), 1..1));
     }
 
     #[test]
