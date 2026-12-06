@@ -759,8 +759,11 @@ impl Render for GraphPanel {
             .right(px(6.))
             .p(px(4.))
             .rounded(px(8.))
-            // Opaque so nodes panned underneath do not show through.
+            // Opaque so nodes panned underneath do not show through, and
+            // occluding so a click on it does not also open the node under it
+            // (or start a pan).
             .bg(c(TABLE))
+            .occlude()
             .gap(px(6.))
             .items_center()
             // Objects (and problems) may still appear while kinds load: say so
@@ -891,6 +894,8 @@ impl Render for GraphPanel {
                 // One line, cut short rather than running past the panel.
                 h_flex().absolute().bottom(px(4.)).left(px(8.)).right(px(8.)).child(
                 div()
+                    // Like the toolbar: clicks on it are not for a node beneath.
+                    .occlude()
                     .min_w_0()
                     .overflow_hidden()
                     .whitespace_nowrap()
