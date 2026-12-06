@@ -5,9 +5,10 @@
 //! draws that grid, turns keys into the bytes a terminal sends, and keeps the
 //! shell's idea of the size in step with the view.
 //!
-//! Selecting text with the mouse always selects (programs that ask for mouse
-//! reports do not get them). Copy and paste: ctrl-shift-c / ctrl-shift-v
-//! (cmd-c / cmd-v on macOS); shift-insert pastes too.
+//! Programs that ask for the mouse (vim, htop, tmux) get clicks, drags and
+//! the wheel; with Shift held the mouse selects text as usual. Copy and paste: ctrl-shift-c / ctrl-shift-v
+//! (cmd-c / cmd-v on macOS); shift-insert pastes too. Ctrl+Shift+F (⌘F)
+//! finds text in the scrollback.
 //!
 //! Typed characters come through the platform's text input (gpui's input
 //! handler), not as keys: that is where dead keys (´ then e is é), compose
@@ -20,16 +21,20 @@ use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
+use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point as GridPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi::{self, Color, CursorShape, NamedColor, Rgb};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::{Sizable as _, h_flex, tooltip::Tooltip};
 use gpui_kit::*;
 use orrery_kube::{ShellEvent, ShellEvents, ShellSession};
 
-use crate::theme::{MONO_FONT, TABLE, TEXT, c};
+use crate::theme::{CONTROL_BG, CONTROL_BORDER, MONO_FONT, MUTED, TABLE, TEXT, c};
+use crate::widgets::btn;
 
 const FONT_SIZE: f32 = 13.;
 const LINE_HEIGHT: f32 = 18.;
@@ -44,6 +49,9 @@ const ANSI: [u32; 16] = [
 ];
 const CURSOR: u32 = 0xC9D1D9;
 const SELECTION: u32 = 0x2D4A70;
+/// Found text, and the match shown.
+const FOUND: u32 = 0x5A4A1E;
+const FOUND_CURRENT: u32 = 0xD29922;
 
 /// Whether Option (Alt) is Meta: Alt+letter sends Escape and the letter
 /// (readline's word moves, Emacs) rather than the character the keyboard
@@ -123,6 +131,12 @@ pub struct TerminalView {
     origin: Point<Pixels>,
     cell: Size<Pixels>,
     selecting: bool,
+    /// The button a program was told is down, while it asks for the mouse.
+    mouse_button: Option<u8>,
+    /// The last cell reported to it (motion is reported once per cell).
+    mouse_cell: Option<(usize, usize)>,
+    /// Finding text in the scrollback, while the find bar is open.
+    search: Option<Search>,
     /// What a dead key or input method is still composing, drawn at the
     /// cursor; sent once composed.
     marked: Option<String>,
@@ -156,7 +170,10 @@ impl TerminalView {
             origin: Point::default(),
             cell: size_of_cell(px(8.)),
             selecting: false,
+            mouse_button: None,
+            mouse_cell: None,
             marked: None,
+            search: None,
             scroll_rest: px(0.),
             _reader: None,
         }
@@ -259,9 +276,19 @@ impl TerminalView {
         }
     }
 
-    fn key_down(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn key_down(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &e.keystroke;
         let m = ks.modifiers;
+        let find = if cfg!(target_os = "macos") {
+            m.platform && !m.control && ks.key == "f"
+        } else {
+            m.control && m.shift && ks.key == "f"
+        };
+        if find {
+            self.open_search(window, cx);
+            cx.stop_propagation();
+            return;
+        }
         #[cfg(target_os = "macos")]
         let (copy, paste) = (
             m.platform && !m.control && ks.key == "c",
@@ -289,6 +316,135 @@ impl TerminalView {
         }
         cx.stop_propagation();
         cx.notify();
+    }
+
+    /// Opens the find bar (or focuses it).
+    fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in scrollback"));
+            let sub = cx.subscribe_in(&input, window, |t, _, ev: &InputEvent, _, cx| match ev {
+                InputEvent::Change => t.find(cx),
+                // Enter goes back (up), as the search starts at the bottom.
+                InputEvent::PressEnter { shift, .. } => t.step(!shift, cx),
+                _ => {}
+            });
+            self.search = Some(Search {
+                input,
+                regex: None,
+                current: None,
+                place: None,
+                _sub: sub,
+            });
+        }
+        if let Some(search) = &self.search {
+            search.input.update(cx, |i, cx| i.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Finds the query anew, from the bottom up.
+    fn find(&mut self, cx: &mut Context<Self>) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        let query = search.input.read(cx).value();
+        search.regex = (!query.is_empty())
+            .then(|| RegexSearch::new(&literal(&query)).ok())
+            .flatten();
+        search.current = search
+            .regex
+            .as_mut()
+            .and_then(|r| next_match(&self.term, r, None, true));
+        self.reveal();
+        cx.notify();
+    }
+
+    /// The next match up (older) or down.
+    fn step(&mut self, up: bool, cx: &mut Context<Self>) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        let (Some(regex), Some(current)) = (search.regex.as_mut(), search.current.clone()) else {
+            return;
+        };
+        search.current = next_match(&self.term, regex, Some(&current), up);
+        self.reveal();
+        cx.notify();
+    }
+
+    /// Scrolls the match shown into view and counts the matches.
+    fn reveal(&mut self) {
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
+        search.place = None;
+        let (Some(regex), Some(current)) = (search.regex.as_mut(), search.current.clone()) else {
+            return;
+        };
+        self.term.scroll_to_point(*current.start());
+        search.place = Some(place_of(&self.term, regex, &current));
+    }
+
+    /// The find bar: the query, where the match shown is among all, and
+    /// up, down and close.
+    fn search_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let search = self.search.as_ref()?;
+        let has_query = !search.input.read(cx).value().is_empty();
+        let place = match (search.place, has_query) {
+            (_, false) => String::new(),
+            (None, true) => "No matches".into(),
+            (Some((i, n)), true) if n >= MAX_COUNTED => format!("{i} of {n}+"),
+            (Some((i, n)), true) => format!("{i} of {n}"),
+        };
+        let small = |b: Stateful<Div>| b.h(px(24.)).px(px(8.)).text_size(px(12.));
+        Some(
+            h_flex()
+                .absolute()
+                .top(px(6.))
+                .right(px(14.))
+                .gap(px(6.))
+                .p(px(6.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(c(CONTROL_BORDER))
+                .bg(c(CONTROL_BG))
+                .on_key_down(cx.listener(|t, e: &KeyDownEvent, w, cx| {
+                    if e.keystroke.key == "escape" {
+                        t.close_search(w, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(div().w(px(220.)).child(Input::new(&search.input).small()))
+                .child(
+                    div()
+                        .min_w(px(64.))
+                        .text_size(px(12.))
+                        .text_color(c(MUTED))
+                        .child(place),
+                )
+                .child(
+                    small(btn("find-up", "↑"))
+                        .tooltip(|w, cx| Tooltip::new("Older (Enter)").build(w, cx))
+                        .on_click(cx.listener(|t, _, _, cx| t.step(true, cx))),
+                )
+                .child(
+                    small(btn("find-down", "↓"))
+                        .tooltip(|w, cx| Tooltip::new("Newer (Shift+Enter)").build(w, cx))
+                        .on_click(cx.listener(|t, _, _, cx| t.step(false, cx))),
+                )
+                .child(
+                    small(btn("find-close", "✕"))
+                        .tooltip(|w, cx| Tooltip::new("Close (Esc)").build(w, cx))
+                        .on_click(cx.listener(|t, _, w, cx| t.close_search(w, cx))),
+                )
+                .into_any_element(),
+        )
     }
 
     /// The cursor's cell on screen (row, column), following the scrollback.
@@ -326,8 +482,46 @@ impl TerminalView {
         (GridPoint::new(Line(row as i32 - offset), Column(col)), side)
     }
 
+    /// The cell under a window position on screen (column, row), clamped.
+    fn screen_cell(&self, at: Point<Pixels>) -> (usize, usize) {
+        let x = (at.x - self.origin.x) / self.cell.width;
+        let y = (at.y - self.origin.y) / self.cell.height;
+        (
+            (x.max(0.) as usize).min(self.size.cols - 1),
+            (y.max(0.) as usize).min(self.size.rows - 1),
+        )
+    }
+
+    /// Whether mouse events go to the program: it asked, and Shift is not
+    /// held (Shift selects text anyway).
+    fn reports_mouse(&self, modifiers: Modifiers) -> bool {
+        self.term.mode().intersects(TermMode::MOUSE_MODE) && !modifiers.shift
+    }
+
+    fn report(&self, code: u8, cell: (usize, usize), pressed: bool, modifiers: Modifiers) {
+        if let Some(bytes) = mouse_report(*self.term.mode(), code, cell, pressed, modifiers) {
+            self.send(bytes);
+        }
+    }
+
     fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        if self.reports_mouse(e.modifiers) {
+            let code = match e.button {
+                MouseButton::Left => 0,
+                MouseButton::Middle => 1,
+                MouseButton::Right => 2,
+                _ => return,
+            };
+            let cell = self.screen_cell(e.position);
+            self.report(code, cell, true, e.modifiers);
+            self.mouse_button = Some(code);
+            self.mouse_cell = Some(cell);
+            return;
+        }
+        if e.button != MouseButton::Left {
+            return;
+        }
         let (at, side) = self.grid_point(e.position);
         let ty = match e.click_count {
             2 => SelectionType::Semantic,
@@ -340,6 +534,21 @@ impl TerminalView {
     }
 
     fn mouse_move(&mut self, e: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if self.reports_mouse(e.modifiers) {
+            let mode = *self.term.mode();
+            let cell = self.screen_cell(e.position);
+            // Drags when the program asked for them, any motion when it
+            // asked for that; once per cell.
+            let button = self.mouse_button;
+            let wanted = mode.contains(TermMode::MOUSE_MOTION)
+                || (mode.contains(TermMode::MOUSE_DRAG) && button.is_some());
+            if wanted && self.mouse_cell != Some(cell) {
+                // Motion is the button (3: none) plus 32.
+                self.report(button.unwrap_or(3) + 32, cell, true, e.modifiers);
+                self.mouse_cell = Some(cell);
+            }
+            return;
+        }
         if !self.selecting || e.pressed_button != Some(MouseButton::Left) {
             return;
         }
@@ -350,7 +559,12 @@ impl TerminalView {
         }
     }
 
-    fn mouse_up(&mut self, _: &MouseUpEvent, cx: &mut Context<Self>) {
+    fn mouse_up(&mut self, e: &MouseUpEvent, cx: &mut Context<Self>) {
+        if let Some(code) = self.mouse_button.take() {
+            let cell = self.screen_cell(e.position);
+            self.report(code, cell, false, e.modifiers);
+            return;
+        }
         self.selecting = false;
         // A click without a drag selects nothing.
         if self.term.selection.as_ref().is_some_and(|s| s.is_empty()) {
@@ -367,7 +581,14 @@ impl TerminalView {
         }
         self.scroll_rest -= self.cell.height * lines as f32;
         let mode = *self.term.mode();
-        if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
+        if self.reports_mouse(e.modifiers) {
+            // Wheel up is button 64, down 65; a press for each line.
+            let code = if lines > 0 { 64 } else { 65 };
+            let cell = self.screen_cell(e.position);
+            for _ in 0..lines.unsigned_abs() {
+                self.report(code, cell, true, e.modifiers);
+            }
+        } else if mode.contains(TermMode::ALT_SCREEN | TermMode::ALTERNATE_SCROLL) {
             // Full-screen programs (less, vim) scroll by arrow keys.
             let key = match (lines > 0, mode.contains(TermMode::APP_CURSOR)) {
                 (true, true) => "\x1bOA",
@@ -383,8 +604,29 @@ impl TerminalView {
     }
 
     /// Lays out what is on screen: shaped text and backgrounds in pixels.
-    fn frame(&self, window: &mut Window, focused: bool) -> Frame {
-        let shot = snapshot(&self.term, focused);
+    fn frame(&mut self, window: &mut Window, focused: bool) -> Frame {
+        // Matches on screen, to highlight.
+        let (found, current) = match self.search.as_mut() {
+            Some(Search {
+                regex: Some(regex),
+                current,
+                ..
+            }) => {
+                let offset = self.term.grid().display_offset() as i32;
+                let top = GridPoint::new(Line(-offset), Column(0));
+                let bottom = GridPoint::new(
+                    Line(self.size.rows as i32 - 1 - offset),
+                    self.term.last_column(),
+                );
+                let found: Vec<Match> =
+                    RegexIter::new(top, bottom, Direction::Right, &self.term, regex)
+                        .take(MAX_COUNTED)
+                        .collect();
+                (found, current.clone())
+            }
+            _ => (Vec::new(), None),
+        };
+        let shot = snapshot(&self.term, focused, &found, current.as_ref());
         let cell = self.cell;
         let at = |row: usize, col: usize| {
             self.origin + point(cell.width * col as f32, cell.height * row as f32)
@@ -539,6 +781,73 @@ async fn read(this: WeakEntity<TerminalView>, mut events: ShellEvents, cx: &mut 
     }
 }
 
+/// Matches counted at most (and highlighted on screen at most).
+const MAX_COUNTED: usize = 1000;
+
+struct Search {
+    input: Entity<InputState>,
+    /// The query as a search; `None` while empty.
+    regex: Option<RegexSearch>,
+    /// The match shown.
+    current: Option<Match>,
+    /// Its place among all matches (1-based), and how many there are.
+    place: Option<(usize, usize)>,
+    _sub: Subscription,
+}
+
+/// The match after `current` going up (older) or down, wrapping around; the
+/// last one in the scrollback without a current one.
+fn next_match<T>(
+    term: &Term<T>,
+    regex: &mut RegexSearch,
+    current: Option<&Match>,
+    up: bool,
+) -> Option<Match> {
+    match (current, up) {
+        (None, _) => {
+            let bottom = GridPoint::new(term.bottommost_line(), term.last_column());
+            term.search_next(regex, bottom, Direction::Left, Side::Right, None)
+        }
+        (Some(m), true) => {
+            let origin = m.start().sub(term, Boundary::None, 1);
+            term.search_next(regex, origin, Direction::Left, Side::Right, None)
+        }
+        (Some(m), false) => {
+            let origin = m.end().add(term, Boundary::None, 1);
+            term.search_next(regex, origin, Direction::Right, Side::Left, None)
+        }
+    }
+}
+
+/// Where `current` is among all matches, top first (1-based; 0 when it is
+/// not among the first [`MAX_COUNTED`]), and how many there are (at most
+/// that many).
+fn place_of<T>(term: &Term<T>, regex: &mut RegexSearch, current: &Match) -> (usize, usize) {
+    let top = GridPoint::new(term.topmost_line(), Column(0));
+    let bottom = GridPoint::new(term.bottommost_line(), term.last_column());
+    let mut total = 0;
+    let mut index = 0;
+    for m in RegexIter::new(top, bottom, Direction::Right, term, regex).take(MAX_COUNTED) {
+        total += 1;
+        if &m == current {
+            index = total;
+        }
+    }
+    (index, total)
+}
+
+/// `text` as a regular expression that matches it literally.
+fn literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if "\\.+*?()|[]{}^$".contains(ch) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 struct Frame {
     rects: Vec<(Bounds<Pixels>, Hsla)>,
     texts: Vec<(Point<Pixels>, ShapedLine)>,
@@ -670,21 +979,38 @@ impl Render for TerminalView {
         let input = this.clone();
         let focus = self.focus.clone();
         let focused = self.focus.is_focused(window);
-        div()
+        let bar = self.search_bar(cx);
+        let screen = div()
             .id("terminal")
             .key_context("Terminal")
             .track_focus(&self.focus)
             .size_full()
             .bg(c(TABLE))
             .cursor(CursorStyle::IBeam)
-            .on_key_down(cx.listener(|t, e, _, cx| t.key_down(e, cx)))
+            .on_key_down(cx.listener(|t, e, w, cx| t.key_down(e, w, cx)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|t, e, w, cx| t.mouse_down(e, w, cx)),
             )
             .on_mouse_move(cx.listener(|t, e, _, cx| t.mouse_move(e, cx)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|t, e, w, cx| t.mouse_down(e, w, cx)),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|t, e, w, cx| t.mouse_down(e, w, cx)),
+            )
             .on_mouse_up(
                 MouseButton::Left,
+                cx.listener(|t, e, _, cx| t.mouse_up(e, cx)),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|t, e, _, cx| t.mouse_up(e, cx)),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
                 cx.listener(|t, e, _, cx| t.mouse_up(e, cx)),
             )
             .on_scroll(cx.listener(|t, e, _, cx| t.scroll(e, cx)))
@@ -736,7 +1062,8 @@ impl Render for TerminalView {
                     },
                 )
                 .size_full(),
-            )
+            );
+        div().relative().size_full().child(screen).children(bar)
     }
 }
 
@@ -787,7 +1114,12 @@ struct Snapshot {
 }
 
 /// The visible screen as backgrounds, text runs and a cursor, in cells.
-fn snapshot<T: EventListener>(term: &Term<T>, focused: bool) -> Snapshot {
+fn snapshot<T: EventListener>(
+    term: &Term<T>,
+    focused: bool,
+    found: &[Match],
+    current: Option<&Match>,
+) -> Snapshot {
     let content = term.renderable_content();
     let colors = content.colors;
     let offset = content.display_offset as i32;
@@ -830,6 +1162,12 @@ fn snapshot<T: EventListener>(term: &Term<T>, focused: bool) -> Snapshot {
         let selected = content
             .selection
             .is_some_and(|s| s.contains_cell(&item, cursor_point, content.cursor.shape));
+        if current.is_some_and(|m| m.contains(&item.point)) {
+            fg = default_bg;
+            bg = c(FOUND_CURRENT);
+        } else if found.iter().any(|m| m.contains(&item.point)) {
+            bg = c(FOUND);
+        }
         if selected {
             bg = c(SELECTION);
         }
@@ -1158,6 +1496,44 @@ fn platform_types(ks: &Keystroke, option_meta: bool, os: Os) -> bool {
     }
 }
 
+/// A mouse event as the program asked to get it: SGR (`ESC [ < b ; x ; y M`,
+/// `m` on release) or the original encoding (`ESC [ M` and three bytes,
+/// UTF-8 for large coordinates in UTF-8 mode). `code` is the button (0 left,
+/// 1 middle, 2 right, 64/65 the wheel), plus 32 for motion. `None` when the
+/// program asked for no mouse, or the cell cannot be encoded.
+fn mouse_report(
+    mode: TermMode,
+    code: u8,
+    (col, row): (usize, usize),
+    pressed: bool,
+    m: Modifiers,
+) -> Option<Vec<u8>> {
+    if !mode.intersects(TermMode::MOUSE_MODE) {
+        return None;
+    }
+    let mods = 4 * m.shift as u8 + 8 * m.alt as u8 + 16 * m.control as u8;
+    if mode.contains(TermMode::SGR_MOUSE) {
+        let end = if pressed { 'M' } else { 'm' };
+        return Some(format!("\x1b[<{};{};{}{end}", code + mods, col + 1, row + 1).into_bytes());
+    }
+    // The original encoding has no release per button: 3 is "released".
+    let code = if pressed { code } else { 3 };
+    let mut bytes = b"\x1b[M".to_vec();
+    bytes.push(32 + code + mods);
+    for n in [col + 1, row + 1] {
+        let n = 32 + n;
+        if mode.contains(TermMode::UTF8_MOUSE) && n < 2048 {
+            let mut buf = [0; 4];
+            bytes.extend(char::from_u32(n as u32)?.encode_utf8(&mut buf).as_bytes());
+        } else if n < 256 {
+            bytes.push(n as u8);
+        } else {
+            return None;
+        }
+    }
+    Some(bytes)
+}
+
 /// Pasted text as typed: bracketed when the shell asked for it (so it is not
 /// run line by line), with line breaks as Enter.
 fn paste_bytes(text: &str, mode: TermMode) -> Vec<u8> {
@@ -1342,6 +1718,95 @@ mod tests {
     }
 
     #[test]
+    fn mouse_reports_follow_the_mode_asked_for() {
+        let none = Modifiers::default();
+        // Nothing unless asked.
+        assert_eq!(mouse_report(TermMode::empty(), 0, (0, 0), true, none), None);
+        let sgr = TermMode::MOUSE_REPORT_CLICK | TermMode::SGR_MOUSE;
+        assert_eq!(
+            mouse_report(sgr, 0, (4, 9), true, none),
+            Some(b"\x1b[<0;5;10M".to_vec())
+        );
+        assert_eq!(
+            mouse_report(sgr, 2, (4, 9), false, none),
+            Some(b"\x1b[<2;5;10m".to_vec())
+        );
+        // Wheel down with Ctrl; a left drag (32 + 0) with Alt.
+        assert_eq!(
+            mouse_report(sgr, 65, (0, 0), true, mods(true, false, false)),
+            Some(b"\x1b[<81;1;1M".to_vec())
+        );
+        assert_eq!(
+            mouse_report(sgr, 32, (299, 0), true, mods(false, true, false)),
+            Some(b"\x1b[<40;300;1M".to_vec())
+        );
+        // The original encoding: bytes of 32 + value, release is 3.
+        let x10 = TermMode::MOUSE_REPORT_CLICK;
+        assert_eq!(
+            mouse_report(x10, 0, (4, 9), true, none),
+            Some(vec![0x1b, b'[', b'M', 32, 32 + 5, 32 + 10])
+        );
+        assert_eq!(
+            mouse_report(x10, 1, (4, 9), false, none),
+            Some(vec![0x1b, b'[', b'M', 32 + 3, 32 + 5, 32 + 10])
+        );
+        // Too far right for a byte; UTF-8 mode encodes it.
+        assert_eq!(mouse_report(x10, 0, (300, 0), true, none), None);
+        let utf8 = x10 | TermMode::UTF8_MOUSE;
+        let mut expected = b"\x1b[M ".to_vec();
+        expected.extend("ō!".as_bytes()); // 32 + 301 = U+014D, 32 + 1 = "!"
+        assert_eq!(mouse_report(utf8, 0, (300, 0), true, none), Some(expected));
+    }
+
+    #[test]
+    fn finding_steps_through_the_scrollback() {
+        let mut t = term(20, 3);
+        // Five lines on a three-line screen: two are in the scrollback.
+        feed(&mut t, b"one a.b\r\ntwo\r\nthree a.b\r\nfour\r\nfive A.B");
+        let mut regex = RegexSearch::new(&literal("a.b")).unwrap();
+        // Literal: "a.b" does not match "axb"; lowercase finds any case.
+        assert_eq!(literal("a.b(1)"), "a\\.b\\(1\\)");
+        let last = next_match(&t, &mut regex, None, true).expect("the last match");
+        assert_eq!(*last.start(), GridPoint::new(Line(2), Column(5)));
+        assert_eq!(place_of(&t, &mut regex, &last), (3, 3));
+        let up = next_match(&t, &mut regex, Some(&last), true).unwrap();
+        assert_eq!(*up.start(), GridPoint::new(Line(0), Column(6)));
+        assert_eq!(place_of(&t, &mut regex, &up), (2, 3));
+        let top = next_match(&t, &mut regex, Some(&up), true).unwrap();
+        // In the scrollback.
+        assert_eq!(*top.start(), GridPoint::new(Line(-2), Column(4)));
+        // Wraps around both ways.
+        let wrapped = next_match(&t, &mut regex, Some(&top), true).unwrap();
+        assert_eq!(wrapped, last);
+        assert_eq!(next_match(&t, &mut regex, Some(&last), false).unwrap(), top);
+        // Uppercase asks for that case only.
+        let mut exact = RegexSearch::new(&literal("A.B")).unwrap();
+        let only = next_match(&t, &mut exact, None, true).unwrap();
+        assert_eq!(place_of(&t, &mut exact, &only), (1, 1));
+        let mut missing = RegexSearch::new(&literal("axb")).unwrap();
+        assert_eq!(next_match(&t, &mut missing, None, true), None);
+    }
+
+    #[test]
+    fn matches_are_highlighted() {
+        let mut t = term(10, 2);
+        feed(&mut t, b"ab ab");
+        let mut regex = RegexSearch::new("ab").unwrap();
+        let first = next_match(&t, &mut regex, None, true).unwrap();
+        let found = vec![
+            GridPoint::new(Line(0), Column(0))..=GridPoint::new(Line(0), Column(1)),
+            first.clone(),
+        ];
+        let shot = snapshot(&t, false, &found, Some(&first));
+        let rects: Vec<_> = shot
+            .rects
+            .iter()
+            .map(|r| (r.col, r.cols, r.color))
+            .collect();
+        assert_eq!(rects, vec![(0, 2, c(FOUND)), (3, 2, c(FOUND_CURRENT))]);
+    }
+
+    #[test]
     fn option_is_meta_except_on_macos_unless_asked() {
         assert!(default_option_as_meta(None, false));
         assert!(!default_option_as_meta(None, true));
@@ -1424,7 +1889,7 @@ mod tests {
         let mut t = term(20, 3);
         // Plain, red on green, plain again; then a second line.
         feed(&mut t, b"ab \x1b[31;42mcd\x1b[0mef\r\nx");
-        let shot = snapshot(&t, true);
+        let shot = snapshot(&t, true, &[], None);
         let red = hsla_of(indexed_rgb(t.colors(), 1));
         let green = hsla_of(indexed_rgb(t.colors(), 2));
         assert_eq!(shot.texts.len(), 3, "{:?}", shot.texts);
@@ -1469,7 +1934,7 @@ mod tests {
     fn snapshot_draws_wide_characters_alone_and_follows_scrollback() {
         let mut t = term(10, 2);
         feed(&mut t, "a日b".as_bytes());
-        let shot = snapshot(&t, false);
+        let shot = snapshot(&t, false, &[], None);
         let texts: Vec<_> = shot
             .texts
             .iter()
@@ -1485,7 +1950,7 @@ mod tests {
 
         feed(&mut t, b"\r\nline2\r\nline3");
         t.scroll_display(Scroll::Delta(1));
-        let shot = snapshot(&t, true);
+        let shot = snapshot(&t, true, &[], None);
         assert_eq!(shot.texts[0].row, 0);
         assert_eq!(shot.texts[0].text, "a");
     }
