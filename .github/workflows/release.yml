@@ -41,9 +41,26 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "author=$author" >> "$GITHUB_OUTPUT"
 
+  notices:
+    name: Rust crate notices
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: RUST-NOTICES.txt
+        run: |
+          cargo install --locked cargo-about@0.9.3 --features cli
+          cargo about generate -c packaging/about.toml -m crates/orrery-app/Cargo.toml \
+            packaging/about.hbs -o target/RUST-NOTICES.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notices
+          path: target/RUST-NOTICES.txt
+          if-no-files-found: error
+
   windows:
     name: Windows (MSI, zip)
-    needs: meta
+    needs: [meta, notices]
     runs-on: windows-2022
     env:
       VERSION: ${{ needs.meta.outputs.version }}
@@ -56,6 +73,10 @@ jobs:
           key: release
       - name: Build
         run: cargo build --release --locked -p orrery-app
+      - uses: actions/download-artifact@v4
+        with:
+          name: notices
+          path: target
       - name: Install WiX
         run: dotnet tool install --global wix --version 5.0.2
       - name: MSI and zip
@@ -68,8 +89,9 @@ jobs:
             -d IconPath=crates/orrery-app/assets/orrery.ico `
             -d LicensePath=LICENSE `
             -d NoticesPath=packaging/THIRD-PARTY-NOTICES.txt `
+            -d RustNoticesPath=target/RUST-NOTICES.txt `
             -o "dist/Orrery-$env:VERSION-windows-x64.msi"
-          Compress-Archive -Path target/release/orrery.exe, LICENSE, packaging/THIRD-PARTY-NOTICES.txt `
+          Compress-Archive -Path target/release/orrery.exe, LICENSE, packaging/THIRD-PARTY-NOTICES.txt, target/RUST-NOTICES.txt `
             -DestinationPath "dist/Orrery-$env:VERSION-windows-x64.zip"
       - uses: actions/upload-artifact@v4
         with:
@@ -79,7 +101,7 @@ jobs:
 
   macos:
     name: macOS (Apple Silicon dmg)
-    needs: meta
+    needs: [meta, notices]
     runs-on: macos-15
     env:
       VERSION: ${{ needs.meta.outputs.version }}
@@ -94,6 +116,10 @@ jobs:
         run: |
           cargo build --release --locked -p orrery-app
           [[ "$(lipo -archs target/release/orrery)" == arm64 ]]
+      - uses: actions/download-artifact@v4
+        with:
+          name: notices
+          path: target
       - name: App and disk image
         run: packaging/macos/make-dmg.sh target/release/orrery "$VERSION" "$AUTHOR" dist
       - uses: actions/upload-artifact@v4
@@ -104,7 +130,7 @@ jobs:
 
   linux:
     name: Linux (deb, rpm, tar.gz)
-    needs: meta
+    needs: [meta, notices]
     runs-on: ubuntu-24.04
     # Built against Ubuntu 22.04's glibc (2.35), so the packages also run on
     # Ubuntu 22.04, Debian 12 and Fedora 36 or newer.
@@ -126,6 +152,10 @@ jobs:
           key: release-ubuntu-22.04
       - name: Build
         run: cargo build --release --locked -p orrery-app
+      - uses: actions/download-artifact@v4
+        with:
+          name: notices
+          path: target
       - name: Packaging tools
         run: cargo install --locked cargo-deb@3.8.0 cargo-generate-rpm@0.21.1
       - name: deb, rpm and tar.gz
@@ -136,7 +166,7 @@ jobs:
           stage="orrery-$VERSION-linux-x86_64"
           mkdir -p "$stage/icons"
           cp target/release/orrery packaging/linux/dev.orrery.Orrery.desktop "$stage/"
-          cp LICENSE packaging/THIRD-PARTY-NOTICES.txt "$stage/"
+          cp LICENSE packaging/THIRD-PARTY-NOTICES.txt target/RUST-NOTICES.txt "$stage/"
           cp crates/orrery-app/assets/icons/orrery-logo.svg "$stage/icons/dev.orrery.Orrery.svg"
           cp packaging/linux/icons/256.png "$stage/icons/dev.orrery.Orrery.png"
           tar -czf "dist/$stage.tar.gz" "$stage"

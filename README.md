@@ -479,9 +479,18 @@ Apache-2.0. Bundled fonts: Inter and JetBrains Mono (SIL Open Font License, see
 community resource icons (Apache-2.0, recoloured; see
 `crates/orrery-app/assets/icons/k8s`).
 
-`LICENSE` and `packaging/THIRD-PARTY-NOTICES.txt` (the licence of each bundled
-font and icon set, word for word) ship in every package: in
+`LICENSE`, `packaging/THIRD-PARTY-NOTICES.txt` (the licence of each bundled
+font and icon set, word for word) and `RUST-NOTICES.txt` (the licences of the
+Rust crates compiled in, with each crate's source) ship in every package: in
 `/usr/share/doc/orrery` (deb), `/usr/share/licenses/orrery` (rpm), beside the
 binary (tar.gz, zip and the Windows install folder) and in
 `Orrery.app/Contents/Resources` (macOS). A test fails if the notices fall out of
-step with the licence files in `crates/orrery-app/assets`.
+step with the licence files in `crates/orrery-app/assets`. The release workflow
+generates `RUST-NOTICES.txt` with [cargo-about](https://github.com/EmbarkStudios/cargo-about)
+from `packaging/about.toml`, which lists the licences accepted; a crate under
+any other licence stops the release. To build packages locally, generate it first:
+
+```bash
+cargo install --locked cargo-about@0.9.3 --features cli
+cargo about generate -c packaging/about.toml -m crates/orrery-app/Cargo.toml packaging/about.hbs -o target/RUST-NOTICES.txt
+```

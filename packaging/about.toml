@@ -1,0 +1,29 @@
+# cargo-about: the licences of the Rust crates compiled into Orrery, for
+# RUST-NOTICES.txt in every package (see .github/workflows/release.yml).
+# Where a crate offers a choice, the first licence here that it offers is used.
+accepted = [
+    "Apache-2.0",
+    "MIT",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "BSL-1.0",
+    "Unicode-3.0",
+    "NCSA",
+    "CDLA-Permissive-2.0",
+    "CC0-1.0",
+    # File-level copyleft: the notice names each crate's source.
+    "MPL-2.0",
+]
+# Every platform a release is built for.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+]
+# Not part of the shipped program.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true

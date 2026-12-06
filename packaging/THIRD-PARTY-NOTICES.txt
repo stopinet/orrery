@@ -1,7 +1,8 @@
 Third-party notices for Orrery
 
 Orrery is licensed under the Apache License 2.0 (see LICENSE). It bundles the
-following works by others, under their own licences, reproduced below.
+following works by others, under their own licences, reproduced below. The
+licences of the Rust crates it is built from are in RUST-NOTICES.txt.
 
 - Inter typeface: SIL Open Font License 1.1
 - JetBrains Mono typeface: SIL Open Font License 1.1
