@@ -35,6 +35,9 @@ pub struct SavedForwards {
     path: Option<PathBuf>,
     pub restore: bool,
     pub forwards: Vec<Saved>,
+    /// Remembered forwards that did not come back at this start, and why;
+    /// shown on Connections until started again or restoring is turned off.
+    pub failed: Vec<(Saved, String)>,
 }
 
 impl Global for SavedForwards {}
@@ -52,6 +55,7 @@ pub fn init(state: Entity<AppState>, cx: &mut App) {
         path,
         restore,
         forwards: forwards.clone(),
+        failed: Vec::new(),
     });
     if !restore || forwards.is_empty() {
         return;
@@ -73,6 +77,7 @@ pub fn init(state: Entity<AppState>, cx: &mut App) {
             // Restoring was turned off, or the user stopped one meanwhile.
             pending.retain(|s| wanted.contains(s));
             let running = manager.forwards();
+            let mut failed = Vec::new();
             pending.retain(|s| {
                 // The user started it again meanwhile.
                 if running
@@ -94,25 +99,53 @@ pub fn init(state: Entity<AppState>, cx: &mut App) {
                             name = %s.target.name, port = s.port, local = s.local,
                             "could not restore the forward: {why}"
                         );
+                        failed.push((s.clone(), why));
                         false
                     }
                 }
             });
+            if !failed.is_empty() {
+                cx.update(|cx| report(failed, cx));
+            }
         }
-        for s in &pending {
-            tracing::warn!(
-                target: "orrery::forward",
-                name = %s.target.name, port = s.port,
-                "not restored: the cluster did not connect"
-            );
+        let late: Vec<_> = pending
+            .into_iter()
+            .map(|s| {
+                tracing::warn!(
+                    target: "orrery::forward",
+                    name = %s.target.name, port = s.port,
+                    "not restored: the cluster did not connect"
+                );
+                let why = match cx.update(|cx| state.read(cx).manager.forward_blocked(&s.target)) {
+                    Some(why) => why,
+                    None => "Its cluster did not connect in time".to_string(),
+                };
+                (s, why)
+            })
+            .collect();
+        if !late.is_empty() {
+            cx.update(|cx| report(late, cx));
         }
     })
     .detach();
 }
 
+/// Shows forwards that could not be restored.
+fn report(failed: Vec<(Saved, String)>, cx: &mut App) {
+    let saved = cx.global_mut::<SavedForwards>();
+    if !saved.restore {
+        return;
+    }
+    saved.failed.extend(failed);
+    cx.refresh_windows();
+}
+
 /// Remembers a forward the user started (when restoring is on).
 pub fn remember(target: &ObjectKey, port: u16, local: u16, cx: &mut App) {
     let saved = cx.global_mut::<SavedForwards>();
+    saved
+        .failed
+        .retain(|(s, _)| !(s.target == *target && s.port == port));
     if !saved.restore {
         return;
     }
@@ -130,6 +163,9 @@ pub fn remember(target: &ObjectKey, port: u16, local: u16, cx: &mut App) {
 /// Forgets a forward the user stopped.
 pub fn forget(target: &ObjectKey, port: u16, cx: &mut App) {
     let saved = cx.global_mut::<SavedForwards>();
+    saved
+        .failed
+        .retain(|(s, _)| !(s.target == *target && s.port == port));
     let before = saved.forwards.len();
     saved
         .forwards
@@ -145,7 +181,15 @@ pub fn set_restore(on: bool, running: Vec<Saved>, cx: &mut App) {
     let saved = cx.global_mut::<SavedForwards>();
     saved.restore = on;
     saved.forwards = if on { running } else { Vec::new() };
+    saved.failed.clear();
     write(saved);
+}
+
+/// Remembered forwards that did not come back, and why.
+pub fn failed(cx: &App) -> Vec<(Saved, String)> {
+    cx.try_global::<SavedForwards>()
+        .map(|s| s.failed.clone())
+        .unwrap_or_default()
 }
 
 pub fn restoring(cx: &App) -> bool {

@@ -118,6 +118,7 @@ pub fn populate(store: &Store, n: usize) -> ClusterInfo {
                 limits: lim,
                 deleting: false,
                 oom_killed: false,
+                attachable: Vec::new(),
                 refs: {
                     let mut r = PodRefs::default();
                     r.add_config_map(&format!("{app}-config"), false);

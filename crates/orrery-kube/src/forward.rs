@@ -31,7 +31,7 @@ pub struct ForwardInfo {
     pub target: ObjectKey,
     /// Its port (a Service's own port, not its pods').
     pub port: u16,
-    /// For a Service: the pod the last connection went to.
+    /// For a Service: the pod the latest connection that found one went to.
     pub via: Option<String>,
     /// Where to connect: always on 127.0.0.1.
     pub local: SocketAddr,
@@ -194,10 +194,13 @@ async fn serve(
                                 Target::Service(service) => {
                                     let found =
                                         backend(client.clone(), &namespace, service, port).await;
-                                    // The pod this connection went to; none
-                                    // when no pod could be found.
-                                    *state.via.lock().unwrap() =
-                                        found.as_ref().ok().map(|b| b.0.clone());
+                                    // The pod this connection went to. A
+                                    // failed lookup leaves the last one: other
+                                    // connections may still be using it, and
+                                    // the failure is shown on its own.
+                                    if let Ok((pod, _)) = &found {
+                                        *state.via.lock().unwrap() = Some(pod.clone());
+                                    }
                                     found?
                                 }
                             };

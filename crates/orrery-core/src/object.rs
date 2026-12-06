@@ -162,6 +162,9 @@ pub struct PodInfo {
     pub deleting: bool,
     /// Last state of some container was OOMKilled.
     pub oom_killed: bool,
+    /// Ephemeral containers running with a terminal (debug containers),
+    /// whose shell can be attached to again.
+    pub attachable: Vec<String>,
     /// The ConfigMaps, Secrets and claims its spec uses (no labels: the
     /// pod's own are on the object).
     pub refs: PodRefs,
@@ -718,6 +721,7 @@ pub(crate) mod testutil {
                 limits: Resources::default(),
                 deleting: false,
                 oom_killed: status == "OOMKilled",
+                attachable: Vec::new(),
                 refs: PodRefs::default(),
             }),
         }

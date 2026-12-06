@@ -279,6 +279,7 @@ pub fn pod(cluster: &ClusterId, p: &Pod) -> Object {
         c.last_terminated.as_ref().is_some_and(|(_, r)| r == "OOMKilled")
             || matches!(&c.state, ContainerState::Terminated { reason, .. } if reason == "OOMKilled")
     });
+    let attachable = attachable(spec, status);
     let text = pod_status_text(p, phase);
     let info = PodInfo {
         phase,
@@ -294,9 +295,30 @@ pub fn pod(cluster: &ClusterId, p: &Pod) -> Object {
         limits,
         deleting: p.metadata.deletion_timestamp.is_some(),
         oom_killed,
+        attachable,
         refs: spec_refs(spec),
     };
     base(cluster, Kind::Pod, &p.metadata, ObjectData::Pod(info))
+}
+
+/// Ephemeral containers running with a terminal to attach to.
+fn attachable(
+    spec: Option<&k8s_openapi::api::core::v1::PodSpec>,
+    status: Option<&k8s_openapi::api::core::v1::PodStatus>,
+) -> Vec<String> {
+    let running = |name: &str| {
+        status
+            .and_then(|s| s.ephemeral_container_statuses.as_ref())
+            .into_iter()
+            .flatten()
+            .any(|c| c.name == name && c.state.as_ref().is_some_and(|s| s.running.is_some()))
+    };
+    spec.and_then(|s| s.ephemeral_containers.as_ref())
+        .into_iter()
+        .flatten()
+        .filter(|c| c.stdin == Some(true) && c.tty == Some(true) && running(&c.name))
+        .map(|c| c.name.clone())
+        .collect()
 }
 
 fn images(spec: Option<&k8s_openapi::api::core::v1::PodTemplateSpec>) -> Vec<String> {
@@ -946,6 +968,35 @@ mod tests {
 
     fn cid() -> ClusterId {
         ClusterId::new("kind-test")
+    }
+
+    #[test]
+    fn running_debug_containers_can_be_attached_to_again() {
+        let p: Pod = serde_json::from_value(json!({
+            "metadata": {"name": "web", "namespace": "n"},
+            "spec": {
+                "containers": [{"name": "app"}],
+                "ephemeralContainers": [
+                    {"name": "debugger-a", "stdin": true, "tty": true},
+                    {"name": "debugger-b", "stdin": true, "tty": true},
+                    {"name": "debugger-c", "stdin": true, "tty": true},
+                    {"name": "no-terminal", "stdin": true}
+                ]
+            },
+            "status": {"ephemeralContainerStatuses": [
+                {"name": "debugger-a", "ready": false, "restartCount": 0, "image": "", "imageID": "",
+                 "state": {"running": {}}},
+                {"name": "debugger-b", "ready": false, "restartCount": 0, "image": "", "imageID": "",
+                 "state": {"terminated": {"exitCode": 0}}},
+                {"name": "no-terminal", "ready": false, "restartCount": 0, "image": "", "imageID": "",
+                 "state": {"running": {}}}
+            ]}
+        }))
+        .unwrap();
+        let ObjectData::Pod(info) = pod(&cid(), &p).data else {
+            panic!("a pod");
+        };
+        assert_eq!(info.attachable, ["debugger-a"]);
     }
 
     #[test]

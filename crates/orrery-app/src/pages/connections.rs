@@ -81,6 +81,28 @@ impl ConnectionsPage {
                 )
                 .child(restore),
         );
+        // Remembered ones that did not come back at this start.
+        for (s, why) in crate::saved_forwards::failed(cx) {
+            let ns = s.target.namespace.as_deref().unwrap_or_default();
+            let what = match s.target.kind {
+                orrery_core::Kind::Service => format!("svc/{}", s.target.name),
+                _ => s.target.name.to_string(),
+            };
+            card = card.child(
+                h_flex()
+                    .gap(px(10.))
+                    .child(cluster_chip(&s.target.cluster))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(c(WARNING))
+                            .child(format!(
+                                "Not restored: {ns}/{what}:{} on 127.0.0.1:{}. {why}",
+                                s.port, s.local
+                            )),
+                    ),
+            );
+        }
         if forwards.is_empty() {
             card = card.child(
                 div()

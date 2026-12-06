@@ -88,6 +88,15 @@ impl ShellPanel {
             .unwrap_or_default()
     }
 
+    /// Debug containers whose shell still runs, to attach to again.
+    fn attachable(&self, cx: &App) -> Vec<String> {
+        let store = &self.state.read(cx).store;
+        store
+            .get(&self.pod)
+            .and_then(|o| o.pod().map(|p| p.attachable.clone()))
+            .unwrap_or_default()
+    }
+
     fn chosen(&self, cx: &App) -> Option<String> {
         let containers = self.containers(cx);
         self.container
@@ -145,12 +154,15 @@ impl ShellPanel {
         cx.notify();
     }
 
-    /// Adds a debug container running `image` beside the chosen container
-    /// and opens its shell once it runs.
-    fn start_debug(&mut self, image: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(target) = self.chosen(cx) else {
-            return;
-        };
+    /// Adds a debug container running `image` beside container `target`
+    /// (the one the dialog named) and opens its shell once it runs.
+    fn start_debug(
+        &mut self,
+        image: String,
+        target: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let manager = self.state.read(cx).manager.clone();
         let started = manager.start_debug(&self.pod, &target, &image);
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -269,9 +281,24 @@ impl Render for ShellPanel {
                     .into_any_element(),
             })
         });
-        // A debug container, for containers without a shell (or tools).
-        if self.starting_debug.is_none() && !(running && self.opened_debug) && chosen.is_some() {
-            bar = bar.child(match manager.debug_blocked(&self.pod) {
+        // A debug container, for containers without a shell (or tools). Not
+        // while a shell runs: the debug shell would take its place.
+        let debug_blocked = manager.debug_blocked(&self.pod);
+        // Debug containers whose shell was closed but still runs.
+        if self.starting_debug.is_none() && !running && debug_blocked.is_none() {
+            for name in self.attachable(cx) {
+                let label = format!("Reattach {name}");
+                bar = bar.child(
+                    btn(SharedString::from(format!("shell-reattach-{name}")), label)
+                        .h(px(28.))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.show(name.clone(), true, window, cx)
+                        })),
+                );
+            }
+        }
+        if self.starting_debug.is_none() && !running && chosen.is_some() {
+            bar = bar.child(match debug_blocked {
                 None => {
                     let panel = cx.entity();
                     let target = chosen.clone().unwrap_or_default();
@@ -483,8 +510,9 @@ impl DebugForm {
 
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(image) = self.chosen_image(cx) {
+            let target = self.target.clone();
             self.panel
-                .update(cx, |p, cx| p.start_debug(image, window, cx));
+                .update(cx, |p, cx| p.start_debug(image, target, window, cx));
             window.close_dialog(cx);
         }
     }
@@ -501,8 +529,9 @@ impl Render for DebugForm {
                     .text_color(c(TEXT_SOFT))
                     .child(format!(
                         "Adds a container with a shell and tools to this pod, seeing the processes \
-                 of {}. You are attached to its shell. Debug containers cannot be removed: \
-                 it stays in the pod, stopped once you exit, until the pod is replaced.",
+                 of {}. You are attached to its shell; closing the view leaves it running, to \
+                 reattach, and `exit` ends it. Debug containers cannot be removed: it stays in \
+                 the pod, stopped, until the pod is replaced.",
                         self.target
                     )),
             )

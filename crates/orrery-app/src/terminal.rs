@@ -205,7 +205,10 @@ impl TerminalView {
         };
         if size != self.size {
             self.size = size;
+            let before = self.search_anchor();
             self.term.resize(size);
+            // Lines rewrap: the match is looked for near where it was.
+            self.recheck_search(before.map(Anchor::lost), 0);
             if let Some(session) = &self.session {
                 session.resize(size.cols as u16, size.rows as u16);
             }
@@ -220,8 +223,9 @@ impl TerminalView {
     /// Feeds what the shell wrote to the terminal and answers its requests.
     fn output(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         self.had_output |= !bytes.is_empty();
+        let before = self.search_anchor();
         self.parser.advance(&mut self.term, bytes);
-        self.recheck_search();
+        self.recheck_search(before, most_scrolled(bytes, self.size.cols));
         let events = std::mem::take(&mut *self.events.0.lock().unwrap());
         for event in events {
             match event {
@@ -373,25 +377,43 @@ impl TerminalView {
         let Some(search) = self.search.as_mut() else {
             return;
         };
-        let (Some(regex), Some(current)) = (search.regex.as_mut(), search.current.clone()) else {
+        let Some(regex) = search.regex.as_mut() else {
             return;
         };
-        search.current = next_match(&self.term, regex, Some(&current), up);
+        // Without a match shown (none yet when the query was typed), from
+        // the bottom.
+        search.current = next_match(&self.term, regex, search.current.as_ref(), up);
         self.reveal();
         cx.notify();
     }
 
-    /// After output: the text moved up under the match shown, so it is found
-    /// again near where it was, and the count is redone soon.
-    fn recheck_search(&mut self) {
+    /// What finds the match shown again after the grid changes.
+    fn search_anchor(&self) -> Option<Anchor> {
+        let current = self.search.as_ref()?.current.as_ref()?;
+        Some(anchor(&self.term, current))
+    }
+
+    /// After output or a resize: the text moved under the match shown, so it
+    /// is followed to where it went (or the nearest match taken), and the
+    /// count is redone soon.
+    fn recheck_search(&mut self, before: Option<Anchor>, most_scrolled: usize) {
         let Some(search) = self.search.as_mut() else {
             return;
         };
         search.stale = true;
-        let (Some(regex), Some(current)) = (search.regex.as_mut(), search.current.clone()) else {
+        let (Some(regex), Some(current), Some(before)) =
+            (search.regex.as_mut(), search.current.clone(), before)
+        else {
             return;
         };
-        search.current = still_or_nearest(&self.term, regex, &current);
+        search.current = follow(
+            &self.term,
+            regex,
+            &current,
+            &before,
+            most_scrolled,
+            SCROLLBACK,
+        );
     }
 
     /// Scrolls the match shown into view and counts the matches.
@@ -414,14 +436,7 @@ impl TerminalView {
     fn search_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let search = self.search.as_ref()?;
         let has_query = !search.input.read(cx).value().is_empty();
-        let place = match (search.place, has_query) {
-            (_, false) => String::new(),
-            (None, true) => "No matches".into(),
-            // Past the first matches counted: only how many there are.
-            (Some((0, n)), true) => format!("{n}+ matches"),
-            (Some((i, n)), true) if n >= MAX_COUNTED => format!("{i} of {n}+"),
-            (Some((i, n)), true) => format!("{i} of {n}"),
-        };
+        let place = place_text(search.place, has_query);
         let small = |b: Stateful<Div>| b.h(px(24.)).px(px(8.)).text_size(px(12.));
         Some(
             h_flex()
@@ -641,6 +656,12 @@ impl TerminalView {
         {
             search.stale = false;
             search.counted = std::time::Instant::now();
+            // A query typed before its text came, or a match that went.
+            if search.current.is_none()
+                && let Some(regex) = search.regex.as_mut()
+            {
+                search.current = next_match(&self.term, regex, None, true);
+            }
             search.place = match (search.regex.as_mut(), &search.current) {
                 (Some(regex), Some(current)) => Some(place_of(&self.term, regex, current)),
                 _ => None,
@@ -866,14 +887,114 @@ fn next_match<T>(
     }
 }
 
-/// `current` while its text still matches, else the nearest match above
-/// where it was (output moved the text up under it).
-fn still_or_nearest<T>(term: &Term<T>, regex: &mut RegexSearch, current: &Match) -> Option<Match> {
-    let still = term.regex_search_right(regex, *current.start(), *current.end());
-    if still.as_ref() == Some(current) {
-        return still;
+/// What the find bar says of the match shown.
+fn place_text(place: Option<(usize, usize)>, has_query: bool) -> String {
+    match (place, has_query) {
+        (_, false) => String::new(),
+        (None, true) => "No matches".into(),
+        // Past the first matches counted: only how many there are.
+        (Some((0, n)), true) if n >= MAX_COUNTED => format!("{n}+ matches"),
+        // Not among them (moved by output, until it is followed again).
+        (Some((0, n)), true) => format!("{n} matches"),
+        (Some((i, n)), true) if n >= MAX_COUNTED => format!("{i} of {n}+"),
+        (Some((i, n)), true) => format!("{i} of {n}"),
     }
-    next_match(term, regex, Some(current), true)
+}
+
+/// How many lines `bytes` can scroll at most: a line feed each, or a line
+/// filled and wrapped.
+fn most_scrolled(bytes: &[u8], cols: usize) -> usize {
+    let feeds = bytes
+        .iter()
+        .filter(|b| matches!(b, b'\n' | 0x0b | 0x0c))
+        .count();
+    feeds + bytes.len() / cols.max(1) + 1
+}
+
+/// What the grid looked like around the match shown, before it changed.
+#[derive(Clone, Debug)]
+struct Anchor {
+    /// Lines of scrollback then.
+    history: usize,
+    /// The text of the match's first line; `None` once it cannot be told
+    /// (the lines rewrapped).
+    line: Option<String>,
+}
+
+impl Anchor {
+    fn lost(self) -> Self {
+        Self { line: None, ..self }
+    }
+}
+
+fn anchor<T>(term: &Term<T>, current: &Match) -> Anchor {
+    Anchor {
+        history: term.grid().history_size(),
+        line: line_text(term, current.start().line),
+    }
+}
+
+/// A line's characters, or `None` when it is not in the grid.
+fn line_text<T>(term: &Term<T>, line: Line) -> Option<String> {
+    if line < term.topmost_line() || line > term.bottommost_line() {
+        return None;
+    }
+    let row = &term.grid()[line];
+    Some((0..term.columns()).map(|c| row[Column(c)].c).collect())
+}
+
+/// Where match `current` went after the grid changed from `before`: moved up
+/// by the lines that scrolled into the scrollback (at most `most_scrolled`
+/// once the scrollback holds its `limit`, as it then stops counting them),
+/// while its line and text are still there; else the nearest match above
+/// where it was.
+fn follow<T>(
+    term: &Term<T>,
+    regex: &mut RegexSearch,
+    current: &Match,
+    before: &Anchor,
+    most_scrolled: usize,
+    limit: usize,
+) -> Option<Match> {
+    let history = term.grid().history_size();
+    let at_least = history.saturating_sub(before.history);
+    // Below the limit, the scrollback grew by exactly the lines scrolled.
+    let at_most = if history < limit {
+        at_least
+    } else {
+        at_least.max(most_scrolled)
+    };
+    let shifted = |by: usize| {
+        let by = by as i32;
+        let (s, e) = (*current.start(), *current.end());
+        GridPoint::new(s.line - by, s.column)..=GridPoint::new(e.line - by, e.column)
+    };
+    if let Some(text) = &before.line {
+        for by in at_least..=at_most {
+            let m = shifted(by);
+            if m.start().line < term.topmost_line() {
+                break;
+            }
+            if line_text(term, m.start().line).as_ref() != Some(text) {
+                continue;
+            }
+            if term
+                .regex_search_right(regex, *m.start(), *m.end())
+                .as_ref()
+                == Some(&m)
+            {
+                return Some(m);
+            }
+        }
+    }
+    // Lost: the nearest match above where it was, kept inside the grid.
+    let start = shifted(at_least).start().to_owned();
+    let line = start
+        .line
+        .clamp(term.topmost_line(), term.bottommost_line());
+    let column = start.column.min(term.last_column());
+    let from = GridPoint::new(line, column);
+    term.search_next(regex, from, Direction::Left, Side::Right, None)
 }
 
 /// Where `current` is among all matches, top first (1-based; 0 when it is
@@ -1188,6 +1309,8 @@ fn snapshot<T: EventListener>(
         shape => Some(shape),
     };
     let mut shot = Snapshot::default();
+    // Matches come in screen order, as cells do: the first not yet passed.
+    let mut next_found = 0;
     for item in content.display_iter {
         let cell = item.cell;
         if cell
@@ -1219,14 +1342,19 @@ fn snapshot<T: EventListener>(
         let selected = content
             .selection
             .is_some_and(|s| s.contains_cell(&item, cursor_point, content.cursor.shape));
-        if current.is_some_and(|m| m.contains(&item.point)) {
-            fg = default_bg;
-            bg = c(FOUND_CURRENT);
-        } else if found.iter().any(|m| m.contains(&item.point)) {
-            bg = c(FOUND);
+        while found.get(next_found).is_some_and(|m| *m.end() < item.point) {
+            next_found += 1;
         }
         if selected {
             bg = c(SELECTION);
+        } else if current.is_some_and(|m| m.contains(&item.point)) {
+            fg = default_bg;
+            bg = c(FOUND_CURRENT);
+        } else if found
+            .get(next_found)
+            .is_some_and(|m| m.contains(&item.point))
+        {
+            bg = c(FOUND);
         }
         let is_cursor = item.point == cursor_point;
         if is_cursor && cursor_shape == Some(CursorShape::Block) {
@@ -1844,22 +1972,105 @@ mod tests {
         assert_eq!(next_match(&t, &mut missing, None, true), None);
     }
 
+    /// Feeds `bytes` and follows `found` through them, as the view does.
+    fn fed_and_followed(
+        t: &mut Term<Listener>,
+        regex: &mut RegexSearch,
+        found: &Match,
+        bytes: &[u8],
+        limit: usize,
+    ) -> Option<Match> {
+        let before = anchor(t, found);
+        feed(t, bytes);
+        let cols = t.columns();
+        follow(t, regex, found, &before, most_scrolled(bytes, cols), limit)
+    }
+
     #[test]
-    fn a_match_moved_by_output_is_found_again_nearby() {
+    fn a_match_moved_by_output_is_followed() {
         let mut t = term(20, 3);
         feed(&mut t, b"one\r\nneedle 1\r\nthree");
         let mut regex = RegexSearch::new("needle").unwrap();
         let found = next_match(&t, &mut regex, None, true).unwrap();
         assert_eq!(*found.start(), GridPoint::new(Line(1), Column(0)));
-        // Unchanged output: the same match.
-        assert_eq!(
-            still_or_nearest(&t, &mut regex, &found),
-            Some(found.clone())
+        // Output that scrolls nothing: the same match.
+        let same = fed_and_followed(&mut t, &mut regex, &found, b"!", SCROLLBACK);
+        assert_eq!(same, Some(found.clone()));
+        // Three more lines move "needle 1" up by three, past newer matches
+        // (the nearest above where it was is "needle 2").
+        let found = same.unwrap();
+        let bytes = b"\r\nneedle 2\r\nneedle 3\r\nfour";
+        let moved = fed_and_followed(&mut t, &mut regex, &found, bytes, SCROLLBACK).unwrap();
+        assert_eq!(*moved.start(), GridPoint::new(Line(-2), Column(0)));
+        assert_eq!(line_text(&t, Line(-2)).unwrap().trim_end(), "needle 1");
+    }
+
+    #[test]
+    fn a_match_is_followed_once_the_scrollback_is_full() {
+        // A scrollback of 2 lines, full from the start.
+        let mut t = Term::new(
+            Config {
+                scrolling_history: 2,
+                ..Config::default()
+            },
+            &GridSize { cols: 20, rows: 3 },
+            Listener::default(),
         );
-        // Two more lines move "needle 1" up by two.
-        feed(&mut t, b"\r\nfour\r\nfive");
-        let moved = still_or_nearest(&t, &mut regex, &found).unwrap();
-        assert_eq!(*moved.start(), GridPoint::new(Line(-1), Column(0)));
+        feed(&mut t, b"a\r\nb\r\nc\r\nneedle 1\r\nx");
+        assert_eq!(t.grid().history_size(), 2);
+        let mut regex = RegexSearch::new("needle").unwrap();
+        let found = next_match(&t, &mut regex, None, true).unwrap();
+        assert_eq!(found.start().line, Line(1));
+        // The scrollback no longer grows, so how far it moved is found from
+        // its text, past lines that match too.
+        let bytes = b"\r\nneedle 2\r\nneedle 3\r\nfour";
+        let moved = fed_and_followed(&mut t, &mut regex, &found, bytes, 2).unwrap();
+        assert_eq!(moved.start().line, Line(-2));
+        assert_eq!(line_text(&t, Line(-2)).unwrap().trim_end(), "needle 1");
+        // Scrolled out of the scrollback: another match, inside the grid.
+        let gone = fed_and_followed(&mut t, &mut regex, &moved, b"\r\ny", 2).unwrap();
+        assert!(gone.start().line >= t.topmost_line());
+        let text = line_text(&t, gone.start().line).unwrap();
+        assert!(text.starts_with("needle "), "{text}");
+        // The scrollback cleared (ESC[3J, as `clear` does) while the match
+        // shown is in it: one on the screen instead, and no panic.
+        let top = GridPoint::new(t.topmost_line(), Column(0));
+        let in_history = t
+            .search_next(&mut regex, top, Direction::Right, Side::Left, None)
+            .unwrap();
+        assert!(in_history.start().line < Line(0));
+        let after = fed_and_followed(&mut t, &mut regex, &in_history, b"\x1b[3J", 2);
+        assert_eq!(t.topmost_line(), Line(0));
+        let text = line_text(&t, after.unwrap().start().line).unwrap();
+        assert!(text.starts_with("needle "), "{text}");
+    }
+
+    #[test]
+    fn a_resize_keeps_the_match_inside_the_grid() {
+        let mut t = term(20, 4);
+        feed(&mut t, b"one\r\ntwo\r\nthree\r\nfour needle\r\n5\r\n6");
+        let mut regex = RegexSearch::new("needle").unwrap();
+        let found = next_match(&t, &mut regex, None, true).unwrap();
+        assert_eq!(*found.start(), GridPoint::new(Line(1), Column(5)));
+        let before = anchor(&t, &found).lost();
+        t.resize(GridSize { cols: 6, rows: 2 });
+        let after = follow(&t, &mut regex, &found, &before, 0, SCROLLBACK).unwrap();
+        assert!(after.end().column <= t.last_column());
+        assert!(after.start().line >= t.topmost_line());
+        assert_eq!(
+            t.regex_search_right(&mut regex, *after.start(), *after.end()),
+            Some(after)
+        );
+    }
+
+    #[test]
+    fn the_find_bar_counts_honestly() {
+        assert_eq!(place_text(Some((2, 3)), true), "2 of 3");
+        assert_eq!(place_text(Some((0, 3)), true), "3 matches");
+        assert_eq!(place_text(Some((0, MAX_COUNTED)), true), "1000+ matches");
+        assert_eq!(place_text(Some((7, MAX_COUNTED)), true), "7 of 1000+");
+        assert_eq!(place_text(None, true), "No matches");
+        assert_eq!(place_text(None, false), "");
     }
 
     #[test]

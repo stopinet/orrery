@@ -134,6 +134,12 @@ async fn run(
     let (Some(mut stdin), Some(mut stdout)) = (process.stdin(), process.stdout()) else {
         return Some("The shell opened without a terminal".into());
     };
+    // An attached terminal drew its screen (a prompt, a program) before
+    // anyone listened: Ctrl+L has shells and full-screen programs draw it
+    // again, without running anything.
+    if req.attach {
+        let _ = stdin.write_all(b"\x0c").await;
+    }
     let mut size = process.terminal_size();
     let status = process.take_status();
     if let Some(size) = size.as_mut() {

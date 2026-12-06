@@ -3,8 +3,10 @@
 //! none (distroless).
 //!
 //! The container shares the target container's processes, so `ps` shows the
-//! application. Ephemeral containers cannot be removed: it stays in the pod,
-//! stopped once its shell exits, until the pod is replaced.
+//! application. Closing its view leaves the shell running, to attach to
+//! again (`PodInfo::attachable`); typing `exit` ends it. Ephemeral
+//! containers cannot be removed: it stays in the pod, stopped once its shell
+//! exits, until the pod is replaced.
 
 use std::time::Duration;
 
@@ -53,6 +55,8 @@ pub(crate) async fn start(api: Api<Pod>, req: &DebugRequest) -> Result<String, S
                 // A shell to attach to, whatever the image runs by default
                 // (some debug images run nothing, or a tool).
                 "command": ["sh"],
+                // Its terminal stays open for attaching again: closing the
+                // view does not end a shell on a terminal.
                 "stdin": true,
                 "tty": true,
                 "terminationMessagePolicy": "File",

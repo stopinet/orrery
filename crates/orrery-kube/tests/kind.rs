@@ -1141,7 +1141,7 @@ fn debug_containers_give_a_shell_to_a_pod_without_one() {
     assert!(name.starts_with("debugger-"), "{name}");
     let (shell, mut events) = m.attach_debug(&dns.key, &name, 100, 30);
     let mut out = String::new();
-    shell.write(b"\n".to_vec());
+    // The prompt shows on attaching, though the shell printed it before.
     shell_until(&mut events, &mut out, "the prompt", |o, _| o.contains("# "));
     // It sees the target's processes: CoreDNS is process 1.
     shell.write(b"read -r -d '' c < /proc/1/cmdline; echo pid1=$c\n".to_vec());
@@ -1151,6 +1151,56 @@ fn debug_containers_give_a_shell_to_a_pod_without_one() {
     shell.write(b"exit\n".to_vec());
     let end = shell_until(&mut events, &mut out, "the exit", |_, e| e.is_some());
     assert_eq!(end, Some(None));
+
+    // Closing the terminal leaves the shell running: the pod lists the
+    // container as one to attach to again, and attaching redraws the prompt.
+    let name = m
+        .start_debug(&dns.key, "coredns", "docker.io/library/web:1.2")
+        .blocking_recv()
+        .unwrap()
+        .expect("another debug container");
+    let (shell, mut events) = m.attach_debug(&dns.key, &name, 100, 30);
+    let mut out = String::new();
+    shell_until(&mut events, &mut out, "the prompt", |o, _| o.contains("# "));
+    shell.write(b"echo first=$((40+2))\n".to_vec());
+    shell_until(&mut events, &mut out, "the first command", |o, _| {
+        o.contains("first=42")
+    });
+    drop(shell);
+    drop(events);
+    let attachable = |name: &str| {
+        store.get(&dns.key).is_some_and(|o| {
+            o.pod()
+                .is_some_and(|p| p.attachable.iter().any(|n| n == name))
+        })
+    };
+    wait_for(
+        "the container to be attachable",
+        Duration::from_secs(30),
+        || attachable(&name),
+    );
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(attachable(&name), "closing the view ended the shell");
+    let (shell, mut events) = m.attach_debug(&dns.key, &name, 100, 30);
+    let mut out = String::new();
+    shell_until(&mut events, &mut out, "the prompt again", |o, _| {
+        o.contains("# ")
+    });
+    shell.write(b"echo again=$((40+3))\n".to_vec());
+    shell_until(
+        &mut events,
+        &mut out,
+        "a command after reattaching",
+        |o, _| o.contains("again=43"),
+    );
+    shell.write(b"exit\n".to_vec());
+    let end = shell_until(&mut events, &mut out, "the exit", |_, e| e.is_some());
+    assert_eq!(end, Some(None));
+    wait_for(
+        "the exited shell to leave the list",
+        Duration::from_secs(30),
+        || !attachable(&name),
+    );
 }
 
 #[test]

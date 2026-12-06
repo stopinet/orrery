@@ -239,8 +239,9 @@ view across clusters.
   shell (distroless): it runs `sh` from an image you pick (`busybox:1.37` by
   default), sees the chosen container's processes (`ps` shows the application),
   and opens in the tab once it runs; a failed pull or start is said in the tab.
-  Ephemeral containers cannot be removed, so it stays in the pod, stopped once
-  its shell exits, until the pod is replaced. It is a change: production needs
+  Closing the view leaves its shell running, and *Reattach* opens it again
+  (`exit` ends it). Ephemeral containers cannot be removed, so it stays in the
+  pod, stopped once its shell exits, until the pod is replaced. It is a change: production needs
   *Allow changes…*, and the account must be allowed to `patch
   pods/ephemeralcontainers` and `create pods/attach`.
 - **Port forwarding**: the pod's *Ports* card lists the TCP ports its containers
@@ -258,7 +259,9 @@ view across clusters.
   cluster's current credentials, so a forward keeps working after a reconnect or
   sign-in. *Restore at start* (on the Connections page's Port forwards card)
   remembers the forwards you start, with their local ports, and starts them again
-  the next time Orrery opens, as each cluster connects (for up to two minutes). It
+  the next time Orrery opens, as each cluster connects (for up to two minutes);
+  one that cannot come back (the port is taken, the cluster stays offline) is
+  listed on the card with the reason. It
   is kept in `forwards.json` in Orrery's configuration folder
   (`~/.config/orrery`, `~/Library/Application Support/Orrery`, `%APPDATA%\Orrery`,
   or `ORRERY_CONFIG_DIR`): contexts, names and port numbers, nothing secret.
@@ -499,7 +502,7 @@ terminal palette, what the screen is drawn from (runs, backgrounds, the cursor,
 wide characters, scrollback), how a shell's end is explained, mouse reports per
 mode and encoding, finding through the scrollback (stepping, the count, a match
 moved by output found again, highlights), debug container names and when one runs
-or why it failed, which ports can be forwarded and which containers serve, the
+or why it failed, which debug containers can be attached to again, which ports can be forwarded and which containers serve, the
 pod a Service's connection goes to, local port input, and saved forwards (the
 file, the configuration folder per platform).
 
@@ -514,7 +517,9 @@ and a shell and port-forwards: what is typed runs at the size asked for and foll
 a resize, the exit code, a production shell refused, a forward answered through
 CoreDNS, a taken local port, the pod's port number used when free, a refused port
 reported, and the listener closed on stop; a debug container in CoreDNS (which
-has no shell) seeing its process, refused in production and with a bad image; and
+has no shell) seeing its process, refused in production and with a bad image,
+and its shell still running after the view is closed, attached to again and
+ended with `exit`; and
 forwards to Services through a ready pod, with a missing port reported):
 
 ```bash

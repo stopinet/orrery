@@ -1030,6 +1030,7 @@ mod tests {
                 limits: Resources::default(),
                 deleting: false,
                 oom_killed: false,
+                attachable: Vec::new(),
                 refs: Default::default(),
             }),
         }
