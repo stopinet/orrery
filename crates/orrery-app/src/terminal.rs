@@ -443,6 +443,10 @@ impl TerminalView {
                 .absolute()
                 .top(px(6.))
                 .right(px(14.))
+                // In a narrow pane the query box gives way first, and what
+                // still does not fit is cut (Esc closes the bar).
+                .max_w(relative(0.9))
+                .overflow_hidden()
                 .gap(px(6.))
                 .p(px(6.))
                 .rounded(px(6.))
@@ -457,7 +461,13 @@ impl TerminalView {
                         cx.stop_propagation();
                     }
                 }))
-                .child(div().w(px(220.)).child(Input::new(&search.input).small()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(60.))
+                        .w(px(220.))
+                        .child(Input::new(&search.input).small()),
+                )
                 .child(
                     div()
                         .min_w(px(64.))

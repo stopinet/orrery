@@ -93,7 +93,8 @@ impl OrreryApp {
             }
             Page::Detail(key) => {
                 let key = key.clone();
-                cx.new(|cx| DetailPage::new(key, state, window, cx)).into()
+                cx.new(|cx| DetailPage::new(key, id, state, window, cx))
+                    .into()
             }
         };
         self.pages.insert(id, (page, view.clone()));
@@ -179,6 +180,49 @@ impl FrameStats {
 }
 
 impl OrreryApp {
+    /// While the divider is dragged: the first pane's share follows the
+    /// pointer until the button is let go. Listened to on the window, so
+    /// what is under the pointer (a bar that takes presses, a popover) does
+    /// not stop it.
+    fn drag_listener(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity().downgrade();
+        let up = this.clone();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let this = this.clone();
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let left = px(SIDEBAR_WIDTH);
+                    let width = window.viewport_size().width - left;
+                    let _ = this.update(cx, |this, cx| {
+                        if e.pressed_button != Some(MouseButton::Left) {
+                            this.resizing = false;
+                        } else if width > px(0.) {
+                            // The divider's middle under the pointer.
+                            let share = (e.position.x - px(DIVIDER / 2.) - left) / width;
+                            this.ratio = crate::nav::pane_share(share, this.ratio);
+                        }
+                        cx.notify();
+                    });
+                });
+                let up = up.clone();
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
+                        let _ = up.update(cx, |this, cx| {
+                            this.resizing = false;
+                            cx.notify();
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+    }
+
     /// The page, or the panes side by side with headers and a divider.
     fn render_panes(&mut self, views: Vec<AnyView>, cx: &mut Context<Self>) -> AnyElement {
         let active = self.state.read(cx).panes.active();
@@ -315,45 +359,30 @@ impl Render for OrreryApp {
             .on_action(
                 cx.listener(|this, _: &OpenPalette, window, cx| this.toggle_palette(window, cx)),
             )
+            // Focus moves only when something changed: a key that does
+            // nothing leaves it where it was (in a filter box, say).
             .on_action(cx.listener(|this, _: &SplitPane, window, cx| {
-                this.state.update(cx, |s, cx| s.split(cx));
-                window.focus(&this.focus, cx);
+                if this.state.update(cx, |s, cx| s.split(cx)) {
+                    window.focus(&this.focus, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &FocusOtherPane, window, cx| {
-                this.state.update(cx, |s, cx| {
-                    if let Some(other) = s.panes.other() {
+                let moved = this.state.update(cx, |s, cx| {
+                    let other = s.panes.other();
+                    if let Some(other) = other {
                         s.activate_pane(other, cx);
                     }
+                    other.is_some()
                 });
-                // Out of the pane left (a shell keeps keys otherwise).
-                window.focus(&this.focus, cx);
+                // Out of the pane left: its focused field keeps the keys
+                // otherwise.
+                if moved {
+                    window.focus(&this.focus, cx);
+                }
             }))
-            // Dragging the divider: the first pane's share follows the
-            // pointer until the button is let go, wherever it is.
             .when(self.resizing, |d| {
                 d.cursor(CursorStyle::ResizeLeftRight)
-                    .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
-                        if e.pressed_button != Some(MouseButton::Left) {
-                            this.resizing = false;
-                            cx.notify();
-                            return;
-                        }
-                        // The divider's middle under the pointer.
-                        let left = px(SIDEBAR_WIDTH);
-                        let width = window.viewport_size().width - left;
-                        if width > px(0.) {
-                            let share = (e.position.x - px(DIVIDER / 2.) - left) / width;
-                            this.ratio = crate::nav::pane_share(share, this.ratio);
-                            cx.notify();
-                        }
-                    }))
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.resizing = false;
-                            cx.notify();
-                        }),
-                    )
+                    .child(self.drag_listener(cx))
             })
             .size_full()
             .bg(c(WINDOW))

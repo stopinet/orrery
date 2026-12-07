@@ -33,12 +33,12 @@ pub struct DetailMemory {
     used: u64,
 }
 
-/// `DetailMemory` per object, keeping at most `limit`: adding one more drops
+/// `DetailMemory` per pane and object, keeping at most `limit`: adding one more drops
 /// the least recently changed half.
 struct Memories {
     limit: usize,
     clock: u64,
-    map: HashMap<ObjectKey, DetailMemory>,
+    map: HashMap<(u64, ObjectKey), DetailMemory>,
 }
 
 impl Memories {
@@ -51,13 +51,26 @@ impl Memories {
         }
     }
 
-    fn get(&self, key: &ObjectKey) -> DetailMemory {
-        self.map.get(key).cloned().unwrap_or_default()
+    /// How pane `pane` left `key`; in a pane that has not shown it, how it
+    /// was last left in any (a split shows the page as it was).
+    fn get(&self, pane: u64, key: &ObjectKey) -> DetailMemory {
+        self.map
+            .get(&(pane, key.clone()))
+            .or_else(|| {
+                self.map
+                    .iter()
+                    .filter(|((_, k), _)| k == key)
+                    .max_by_key(|(_, m)| m.used)
+                    .map(|(_, m)| m)
+            })
+            .cloned()
+            .unwrap_or_default()
     }
 
-    fn update(&mut self, key: &ObjectKey, f: impl FnOnce(&mut DetailMemory)) {
+    fn update(&mut self, pane: u64, key: &ObjectKey, f: impl FnOnce(&mut DetailMemory)) {
         self.clock += 1;
-        if !self.map.contains_key(key) && self.map.len() >= self.limit {
+        let key = (pane, key.clone());
+        if !self.map.contains_key(&key) && self.map.len() >= self.limit {
             let mut used: Vec<u64> = self.map.values().map(|m| m.used).collect();
             used.sort_unstable();
             // `limit > 0`, so the map is not empty here.
@@ -65,18 +78,18 @@ impl Memories {
             let cutoff = used[(used.len() - 1) / 2];
             self.map.retain(|_, m| m.used > cutoff);
         }
-        let m = self.map.entry(key.clone()).or_default();
+        let m = self.map.entry(key).or_default();
         m.used = self.clock;
         f(m);
     }
 }
 
-/// Ticks whenever the store changes (coalesced to one per frame) or every few
-/// seconds. Pages observe it and rebuild only when their fingerprint changed.
 /// Notified when only the active pane changed: what shows it (the sidebar,
 /// the root view) draws again, while the pages, which do not care, are left.
 pub struct PaneTick;
 
+/// Ticks whenever the store changes (coalesced to one per frame) or every few
+/// seconds. Pages observe it and rebuild only when their fingerprint changed.
 pub struct StoreTick {
     pub rev: u64,
     pub ticks: u64,
@@ -268,25 +281,31 @@ impl AppState {
         self.panes.history()
     }
 
-    /// How the detail page of `key` was left (default when never opened).
-    pub fn detail_memory(&self, key: &ObjectKey) -> DetailMemory {
-        self.memory.borrow().get(key)
+    /// How the detail page of `key` was left in pane `pane` (by id; default
+    /// when never opened).
+    pub fn detail_memory(&self, pane: u64, key: &ObjectKey) -> DetailMemory {
+        self.memory.borrow().get(pane, key)
     }
 
-    pub fn remember_tab(&self, key: &ObjectKey, tab: Tab) {
-        self.remember(key, |m| m.tab = Some(tab));
+    pub fn remember_tab(&self, pane: u64, key: &ObjectKey, tab: Tab) {
+        self.remember(pane, key, |m| m.tab = Some(tab));
     }
 
-    pub fn remember_graph(&self, key: &ObjectKey, view: GraphView) {
-        self.remember(key, |m| {
+    pub fn remember_graph(&self, pane: u64, key: &ObjectKey, view: GraphView) {
+        self.remember(pane, key, |m| {
             if m.graph.as_ref() != Some(&view) {
                 m.graph = Some(view);
             }
         });
     }
 
-    fn remember(&self, key: &ObjectKey, f: impl FnOnce(&mut DetailMemory)) {
-        self.memory.borrow_mut().update(key, f);
+    fn remember(&self, pane: u64, key: &ObjectKey, f: impl FnOnce(&mut DetailMemory)) {
+        self.memory.borrow_mut().update(pane, key, f);
+    }
+
+    /// The active pane's id.
+    pub fn active_pane_id(&self) -> u64 {
+        self.panes.id(self.panes.active()).unwrap_or_default()
     }
 
     /// Shows `page` in the active pane.
@@ -314,12 +333,14 @@ impl AppState {
         cx.notify();
     }
 
-    /// Splits the view: the active page again beside it. Only an explicit
-    /// close closes a pane (a shell in it would end).
-    pub fn split(&mut self, cx: &mut Context<Self>) {
-        if self.panes.split(self.page().clone()) {
+    /// Splits the view: the active page again beside it; whether it did.
+    /// Only an explicit close closes a pane (a shell in it would end).
+    pub fn split(&mut self, cx: &mut Context<Self>) -> bool {
+        let split = self.panes.split(self.page().clone());
+        if split {
             cx.notify();
         }
+        split
     }
 
     pub fn close_pane(&mut self, i: usize, cx: &mut Context<Self>) {
@@ -454,19 +475,34 @@ mod tests {
     fn memories_drop_the_least_recently_changed_half_when_full() {
         let mut m = Memories::new(4);
         for n in 0..4 {
-            m.update(&key(n), |d| d.tab = Some(Tab::Yaml));
+            m.update(0, &key(n), |d| d.tab = Some(Tab::Yaml));
         }
         // Touching p0 makes it the most recent; updating a known key never trims.
-        m.update(&key(0), |d| d.tab = Some(Tab::Graph));
+        m.update(0, &key(0), |d| d.tab = Some(Tab::Graph));
         assert_eq!(m.map.len(), 4);
         // A fifth object drops the least recently changed half: p1 and p2.
-        m.update(&key(4), |d| d.tab = Some(Tab::Logs));
+        m.update(0, &key(4), |d| d.tab = Some(Tab::Logs));
         assert_eq!(m.map.len(), 3);
-        assert_eq!(m.get(&key(0)).tab, Some(Tab::Graph));
-        assert_eq!(m.get(&key(3)).tab, Some(Tab::Yaml));
-        assert_eq!(m.get(&key(4)).tab, Some(Tab::Logs));
-        assert_eq!(m.get(&key(1)).tab, None);
-        assert_eq!(m.get(&key(2)).tab, None);
+        assert_eq!(m.get(0, &key(0)).tab, Some(Tab::Graph));
+        assert_eq!(m.get(0, &key(3)).tab, Some(Tab::Yaml));
+        assert_eq!(m.get(0, &key(4)).tab, Some(Tab::Logs));
+        assert_eq!(m.get(0, &key(1)).tab, None);
+        assert_eq!(m.get(0, &key(2)).tab, None);
+    }
+
+    #[test]
+    fn each_pane_remembers_its_own_tab() {
+        let mut m = Memories::new(8);
+        m.update(0, &key(0), |d| d.tab = Some(Tab::Logs));
+        // A pane that has not shown it yet takes how it was last left.
+        assert_eq!(m.get(1, &key(0)).tab, Some(Tab::Logs));
+        m.update(1, &key(0), |d| d.tab = Some(Tab::Shell));
+        // Each pane its own, though both show the object.
+        assert_eq!(m.get(0, &key(0)).tab, Some(Tab::Logs));
+        assert_eq!(m.get(1, &key(0)).tab, Some(Tab::Shell));
+        // A third pane: the latest.
+        assert_eq!(m.get(2, &key(0)).tab, Some(Tab::Shell));
+        assert_eq!(m.get(2, &key(1)).tab, None);
     }
 
     #[test]

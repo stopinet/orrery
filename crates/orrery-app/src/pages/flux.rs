@@ -95,7 +95,7 @@ impl FluxPage {
     fn open(&self, key: ObjectKey, tab: Option<Tab>, cx: &mut Context<Self>) {
         self.state.update(cx, |s, cx| {
             if let Some(tab) = tab {
-                s.remember_tab(&key, tab);
+                s.remember_tab(s.active_pane_id(), &key, tab);
             }
             s.navigate(Page::Detail(key), cx);
         });

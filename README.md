@@ -271,16 +271,18 @@ view across clusters.
   poll counts with its last reading, so the line does not dip); pod status by namespace (by cluster or
   combined); a "Needs attention" list ranked by severity.
 - **Split view**: Ctrl+\\ (⌘\\ on macOS), or *Split view* in the palette, shows
-  the page twice side by side, each pane with its own history and state: logs
-  beside a pod's shell, a list beside the object opened from it, or the same
-  Deployment in two clusters. Ctrl+Enter (⌘↵) in the palette opens a result in
-  the other pane (splitting first when needed). The pane you last clicked in is
-  the active one, marked in its header: the sidebar, the palette, back and
-  forward and the window title follow it, and F6 switches to the other. Drag
-  the divider to share the width differently; a narrow pane wraps its tabs and
-  gives a pod's logs the whole width. ✕ in a pane's header (or *Close this pane*
-  in the palette) closes it, ending a shell open in it; a key alone never does. The cluster scope
-  is shared by both panes.
+  the page twice side by side, each pane with its own history and state (an
+  object's tab is remembered per pane): logs beside a pod's shell, a list beside
+  the object opened from it, or the same Deployment in two clusters. Ctrl+Enter
+  (⌘↵) in the palette opens a page in the other pane (splitting first when
+  needed). The pane you last clicked in is the active one, marked in its header:
+  the sidebar, the palette, back and forward and the window title follow it, and
+  F6 switches to the other. In a pod's shell F6 (and Ctrl+\\ on Linux and
+  Windows) belongs to the shell: click outside it, or use *Switch to the other
+  pane* in the palette. Drag the divider to share the width differently; a narrow
+  pane wraps its tabs and gives a pod's logs the whole width. ✕ in a pane's
+  header (or *Close this pane* in the palette) closes it, ending a shell open in
+  it; a key alone never does. The cluster scope is shared by both panes.
 - **Command palette** (Ctrl+K / ⌘K): fuzzy search over resources in every connected
   cluster plus commands; clusters that could not be searched are listed with the reason.
   Whichever group has the better best match is listed first, so Enter opens it:

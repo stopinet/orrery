@@ -93,6 +93,8 @@ enum Reveal {
 
 pub struct GraphPanel {
     key: ObjectKey,
+    /// The pane it is in (by id), for remembering its view.
+    pane: u64,
     state: Entity<AppState>,
     view: GraphView,
     /// Mouse position and pan when a drag started.
@@ -137,12 +139,17 @@ impl GraphPanel {
         }
     }
 
-    pub fn new(key: ObjectKey, state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+    pub fn new(key: ObjectKey, pane: u64, state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let tick = state.read(cx).tick.clone();
         let subs = vec![cx.observe(&tick, |_, _: Entity<StoreTick>, cx| cx.notify())];
-        let view = state.read(cx).detail_memory(&key).graph.unwrap_or_default();
+        let view = state
+            .read(cx)
+            .detail_memory(pane, &key)
+            .graph
+            .unwrap_or_default();
         Self {
             key,
+            pane,
             state,
             view,
             drag: None,
@@ -650,7 +657,7 @@ impl Render for GraphPanel {
         }
         self.state
             .read(cx)
-            .remember_graph(&self.key, self.view.clone());
+            .remember_graph(self.pane, &self.key, self.view.clone());
         let z = self.view.zoom;
         let pan = self.view.pan;
 

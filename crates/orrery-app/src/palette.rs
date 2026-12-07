@@ -431,6 +431,15 @@ impl Palette {
         cx.notify();
     }
 
+    /// Whether entry `ix` opens a page (and so can open beside).
+    fn opens_page(&self, ix: usize) -> bool {
+        match self.entries.get(ix) {
+            Some(Entry::Resource(_)) => true,
+            Some(Entry::Command(cmd)) => matches!(cmd.command, Command::Go(_)),
+            None => false,
+        }
+    }
+
     fn confirm(&mut self, beside: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.open(self.selected, beside, window, cx);
     }
@@ -477,7 +486,9 @@ impl Palette {
                     cmd => state.update(cx, |s, cx| match cmd {
                         Command::Go(page) if beside => s.navigate_beside(page, cx),
                         Command::Go(page) => s.navigate(page, cx),
-                        Command::Split => s.split(cx),
+                        Command::Split => {
+                            s.split(cx);
+                        }
                         Command::ClosePane => s.close_pane(s.panes.active(), cx),
                         Command::OtherPane => {
                             if let Some(other) = s.panes.other() {
@@ -819,16 +830,19 @@ impl Render for Palette {
                                     .child("move"),
                             )
                             .child(h_flex().gap(px(4.)).child(kbd("↵")).child("open"))
-                            .child(
-                                h_flex()
-                                    .gap(px(4.))
-                                    .child(kbd(if cfg!(target_os = "macos") {
-                                        "⌘↵"
-                                    } else {
-                                        "Ctrl+↵"
-                                    }))
-                                    .child("open beside"),
-                            )
+                            // Only for what opens a page.
+                            .when(self.opens_page(self.selected), |d| {
+                                d.child(
+                                    h_flex()
+                                        .gap(px(4.))
+                                        .child(kbd(if cfg!(target_os = "macos") {
+                                            "⌘↵"
+                                        } else {
+                                            "Ctrl+↵"
+                                        }))
+                                        .child("open beside"),
+                                )
+                            })
                             .child(div().flex_1())
                             .child(h_flex().gap(px(4.)).child(kbd("esc")).child("close")),
                     ),

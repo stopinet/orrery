@@ -57,6 +57,8 @@ const LOGS_SIDE_FROM: f32 = 900.;
 
 pub struct DetailPage {
     key: ObjectKey,
+    /// The pane it is in (by id): each pane remembers its own tab.
+    pane: u64,
     /// The page's width, as last drawn.
     width: std::rc::Rc<std::cell::Cell<f32>>,
     state: Entity<AppState>,
@@ -80,6 +82,7 @@ pub struct DetailPage {
 impl DetailPage {
     pub fn new(
         key: ObjectKey,
+        pane: u64,
         state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -101,6 +104,7 @@ impl DetailPage {
         let is_pod = key.kind == Kind::Pod;
         let mut this = Self {
             key,
+            pane,
             // Wide until measured: a full window shows the summary beside
             // the logs from the first frame.
             width: std::rc::Rc::new(std::cell::Cell::new(LOGS_SIDE_FROM)),
@@ -122,7 +126,7 @@ impl DetailPage {
         let ticks = this.state.read(cx).tick.read(cx).ticks;
         this.maybe_touch(ticks, cx);
         // Reopen on the tab the page was left on (Back / Forward).
-        let remembered = this.state.read(cx).detail_memory(&this.key).tab;
+        let remembered = this.state.read(cx).detail_memory(this.pane, &this.key).tab;
         match remembered {
             Some(tab) if tab != this.tab => this.set_tab(tab, window, cx),
             _ if is_pod => this.ensure_logs(window, cx),
@@ -213,7 +217,7 @@ impl DetailPage {
 
     fn set_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.tab = tab;
-        self.state.read(cx).remember_tab(&self.key, tab);
+        self.state.read(cx).remember_tab(self.pane, &self.key, tab);
         match tab {
             Tab::Logs => self.ensure_logs(window, cx),
             Tab::Shell => {
@@ -225,7 +229,8 @@ impl DetailPage {
             Tab::Graph => {
                 if self.graph.is_none() {
                     let (key, state) = (self.key.clone(), self.state.clone());
-                    self.graph = Some(cx.new(|cx| GraphPanel::new(key, state, cx)));
+                    let pane = self.pane;
+                    self.graph = Some(cx.new(|cx| GraphPanel::new(key, pane, state, cx)));
                 }
                 self.touch(cx);
             }
@@ -1695,6 +1700,7 @@ impl Render for DetailPage {
             // A narrow page (a pane) puts the tabs on two rows.
             .flex_wrap()
             .gap_x(px(22.))
+            .gap_y(px(4.))
             .border_b_1()
             .border_color(c(BORDER_SOFT));
         let mut tab_list = vec![(Tab::Summary, "Summary")];
@@ -1743,6 +1749,8 @@ impl Render for DetailPage {
             );
         }
 
+        let side_by_side =
+            !self.state.read(cx).panes.is_split() || self.width.get() >= LOGS_SIDE_FROM;
         let body: AnyElement = match self.tab {
             Tab::Summary => v_flex()
                 .id("summary-scroll")
@@ -1758,8 +1766,9 @@ impl Render for DetailPage {
                 .size_full()
                 .items_stretch()
                 .gap(px(14.))
-                // A narrow page (a pane) gives the logs all of it.
-                .when(self.width.get() >= LOGS_SIDE_FROM, |row| {
+                // A narrow pane gives the logs all of it (a window is never
+                // too narrow for the summary beside them).
+                .when(side_by_side, |row| {
                     row.child(
                         div()
                             .id("logs-side")
@@ -1800,7 +1809,7 @@ impl Render for DetailPage {
         let cluster = self.key.cluster.clone();
         v_flex()
             .relative()
-            .child(width_probe(self.width.clone()))
+            .child(width_probe(self.width.clone(), cx.entity_id()))
             .size_full()
             .px(px(28.))
             .pt(px(22.))
