@@ -465,10 +465,11 @@ impl DetailPage {
             .cursor_pointer()
             .hover(|s| s.text_color(c(0xB2C8E3)))
             .child(format!("{} {}", kind.kind_name(), name))
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 let key = key.clone();
+                let beside = e.modifiers().secondary(cx);
                 this.state
-                    .update(cx, |s, cx| s.navigate(Page::Detail(key), cx));
+                    .update(cx, |s, cx| s.open(Page::Detail(key), beside, cx));
             }))
             .into_any_element()
     }
@@ -487,10 +488,11 @@ impl DetailPage {
             .cursor_pointer()
             .hover(|s| s.text_color(c(0xB2C8E3)))
             .child(label)
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 let key = key.clone();
+                let beside = e.modifiers().secondary(cx);
                 this.state
-                    .update(cx, |s, cx| s.navigate(Page::Detail(key), cx));
+                    .update(cx, |s, cx| s.open(Page::Detail(key), beside, cx));
             }))
             .into_any_element()
     }
@@ -1833,9 +1835,10 @@ impl Render for DetailPage {
                             .text_color(c(LINK))
                             .cursor_pointer()
                             .child(kind.title())
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                                let beside = e.modifiers().secondary(cx);
                                 this.state
-                                    .update(cx, |s, cx| s.navigate(Page::Resources(kind), cx));
+                                    .update(cx, |s, cx| s.open(Page::Resources(kind), beside, cx));
                             })),
                     ),
             )

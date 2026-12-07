@@ -83,12 +83,12 @@ impl OrreryApp {
         let state = self.state.clone();
         let view: AnyView = match &page {
             Page::Clusters => cx.new(|cx| HubPage::new(state, cx)).into(),
-            Page::Health => cx.new(|cx| HealthPage::new(state, cx)).into(),
-            Page::Flux => cx.new(|cx| FluxPage::new(state, cx)).into(),
+            Page::Health => cx.new(|cx| HealthPage::new(id, state, cx)).into(),
+            Page::Flux => cx.new(|cx| FluxPage::new(id, state, cx)).into(),
             Page::Connections => cx.new(|cx| ConnectionsPage::new(state, cx)).into(),
             Page::Resources(kind) => {
                 let kind = *kind;
-                cx.new(|cx| ResourcesPage::new(kind, state, window, cx))
+                cx.new(|cx| ResourcesPage::new(kind, id, state, window, cx))
                     .into()
             }
             Page::Detail(key) => {

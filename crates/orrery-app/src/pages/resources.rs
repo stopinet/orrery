@@ -233,6 +233,8 @@ type QueryKey = (
 
 pub struct ResourcesPage {
     kind: Kind,
+    /// The pane it is in (by id): its clusters are that pane's.
+    pane: u64,
     state: Entity<AppState>,
     store: Arc<Store>,
     table: Entity<TableState<ResourceTable>>,
@@ -256,6 +258,7 @@ pub struct ResourcesPage {
 impl ResourcesPage {
     pub fn new(
         kind: Kind,
+        pane: u64,
         state: Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -286,19 +289,24 @@ impl ResourcesPage {
                     this.refresh(true, cx);
                 }
             }),
-            cx.subscribe(&table, |this: &mut Self, table, ev: &TableEvent, cx| {
-                let row = match ev {
-                    TableEvent::SelectRow(ix) | TableEvent::DoubleClickedRow(ix) => Some(*ix),
-                    _ => None,
-                };
-                if let Some(ix) = row {
-                    let key = table.read(cx).delegate().row(ix).map(|o| o.key.clone());
-                    if let Some(key) = key {
-                        this.state
-                            .update(cx, |s, cx| s.navigate(Page::Detail(key), cx));
+            cx.subscribe_in(
+                &table,
+                window,
+                |this: &mut Self, table, ev: &TableEvent, window, cx| {
+                    let row = match ev {
+                        TableEvent::SelectRow(ix) | TableEvent::DoubleClickedRow(ix) => Some(*ix),
+                        _ => None,
+                    };
+                    if let Some(ix) = row {
+                        let key = table.read(cx).delegate().row(ix).map(|o| o.key.clone());
+                        if let Some(key) = key {
+                            let beside = window.modifiers().secondary(cx);
+                            this.state
+                                .update(cx, |s, cx| s.open(Page::Detail(key), beside, cx));
+                        }
                     }
-                }
-            }),
+                },
+            ),
             cx.observe(&table, |this: &mut Self, table, cx| {
                 if table.read(cx).delegate().sort_changed {
                     table.update(cx, |t, _| t.delegate_mut().sort_changed = false);
@@ -308,6 +316,7 @@ impl ResourcesPage {
         ];
         let mut this = Self {
             kind,
+            pane,
             state,
             store,
             table,
@@ -337,7 +346,9 @@ impl ResourcesPage {
     fn touch(&self, cx: &App) {
         // Metrics are polled while pods or nodes are visible (the watch on
         // them is what keeps the poller awake).
-        self.state.read(cx).watch(self.kind.page_kinds());
+        self.state
+            .read(cx)
+            .watch_in(self.pane, self.kind.page_kinds());
     }
 
     /// Fingerprint over every kind the page shows.
@@ -367,7 +378,7 @@ impl ResourcesPage {
     /// Re-runs the query when the store, scope or filters changed.
     fn refresh(&mut self, force: bool, cx: &mut Context<Self>) {
         self.sync_columns(cx);
-        let scope = self.state.read(cx).scope();
+        let scope = self.state.read(cx).scope_in(self.pane);
         let fp = self.fingerprint(&scope);
         let text = self.filter.read(cx).value().to_string();
         let sort = self.table.read(cx).delegate().sort;
@@ -433,7 +444,7 @@ impl ResourcesPage {
         };
         let now = orrery_core::time::now_unix();
         let objects = list_page(&self.store, &scope, self.kind);
-        let unserved = !self.state.read(cx).kind_served(self.kind);
+        let unserved = !self.state.read(cx).kind_served_in(self.pane, self.kind);
         let view = run_query(
             objects,
             &query,
@@ -464,7 +475,7 @@ impl ResourcesPage {
         let (scope, all) = {
             let s = self.state.read(cx);
             (
-                s.scope(),
+                s.scope_in(self.pane),
                 s.clusters
                     .iter()
                     .map(|c| (c.id.clone(), c.state))
@@ -509,7 +520,9 @@ impl ResourcesPage {
                             .hover(|s| s.text_color(c(TEXT)))
                             .child("×")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.state.update(cx, |s, cx| s.toggle_cluster(&remove, cx));
+                                let pane = this.pane;
+                                this.state
+                                    .update(cx, |s, cx| s.toggle_cluster_in(pane, &remove, cx));
                             })),
                     ),
             );
@@ -521,6 +534,7 @@ impl ResourcesPage {
             .collect();
         if !unselected.is_empty() {
             let state = self.state.clone();
+            let pane = self.pane;
             row = row.child(
                 Popover::new("scope-add")
                     .trigger(
@@ -550,7 +564,7 @@ impl ResourcesPage {
                             .clusters
                             .iter()
                             .map(|c| c.id.clone())
-                            .filter(|c| !s.selected.contains(c))
+                            .filter(|c| !s.selected_in(pane).contains(c))
                         {
                             let st = state.clone();
                             let add = id.clone();
@@ -566,7 +580,7 @@ impl ResourcesPage {
                                     .child(cluster_dot(&id, 8.))
                                     .child(mono().text_size(px(12.5)).child(id.to_string()))
                                     .on_click(move |_, _, cx| {
-                                        st.update(cx, |s, cx| s.toggle_cluster(&add, cx))
+                                        st.update(cx, |s, cx| s.toggle_cluster_in(pane, &add, cx))
                                     }),
                             );
                         }
@@ -750,9 +764,10 @@ impl ResourcesPage {
                     })
                     .text_color(c(if on { TEXT } else { MUTED }))
                     .when(!on, |d| d.hover(|s| s.text_color(c(TEXT))))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                        let beside = e.modifiers().secondary(cx);
                         this.state
-                            .update(cx, |s, cx| s.navigate(Page::Resources(k), cx));
+                            .update(cx, |s, cx| s.open(Page::Resources(k), beside, cx));
                     }))
                     .child(k.title()),
             );
@@ -763,13 +778,13 @@ impl ResourcesPage {
     fn render_footer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let (scope, unavailable, not_serving, usable) = {
             let s = self.state.read(cx);
-            let scope = s.scope();
+            let scope = s.scope_in(self.pane);
             let unavailable = s.manager.unavailable(&scope);
             (
                 scope,
                 unavailable,
-                s.not_serving(self.kind),
-                s.usable_scope(),
+                s.not_serving_in(self.pane, self.kind),
+                s.usable_scope_in(self.pane),
             )
         };
         let view = &self.table.read(cx).delegate().view;
@@ -873,7 +888,7 @@ impl ResourcesPage {
 
 impl Render for ResourcesPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let n = self.state.read(cx).scope().len();
+        let n = self.state.read(cx).scope_in(self.pane).len();
         let title = format!(
             "{} across {} {}",
             self.kind.title(),

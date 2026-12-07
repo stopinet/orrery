@@ -21,6 +21,8 @@ use crate::widgets::*;
 
 pub struct HealthPage {
     state: Entity<AppState>,
+    /// The pane it is in (by id): its clusters are that pane's.
+    pane: u64,
     report: HealthReport,
     by_namespace: bool,
     fingerprint: u64,
@@ -31,7 +33,7 @@ pub struct HealthPage {
 const KINDS: [Kind; 3] = [Kind::Pod, Kind::Node, Kind::Event];
 
 impl HealthPage {
-    pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+    pub fn new(pane: u64, state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let tick = state.read(cx).tick.clone();
         let subs = vec![
             cx.observe(&state, |this: &mut Self, _, cx| {
@@ -47,6 +49,7 @@ impl HealthPage {
         ];
         let mut this = Self {
             state,
+            pane,
             report: HealthReport::default(),
             by_namespace: false,
             fingerprint: 0,
@@ -63,12 +66,12 @@ impl HealthPage {
     }
 
     fn touch(&self, cx: &App) {
-        self.state.read(cx).watch(&KINDS);
+        self.state.read(cx).watch_in(self.pane, &KINDS);
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let s = self.state.read(cx);
-        let scope = s.scope();
+        let scope = s.scope_in(self.pane);
         let store = s.store.clone();
         let mut fp = store.fingerprint(&scope, Kind::Pod, true);
         for k in [
@@ -276,15 +279,17 @@ impl HealthPage {
                     .text_size(px(13.))
                     .cursor_pointer()
                     .hover(|s| s.bg(c(0x141A22)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                         let ns = ns.clone();
                         let scope_to = scope_to.clone();
+                        let beside = e.modifiers().secondary(cx);
                         this.state.update(cx, |s, cx| {
+                            // Open first: the scope is the destination pane's.
+                            s.pending_namespace = Some(ns);
+                            s.open(Page::Resources(Kind::Pod), beside, cx);
                             if let Some(c) = &scope_to {
                                 s.select_only(c, cx);
                             }
-                            s.pending_namespace = Some(ns);
-                            s.navigate(Page::Resources(Kind::Pod), cx);
                         });
                     }))
                     .child(
@@ -353,10 +358,11 @@ impl HealthPage {
             .when(target.is_some(), |d| {
                 d.cursor_pointer().hover(|s| s.bg(c(0x161C24)))
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 if let Some(key) = target.clone() {
+                    let beside = e.modifiers().secondary(cx);
                     this.state
-                        .update(cx, |s, cx| s.navigate(Page::Detail(key), cx));
+                        .update(cx, |s, cx| s.open(Page::Detail(key), beside, cx));
                 }
             }))
             .child(
@@ -475,7 +481,7 @@ impl Render for HealthPage {
         let (scope, states) = {
             let s = self.state.read(cx);
             (
-                s.scope(),
+                s.scope_in(self.pane),
                 s.clusters
                     .iter()
                     .map(|c| (c.id.clone(), c.state))

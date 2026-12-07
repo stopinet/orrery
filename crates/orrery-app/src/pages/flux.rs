@@ -23,6 +23,8 @@ type RowsKey = (Vec<ClusterId>, Vec<u64>);
 
 pub struct FluxPage {
     state: Entity<AppState>,
+    /// The pane it is in (by id): its clusters are that pane's.
+    pane: u64,
     /// Only rows that need attention.
     only_problems: bool,
     /// Rows of the selected clusters, rebuilt at most once a second while the
@@ -36,13 +38,13 @@ pub struct FluxPage {
 }
 
 impl FluxPage {
-    pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
+    pub fn new(pane: u64, state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let tick = state.read(cx).tick.clone();
         let subs = vec![
             cx.observe(&state, |this: &mut Self, state, cx| {
                 // Only when the clusters change (and on the tick below), not
                 // on every notification.
-                if state.read(cx).scope() != this.touched {
+                if state.read(cx).scope_in(this.pane) != this.touched {
                     let ticks = state.read(cx).tick.read(cx).ticks;
                     this.maybe_touch(ticks, true, cx);
                 }
@@ -55,6 +57,7 @@ impl FluxPage {
         ];
         let mut this = Self {
             state,
+            pane,
             only_problems: false,
             rows: Throttled::new(REBUILD_EVERY),
             touched: Vec::new(),
@@ -71,7 +74,7 @@ impl FluxPage {
     /// (their inventories and sources decide the kinds).
     fn maybe_touch(&mut self, ticks: u64, now: bool, cx: &App) {
         let s = self.state.read(cx);
-        let scope = s.scope();
+        let scope = s.scope_in(self.pane);
         let fingerprint = fluxview::KINDS.into_iter().fold(0u64, |acc, k| {
             acc.rotate_left(7) ^ s.store.fingerprint(&scope, k, false)
         });
@@ -84,20 +87,26 @@ impl FluxPage {
     /// Watches the Flux kinds and everything their graphs need.
     fn touch(&mut self, cx: &App) {
         let s = self.state.read(cx);
-        let scope = s.scope();
+        let scope = s.scope_in(self.pane);
         self.touched = scope.clone();
         let mut kinds: Vec<Kind> = fluxview::KINDS.to_vec();
         kinds.extend(orrery_core::graph::flux_watch_kinds(&s.store, &scope));
-        let kinds: Vec<Kind> = kinds.into_iter().filter(|k| s.kind_served(*k)).collect();
-        s.watch(&kinds);
+        let kinds: Vec<Kind> = kinds
+            .into_iter()
+            .filter(|k| s.kind_served_in(self.pane, *k))
+            .collect();
+        s.watch_in(self.pane, &kinds);
     }
 
-    fn open(&self, key: ObjectKey, tab: Option<Tab>, cx: &mut Context<Self>) {
+    /// Opens `key` (on `tab`), beside this pane on a Ctrl/⌘+click.
+    fn open(&self, key: ObjectKey, tab: Option<Tab>, e: &ClickEvent, cx: &mut Context<Self>) {
+        let beside = e.modifiers().secondary(cx);
         self.state.update(cx, |s, cx| {
+            s.open(Page::Detail(key.clone()), beside, cx);
+            // After opening: the tab is remembered for the pane it opened in.
             if let Some(tab) = tab {
                 s.remember_tab(s.active_pane_id(), &key, tab);
             }
-            s.navigate(Page::Detail(key), cx);
         });
     }
 
@@ -149,9 +158,9 @@ impl FluxPage {
                             .cursor_pointer()
                             .hover(|s| s.text_color(c(0xB2C8E3)))
                             .child(text)
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.open(k.clone(), None, cx)),
-                            )
+                            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                                this.open(k.clone(), None, e, cx)
+                            }))
                             .into_any_element()
                     }
                     None => div().child(text).into_any_element(),
@@ -237,7 +246,9 @@ impl FluxPage {
                     .cursor_pointer()
                     .hover(|s| s.text_color(c(0xB2C8E3)))
                     .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| this.open(key.clone(), None, cx))),
+                    .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                        this.open(key.clone(), None, e, cx)
+                    })),
             )
             .child(
                 h_flex()
@@ -271,8 +282,8 @@ impl FluxPage {
                     .cursor_pointer()
                     .hover(|s| s.text_color(c(0xB2C8E3)))
                     .child("Graph")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open(graph_key.clone(), Some(Tab::Graph), cx)
+                    .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                        this.open(graph_key.clone(), Some(Tab::Graph), e, cx)
                     })),
             )
     }
@@ -287,7 +298,7 @@ impl Render for FluxPage {
         let (scope, store, clusters, manager) = {
             let s = self.state.read(cx);
             (
-                s.scope(),
+                s.scope_in(self.pane),
                 s.store.clone(),
                 s.clusters.clone(),
                 s.manager.clone(),

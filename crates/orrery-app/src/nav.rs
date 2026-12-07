@@ -147,6 +147,26 @@ impl Panes {
         }
     }
 
+    /// Panes showing `pages` (as many as fit), `active` the active one;
+    /// `None` without a page.
+    pub fn restore(pages: Vec<Page>, active: usize) -> Option<Self> {
+        let panes: Vec<History> = pages
+            .into_iter()
+            .take(MAX_PANES)
+            .map(History::new)
+            .collect();
+        if panes.is_empty() {
+            return None;
+        }
+        let n = panes.len() as u64;
+        Some(Self {
+            active: active.min(panes.len() - 1),
+            panes,
+            ids: (0..n).collect(),
+            next_id: n,
+        })
+    }
+
     pub fn len(&self) -> usize {
         self.panes.len()
     }
@@ -246,6 +266,21 @@ pub fn pane_share(share: f32, current: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restored_panes_fit_and_get_fresh_ids() {
+        assert!(Panes::restore(Vec::new(), 0).is_none());
+        let mut p = Panes::restore(vec![Page::Health, Page::Flux, Page::Connections], 5).unwrap();
+        assert_eq!(p.len(), MAX_PANES);
+        assert_eq!(p.active(), 1);
+        assert_eq!(p.page(0), Some(&Page::Health));
+        assert_eq!(p.page(1), Some(&Page::Flux));
+        assert_eq!((p.id(0), p.id(1)), (Some(0), Some(1)));
+        // A pane opened later gets an id of its own.
+        assert!(p.close(1));
+        assert!(p.split(Page::Clusters));
+        assert_eq!(p.id(1), Some(2));
+    }
 
     #[test]
     fn panes_split_close_and_keep_their_own_history() {

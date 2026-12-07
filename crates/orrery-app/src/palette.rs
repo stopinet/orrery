@@ -453,12 +453,11 @@ impl Palette {
             Entry::Resource(hit) => {
                 let key = hit.object.key.clone();
                 self.state.update(cx, |s, cx| {
-                    if !s.selected.contains(&key.cluster) {
-                        s.selected.insert(key.cluster.clone());
-                    }
                     if beside {
                         s.navigate_beside(Page::Detail(key), cx)
                     } else {
+                        // The object's cluster joins the pane's selection.
+                        s.include_cluster(&key.cluster);
                         s.navigate(Page::Detail(key), cx)
                     }
                 });

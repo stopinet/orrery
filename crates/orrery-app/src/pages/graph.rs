@@ -388,7 +388,7 @@ impl GraphPanel {
             .when(clickable, |d| {
                 d.cursor_pointer()
                     .hover(|s| s.bg(c(SELECTED_BG)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                         if this.dragged {
                             return;
                         }
@@ -403,8 +403,9 @@ impl GraphPanel {
                             });
                             cx.notify();
                         } else if let Some(key) = key.clone() {
+                            let beside = e.modifiers().secondary(cx);
                             this.state
-                                .update(cx, |s, cx| s.navigate(Page::Detail(key), cx));
+                                .update(cx, |s, cx| s.open(Page::Detail(key), beside, cx));
                         }
                     }))
             })

@@ -469,9 +469,10 @@ impl Sidebar {
                             })
                             .text_color(if on { gpui_kit::white() } else { c(TEXT_SOFT) })
                             .when(!on, |d| d.hover(|s| s.bg(c(0x12171E))))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                                 let page = page.clone();
-                                this.state.update(cx, |s, cx| s.navigate(page, cx));
+                                let beside = e.modifiers().secondary(cx);
+                                this.state.update(cx, |s, cx| s.open(page, beside, cx));
                             }))
                             .child(
                                 div()
@@ -525,9 +526,10 @@ impl Sidebar {
                     })
                     .text_color(if on { gpui_kit::white() } else { c(MUTED) })
                     .when(!on, |d| d.hover(|s| s.bg(c(0x12171E))))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+                        let beside = e.modifiers().secondary(cx);
                         this.state
-                            .update(cx, |s, cx| s.navigate(Page::Connections, cx));
+                            .update(cx, |s, cx| s.open(Page::Connections, beside, cx));
                     }))
                     .child(Icon::new(IconName::Share2).with_size(px(14.)))
                     .child(div().flex_1().child("Connections")),
@@ -569,7 +571,7 @@ fn render_switcher_list(state: &Entity<AppState>, cx: &mut App) -> AnyElement {
     }
     for info in &s.clusters {
         let id = info.id.clone();
-        let checked = s.selected.contains(&id);
+        let checked = s.selected().contains(&id);
         let (fg, _) = state_color(info.state);
         let toggle_state = state.clone();
         let only_state = state.clone();

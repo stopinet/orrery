@@ -10,7 +10,7 @@
 //! The file holds no secrets: contexts, namespaces, names and port numbers,
 //! in `forwards.json` in the platform's configuration folder.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui_kit::*;
@@ -45,7 +45,7 @@ impl Global for SavedForwards {}
 /// Loads what was saved and, when restoring is on, starts it again as
 /// clusters connect.
 pub fn init(state: Entity<AppState>, cx: &mut App) {
-    let path = config_dir().map(|d| d.join("forwards.json"));
+    let path = crate::config::dir().map(|d| d.join("forwards.json"));
     let (restore, forwards) = path
         .as_deref()
         .and_then(|p| std::fs::read_to_string(p).ok())
@@ -201,19 +201,9 @@ fn write(saved: &SavedForwards) {
         return;
     };
     let text = serialize(saved.restore, &saved.forwards);
-    if let Err(e) = write_file(path, &text) {
+    if let Err(e) = crate::config::write_file(path, &text) {
         tracing::warn!(target: "orrery::forward", "could not save the forwards: {e}");
     }
-}
-
-fn write_file(path: &Path, text: &str) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    // Written aside and renamed, so a crash never leaves half a file.
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(&tmp, path)
 }
 
 fn serialize(restore: bool, forwards: &[Saved]) -> String {
@@ -266,30 +256,6 @@ fn parse(text: &str) -> (bool, Vec<Saved>) {
     (restore, forwards)
 }
 
-/// Orrery's configuration folder, or `None` without a home directory.
-/// `ORRERY_CONFIG_DIR` overrides it.
-fn config_dir() -> Option<PathBuf> {
-    config_dir_for(std::env::consts::OS, |k| std::env::var_os(k))
-}
-
-fn config_dir_for(os: &str, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
-    let var = |k: &str| env(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    if let Some(d) = var("ORRERY_CONFIG_DIR") {
-        return Some(d);
-    }
-    match os {
-        "macos" => {
-            var("HOME").map(|h| h.join("Library").join("Application Support").join("Orrery"))
-        }
-        "windows" => var("APPDATA")
-            .or_else(|| var("USERPROFILE").map(|h| h.join("AppData").join("Roaming")))
-            .map(|d| d.join("Orrery")),
-        _ => var("XDG_CONFIG_HOME")
-            .or_else(|| var("HOME").map(|h| h.join(".config")))
-            .map(|d| d.join("orrery")),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,38 +289,5 @@ mod tests {
         assert_eq!(read.len(), 1);
         assert_eq!(&*read[0].target.name, "ok");
         assert_eq!(parse("{nope"), (false, Vec::new()));
-    }
-
-    #[test]
-    fn config_folder_per_platform() {
-        let env = |pairs: &'static [(&'static str, &'static str)]| {
-            move |k: &str| {
-                pairs
-                    .iter()
-                    .find(|(n, _)| *n == k)
-                    .map(|(_, v)| std::ffi::OsString::from(v))
-            }
-        };
-        assert_eq!(
-            config_dir_for("linux", env(&[("HOME", "/h")])),
-            Some(PathBuf::from("/h/.config/orrery"))
-        );
-        assert_eq!(
-            config_dir_for("linux", env(&[("HOME", "/h"), ("XDG_CONFIG_HOME", "/x")])),
-            Some(PathBuf::from("/x/orrery"))
-        );
-        assert_eq!(
-            config_dir_for("macos", env(&[("HOME", "/h")])),
-            Some(PathBuf::from("/h/Library/Application Support/Orrery"))
-        );
-        assert_eq!(
-            config_dir_for("windows", env(&[("APPDATA", "C:\\A")])),
-            Some(PathBuf::from("C:\\A").join("Orrery"))
-        );
-        assert_eq!(
-            config_dir_for("linux", env(&[("HOME", "/h"), ("ORRERY_CONFIG_DIR", "/o")])),
-            Some(PathBuf::from("/o"))
-        );
-        assert_eq!(config_dir_for("linux", env(&[])), None);
     }
 }

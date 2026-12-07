@@ -3,6 +3,8 @@
 mod actions;
 mod app;
 mod assets;
+mod config;
+mod layout;
 mod logfile;
 mod nav;
 mod pace;
@@ -104,6 +106,7 @@ fn main() {
 
             let manager = orrery_kube::ClusterManager::start();
             let state = cx.new(|cx| state::AppState::new(manager, cx));
+            layout::init(state.clone(), cx);
             saved_forwards::init(state.clone(), cx);
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
             let options = WindowOptions {

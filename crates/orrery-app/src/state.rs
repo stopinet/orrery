@@ -15,6 +15,7 @@ use orrery_core::object::ObjectData;
 use orrery_core::{ClusterId, ClusterInfo, Kind, ObjectKey, Store};
 use orrery_kube::ClusterManager;
 
+use crate::layout::{Layout, SavedPane};
 use crate::nav::{History, Page, Panes};
 use crate::pages::detail::Tab;
 use crate::pages::graph::GraphView;
@@ -101,8 +102,9 @@ pub struct AppState {
     pub tick: Entity<StoreTick>,
     pub pane_tick: Entity<PaneTick>,
     pub clusters: Vec<ClusterInfo>,
-    /// Clusters the views are scoped to (the cluster switcher selection).
-    pub selected: BTreeSet<ClusterId>,
+    /// Clusters each pane's views are scoped to (the cluster switcher
+    /// selection), by pane id.
+    scopes: HashMap<u64, BTreeSet<ClusterId>>,
     /// The views side by side, each with its own history.
     pub panes: Panes,
     /// Kubeconfig files the contexts came from.
@@ -124,7 +126,9 @@ pub struct AppState {
 impl AppState {
     pub fn new(manager: Arc<ClusterManager>, cx: &mut Context<Self>) -> Self {
         let clusters = manager.clusters();
-        let selected = clusters.iter().map(|c| c.id.clone()).collect();
+        let selected: BTreeSet<ClusterId> = clusters.iter().map(|c| c.id.clone()).collect();
+        let panes = Panes::new(Page::Clusters);
+        let scopes = HashMap::from([(panes.id(0).unwrap_or_default(), selected)]);
         let store = manager.store();
         let tick = cx.new(|_| StoreTick { rev: 0, ticks: 0 });
         let pane_tick = cx.new(|_| PaneTick);
@@ -135,8 +139,8 @@ impl AppState {
             tick,
             pane_tick,
             clusters,
-            selected,
-            panes: Panes::new(Page::Clusters),
+            scopes,
+            panes,
             flux_failing: HashMap::new(),
             pending_namespace: None,
             started: crate::START
@@ -238,7 +242,7 @@ impl AppState {
         let flux_clusters: Vec<ClusterId> = self
             .clusters
             .iter()
-            .filter(|c| c.flux && self.selected.contains(&c.id))
+            .filter(|c| c.flux && self.selected().contains(&c.id))
             .map(|c| c.id.clone())
             .collect();
         if !flux_clusters.is_empty() {
@@ -329,22 +333,97 @@ impl AppState {
     /// Shows `page` in the other pane, opening one when the view is not
     /// split.
     pub fn navigate_beside(&mut self, page: Page, cx: &mut Context<Self>) {
+        let scope = self.selected().clone();
+        let split = !self.panes.is_split();
         self.panes.open_beside(page);
+        if split {
+            self.scopes.insert(self.active_pane_id(), scope);
+        }
+        self.refresh_flux(cx);
         cx.notify();
+    }
+
+    /// The panes as they are saved for the next start.
+    pub fn layout(&self) -> Layout {
+        let all: BTreeSet<ClusterId> = self.clusters.iter().map(|c| c.id.clone()).collect();
+        let panes = (0..self.panes.len())
+            .filter_map(|i| {
+                let id = self.panes.id(i)?;
+                let scope = self.selected_in(id);
+                Some(SavedPane {
+                    page: self.panes.page(i)?.clone(),
+                    scope: (*scope != all).then(|| scope.iter().cloned().collect()),
+                })
+            })
+            .collect();
+        Layout {
+            panes,
+            active: self.panes.active(),
+        }
+    }
+
+    /// Shows the panes saved at the last run. Contexts that are gone are
+    /// left out of each scope, and an object on one is the cluster hub.
+    pub fn restore_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
+        let all: BTreeSet<ClusterId> = self.clusters.iter().map(|c| c.id.clone()).collect();
+        let pages = layout
+            .panes
+            .iter()
+            .map(|p| match &p.page {
+                Page::Detail(k) if !all.contains(&k.cluster) => Page::Clusters,
+                page => page.clone(),
+            })
+            .collect();
+        let Some(panes) = Panes::restore(pages, layout.active) else {
+            return;
+        };
+        self.scopes = layout
+            .panes
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                let scope = match p.scope {
+                    Some(ids) => ids.into_iter().filter(|c| all.contains(c)).collect(),
+                    None => all.clone(),
+                };
+                Some((panes.id(i)?, scope))
+            })
+            .collect();
+        self.panes = panes;
+        self.refresh_flux(cx);
+        cx.notify();
+    }
+
+    /// Shows `page` in the active pane, or beside it when `beside` (a
+    /// Ctrl/⌘+click).
+    pub fn open(&mut self, page: Page, beside: bool, cx: &mut Context<Self>) {
+        if beside {
+            self.navigate_beside(page, cx);
+        } else {
+            self.navigate(page, cx);
+        }
     }
 
     /// Splits the view: the active page again beside it; whether it did.
     /// Only an explicit close closes a pane (a shell in it would end).
     pub fn split(&mut self, cx: &mut Context<Self>) -> bool {
+        let scope = self.selected().clone();
         let split = self.panes.split(self.page().clone());
         if split {
+            // The new pane starts with the same clusters.
+            self.scopes.insert(self.active_pane_id(), scope);
             cx.notify();
         }
         split
     }
 
     pub fn close_pane(&mut self, i: usize, cx: &mut Context<Self>) {
+        let id = self.panes.id(i);
         if self.panes.close(i) {
+            if let Some(id) = id {
+                self.scopes.remove(&id);
+            }
+            self.refresh_flux(cx);
             cx.notify();
         }
     }
@@ -352,24 +431,59 @@ impl AppState {
     /// Makes pane `i` the one the sidebar, palette and back/forward act on.
     pub fn activate_pane(&mut self, i: usize, cx: &mut Context<Self>) {
         if self.panes.activate(i) {
+            // The sidebar's Flux alert is for the active pane's clusters
+            // (it notifies the pages only when that changed).
+            self.refresh_flux(cx);
             self.pane_tick.update(cx, |_, cx| cx.notify());
         }
     }
 
-    /// Selected clusters in display order (as listed in the kubeconfig).
+    /// The active pane's cluster selection.
+    pub fn selected(&self) -> &BTreeSet<ClusterId> {
+        self.selected_in(self.active_pane_id())
+    }
+
+    /// Pane `pane`'s cluster selection (every cluster for a pane it does not
+    /// know, which does not happen once the pane is open).
+    pub fn selected_in(&self, pane: u64) -> &BTreeSet<ClusterId> {
+        static NONE: BTreeSet<ClusterId> = BTreeSet::new();
+        self.scopes
+            .get(&pane)
+            .or_else(|| self.scopes.values().next())
+            .unwrap_or(&NONE)
+    }
+
+    fn selected_mut(&mut self) -> &mut BTreeSet<ClusterId> {
+        self.selected_mut_in(self.active_pane_id())
+    }
+
+    fn selected_mut_in(&mut self, pane: u64) -> &mut BTreeSet<ClusterId> {
+        let all = self.clusters.iter().map(|c| c.id.clone()).collect();
+        self.scopes.entry(pane).or_insert(all)
+    }
+
+    /// The active pane's selected clusters, in display order (as listed in
+    /// the kubeconfig).
     pub fn scope(&self) -> Vec<ClusterId> {
+        self.scope_in(self.active_pane_id())
+    }
+
+    /// Pane `pane`'s selected clusters, in display order.
+    pub fn scope_in(&self, pane: u64) -> Vec<ClusterId> {
+        let selected = self.selected_in(pane);
         self.clusters
             .iter()
-            .filter(|c| self.selected.contains(&c.id))
+            .filter(|c| selected.contains(&c.id))
             .map(|c| c.id.clone())
             .collect()
     }
 
-    /// Selected clusters that can be read right now.
-    pub fn usable_scope(&self) -> Vec<ClusterId> {
+    /// Pane `pane`'s selected clusters that can be read right now.
+    pub fn usable_scope_in(&self, pane: u64) -> Vec<ClusterId> {
+        let selected = self.selected_in(pane);
         self.clusters
             .iter()
-            .filter(|c| self.selected.contains(&c.id) && c.state.is_usable())
+            .filter(|c| selected.contains(&c.id) && c.state.is_usable())
             .map(|c| c.id.clone())
             .collect()
     }
@@ -378,41 +492,66 @@ impl AppState {
         self.clusters.iter().find(|c| &c.id == id)
     }
 
+    /// Adds or removes a cluster from the active pane's selection.
     pub fn toggle_cluster(&mut self, id: &ClusterId, cx: &mut Context<Self>) {
-        if !self.selected.remove(id) {
-            self.selected.insert(id.clone());
+        self.toggle_cluster_in(self.active_pane_id(), id, cx);
+    }
+
+    /// Adds or removes a cluster from pane `pane`'s selection (from a menu
+    /// drawn outside the pane, which does not make it the active one).
+    pub fn toggle_cluster_in(&mut self, pane: u64, id: &ClusterId, cx: &mut Context<Self>) {
+        let selected = self.selected_mut_in(pane);
+        if !selected.remove(id) {
+            selected.insert(id.clone());
         }
         self.refresh_flux(cx);
         cx.notify();
     }
 
-    /// Scope to exactly one cluster.
+    /// Adds a cluster to the active pane's selection (opening one of its
+    /// objects from elsewhere).
+    pub fn include_cluster(&mut self, id: &ClusterId) {
+        self.selected_mut().insert(id.clone());
+    }
+
+    /// Scopes the active pane to exactly one cluster.
     pub fn select_only(&mut self, id: &ClusterId, cx: &mut Context<Self>) {
-        self.selected.clear();
-        self.selected.insert(id.clone());
+        let selected = self.selected_mut();
+        selected.clear();
+        selected.insert(id.clone());
         self.refresh_flux(cx);
         cx.notify();
     }
 
+    /// Scopes the active pane to every cluster.
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
-        self.selected = self.clusters.iter().map(|c| c.id.clone()).collect();
+        *self.selected_mut() = self.clusters.iter().map(|c| c.id.clone()).collect();
         self.refresh_flux(cx);
         cx.notify();
     }
 
-    /// Whether any selected cluster serves (or may serve, before discovery) `kind`.
+    /// Whether any cluster selected in the active pane serves (or may serve,
+    /// before discovery) `kind`.
     pub fn kind_served(&self, kind: Kind) -> bool {
+        self.kind_served_in(self.active_pane_id(), kind)
+    }
+
+    /// Whether any cluster selected in pane `pane` serves (or may serve)
+    /// `kind`.
+    pub fn kind_served_in(&self, pane: u64, kind: Kind) -> bool {
+        let selected = self.selected_in(pane);
         self.clusters
             .iter()
-            .filter(|c| self.selected.contains(&c.id))
+            .filter(|c| selected.contains(&c.id))
             .any(|c| c.serves(kind) != Some(false))
     }
 
-    /// Selected clusters known not to serve `kind`.
-    pub fn not_serving(&self, kind: Kind) -> Vec<ClusterId> {
+    /// Clusters selected in pane `pane` known not to serve `kind`.
+    pub fn not_serving_in(&self, pane: u64, kind: Kind) -> Vec<ClusterId> {
+        let selected = self.selected_in(pane);
         self.clusters
             .iter()
-            .filter(|c| self.selected.contains(&c.id) && c.serves(kind) == Some(false))
+            .filter(|c| selected.contains(&c.id) && c.serves(kind) == Some(false))
             .map(|c| c.id.clone())
             .collect()
     }
@@ -422,11 +561,8 @@ impl AppState {
     pub fn custom_groups(&self) -> Vec<(u32, Vec<Kind>)> {
         let mut groups: std::collections::BTreeMap<&'static str, (u32, Vec<Kind>)> =
             Default::default();
-        for c in self
-            .clusters
-            .iter()
-            .filter(|c| self.selected.contains(&c.id))
-        {
+        let selected = self.selected();
+        for c in self.clusters.iter().filter(|c| selected.contains(&c.id)) {
             for k in c.optional_kinds.iter().filter(|k| k.is_custom()) {
                 let Some(g) = orrery_core::custom::group_of(*k) else {
                     continue;
@@ -452,12 +588,12 @@ impl AppState {
     pub fn flux_available(&self) -> bool {
         self.clusters
             .iter()
-            .any(|c| c.flux && self.selected.contains(&c.id))
+            .any(|c| c.flux && self.selected().contains(&c.id))
     }
 
-    /// Declares the kinds a visible view needs (lazy watches).
-    pub fn watch(&self, kinds: &[Kind]) {
-        self.manager.watch(&self.usable_scope(), kinds);
+    /// Declares the kinds a view in pane `pane` needs (lazy watches).
+    pub fn watch_in(&self, pane: u64, kinds: &[Kind]) {
+        self.manager.watch(&self.usable_scope_in(pane), kinds);
     }
 }
 

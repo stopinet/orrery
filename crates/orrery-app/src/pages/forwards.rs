@@ -239,9 +239,10 @@ pub fn forward_row(state: &Entity<AppState>, f: &ForwardInfo, with_target: bool)
                 .text_color(c(LINK))
                 .cursor_pointer()
                 .child(target_label(&f.target))
-                .on_click(move |_, _, cx| {
+                .on_click(move |e: &ClickEvent, _, cx| {
                     let page = Page::Detail(key.clone());
-                    state.update(cx, |s, cx| s.navigate(page, cx));
+                    let beside = e.modifiers().secondary(cx);
+                    state.update(cx, |s, cx| s.open(page, beside, cx));
                 }),
         );
     }

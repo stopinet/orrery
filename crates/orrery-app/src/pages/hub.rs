@@ -128,7 +128,8 @@ impl HubPage {
             .when(info.state == SessionState::Connecting, |b| {
                 b.opacity(0.6).cursor_default()
             })
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                let beside = e.modifiers().secondary(cx);
                 let state = this.state.clone();
                 let (st, mgr) = {
                     let s = state.read(cx);
@@ -137,8 +138,8 @@ impl HubPage {
                 match st {
                     Some(SessionState::Live | SessionState::Degraded) => {
                         state.update(cx, |s, cx| {
+                            s.open(Page::Resources(Kind::Pod), beside, cx);
                             s.select_only(&open_id, cx);
-                            s.navigate(Page::Resources(Kind::Pod), cx);
                         })
                     }
                     Some(SessionState::AuthExpired) => mgr.sign_in(&open_id),
@@ -328,10 +329,11 @@ impl Render for HubPage {
                                 );
                             }))
                             .child(primary_btn("open-combined", "Open combined view").h(px(36.)).px(px(14.)).on_click(
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(|this, e: &ClickEvent, _, cx| {
+                                    let beside = e.modifiers().secondary(cx);
                                     this.state.update(cx, |s, cx| {
+                                        s.open(Page::Resources(Kind::Pod), beside, cx);
                                         s.select_all(cx);
-                                        s.navigate(Page::Resources(Kind::Pod), cx);
                                     })
                                 }),
                             )),

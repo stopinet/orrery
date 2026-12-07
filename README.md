@@ -282,7 +282,13 @@ view across clusters.
   pane* in the palette. Drag the divider to share the width differently; a narrow
   pane wraps its tabs and gives a pod's logs the whole width. ✕ in a pane's
   header (or *Close this pane* in the palette) closes it, ending a shell open in
-  it; a key alone never does. The cluster scope is shared by both panes.
+  it; a key alone never does. Ctrl+click (⌘-click) on a link (a list row, an
+  owner, a graph node, a sidebar item, a cluster's *Open*) opens it in the other
+  pane. Each pane has its own cluster scope (a new pane starts with the one it
+  was split from); the scope menu in the sidebar is the active pane's. The panes,
+  the page each shows and its scope come back when Orrery starts (kept in
+  `layout.json` in the configuration folder, below; an object on a context that
+  is gone, or a custom resource, comes back as the cluster hub).
 - **Command palette** (Ctrl+K / ⌘K): fuzzy search over resources in every connected
   cluster plus commands; clusters that could not be searched are listed with the reason.
   Whichever group has the better best match is listed first, so Enter opens it:
@@ -300,7 +306,7 @@ view across clusters.
   production* are commands for every production cluster.
 
 Out of scope for v0.1 (designed for, not built): editing/applying YAML, scaling,
-rollback, split panes, Helm repositories (they live in the local Helm config, not
+rollback, Helm repositories (they live in the local Helm config, not
 the cluster), the Tailscale / NetBird / Cloudflare providers, plugins.
 
 ## Install
@@ -489,7 +495,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 Unit tests cover split panes (each pane's own history, opening beside, closing,
-the width kept in bounds), the store, filtering and sorting, status tabs, gauge colour rules,
+the width kept in bounds, the saved layout read back and what it cannot read), the store, filtering and sorting, status tabs, gauge colour rules,
 quantities, health ranking, the log buffer, the log file (folder per platform, size cap, roll-over, copies running at once, retry after a failure, file modes), the Windows resource file (icon and version layout), the macOS login shell environment (startup noise, time limit), log search (words, exclusions, phrases, highlights) and which pods a page's logs show, fuzzy search, YAML output, kubeconfig and
 context parsing (multiple files, merge order), object conversion (including the
 generic kinds, Helm releases and CRD printer columns), the JSONPath subset, the custom
