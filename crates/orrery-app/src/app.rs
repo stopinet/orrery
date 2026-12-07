@@ -1,7 +1,10 @@
-//! Root view: sidebar + current page (+ command palette overlay).
+//! Root view: sidebar + the page, or two side by side (+ command palette
+//! overlay).
 
 use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::HashMap;
 
 use crate::nav::Page;
 use crate::pages::connections::ConnectionsPage;
@@ -11,16 +14,25 @@ use crate::pages::health::HealthPage;
 use crate::pages::hub::HubPage;
 use crate::pages::resources::ResourcesPage;
 use crate::palette::{Palette, PaletteEvent};
+use crate::sidebar::SIDEBAR_WIDTH;
 use crate::sidebar::Sidebar;
 use crate::state::AppState;
 use crate::theme::*;
 use crate::titlebar;
-use crate::{GoBack, GoForward, OpenPalette};
+use crate::{FocusOtherPane, GoBack, GoForward, OpenPalette, SplitPane};
+
+/// The divider between two panes.
+const DIVIDER: f32 = 7.;
 
 pub struct OrreryApp {
     state: Entity<AppState>,
     sidebar: Entity<Sidebar>,
-    page: Option<(Page, AnyView)>,
+    /// Each open pane's page and its view, by pane id.
+    pages: HashMap<u64, (Page, AnyView)>,
+    /// The window title last set.
+    title: Option<String>,
+    /// The divider is being dragged.
+    resizing: bool,
     focus: FocusHandle,
     palette: Option<(Entity<Palette>, Subscription)>,
     frame_stats: Option<FrameStats>,
@@ -36,7 +48,9 @@ impl OrreryApp {
         Self {
             state,
             sidebar,
-            page: None,
+            pages: HashMap::new(),
+            title: None,
+            resizing: false,
             focus,
             palette: None,
             frame_stats: std::env::var_os("ORRERY_FRAME_STATS").map(|_| FrameStats::default()),
@@ -44,14 +58,20 @@ impl OrreryApp {
         }
     }
 
-    fn ensure_page(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyView {
-        let page = self.state.read(cx).page().clone();
-        if let Some((p, view)) = &self.page
+    /// Pane `i`'s view, made anew when its page changed.
+    fn ensure_page(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyView {
+        let (id, page) = {
+            let panes = &self.state.read(cx).panes;
+            (
+                panes.id(i).unwrap_or_default(),
+                panes.page(i).cloned().unwrap_or(Page::Clusters),
+            )
+        };
+        if let Some((p, view)) = self.pages.get(&id)
             && *p == page
         {
             return view.clone();
         }
-        window.set_window_title(&format!("{} · Orrery", page.title()));
         let state = self.state.clone();
         let view: AnyView = match &page {
             Page::Clusters => cx.new(|cx| HubPage::new(state, cx)).into(),
@@ -68,8 +88,27 @@ impl OrreryApp {
                 cx.new(|cx| DetailPage::new(key, state, window, cx)).into()
             }
         };
-        self.page = Some((page, view.clone()));
+        self.pages.insert(id, (page, view.clone()));
         view
+    }
+
+    /// The views, one per pane; views of closed panes are dropped (a shell
+    /// in one ends).
+    fn ensure_pages(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Vec<AnyView> {
+        let ids: Vec<u64> = {
+            let panes = &self.state.read(cx).panes;
+            (0..panes.len()).filter_map(|i| panes.id(i)).collect()
+        };
+        self.pages.retain(|id, _| ids.contains(id));
+        let views = (0..ids.len())
+            .map(|i| self.ensure_page(i, window, cx))
+            .collect();
+        let title = format!("{} · Orrery", self.state.read(cx).page().title());
+        if self.title.as_deref() != Some(title.as_str()) {
+            window.set_window_title(&title);
+            self.title = Some(title);
+        }
+        views
     }
 }
 
@@ -127,14 +166,132 @@ impl FrameStats {
     }
 }
 
+impl OrreryApp {
+    /// The page, or the panes side by side with headers and a divider.
+    fn render_panes(&mut self, views: Vec<AnyView>, cx: &mut Context<Self>) -> AnyElement {
+        let (active, ratio) = {
+            let panes = &self.state.read(cx).panes;
+            (panes.active(), panes.ratio())
+        };
+        let mut views = views.into_iter();
+        if views.len() == 1 {
+            let view = views.next().unwrap();
+            return div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(view)
+                .into_any_element();
+        }
+        let mut row = h_flex().flex_1().min_w_0().h_full().items_stretch();
+        for (i, view) in views.enumerate() {
+            if i > 0 {
+                row = row.child(
+                    div()
+                        .id("pane-divider")
+                        .w(px(DIVIDER))
+                        .h_full()
+                        .flex_none()
+                        .cursor(CursorStyle::ResizeLeftRight)
+                        .flex()
+                        .justify_center()
+                        .child(div().w(px(1.)).h_full().bg(c(if self.resizing {
+                            ACCENT
+                        } else {
+                            BORDER
+                        })))
+                        .hover(|d| d.bg(c(CONTROL_BG)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.resizing = true;
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
+            let pane = self.render_pane(i, i == active, view, cx);
+            row = row.child(if i == 0 {
+                pane.w(relative(ratio)).flex_none()
+            } else {
+                pane.flex_1()
+            });
+        }
+        row.into_any_element()
+    }
+
+    /// One of two panes: a header naming its page, with close.
+    fn render_pane(&self, i: usize, active: bool, view: AnyView, cx: &mut Context<Self>) -> Div {
+        let title = self
+            .state
+            .read(cx)
+            .panes
+            .page(i)
+            .map(|p| p.title())
+            .unwrap_or_default();
+        let header = h_flex()
+            .h(px(26.))
+            .flex_none()
+            .px(px(12.))
+            .gap(px(8.))
+            .border_b_1()
+            .border_color(c(if active { ACCENT } else { BORDER_SOFT }))
+            .text_size(px(12.))
+            .text_color(c(if active { TEXT } else { MUTED }))
+            .child(
+                div()
+                    .size(px(6.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(c(if active { ACCENT } else { BORDER })),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(title))
+            .child(
+                div()
+                    .id(("pane-close", i))
+                    .w(px(20.))
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .text_color(c(MUTED))
+                    .hover(|d| d.bg(c(CONTROL_BG)).text_color(c(TEXT)))
+                    .child("✕")
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new("Close this pane")
+                            .build(window, cx)
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.state.update(cx, |s, cx| s.close_pane(i, cx));
+                        window.focus(&this.focus, cx);
+                    })),
+            );
+        v_flex()
+            .min_w_0()
+            .h_full()
+            // What does not fit stays in the pane.
+            .overflow_hidden()
+            // A press anywhere in a pane makes it the active one first, so
+            // what the press does (a link, the sidebar after) acts on it.
+            .capture_any_mouse_down(cx.listener(move |this, _, _, cx| {
+                this.state.update(cx, |s, cx| s.activate_pane(i, cx));
+            }))
+            .child(header)
+            .child(div().flex_1().min_h_0().child(view))
+    }
+}
+
 impl Render for OrreryApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(stats) = &mut self.frame_stats {
             stats.tick();
             window.request_animation_frame();
         }
-        let page = self.ensure_page(window, cx);
+        let views = self.ensure_pages(window, cx);
         self.state.update(cx, |s, _| s.note_first_frame());
+        let content = self.render_panes(views, cx);
         v_flex()
             .id("orrery-root")
             .key_context("Orrery")
@@ -148,6 +305,47 @@ impl Render for OrreryApp {
             .on_action(
                 cx.listener(|this, _: &OpenPalette, window, cx| this.toggle_palette(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &SplitPane, window, cx| {
+                this.state.update(cx, |s, cx| s.toggle_split(cx));
+                window.focus(&this.focus, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusOtherPane, window, cx| {
+                this.state.update(cx, |s, cx| {
+                    if let Some(other) = s.panes.other() {
+                        s.activate_pane(other, cx);
+                    }
+                });
+                // Out of the pane left (a shell keeps keys otherwise).
+                window.focus(&this.focus, cx);
+            }))
+            // Dragging the divider: the first pane's share follows the
+            // pointer until the button is let go, wherever it is.
+            .when(self.resizing, |d| {
+                d.cursor(CursorStyle::ResizeLeftRight)
+                    .on_mouse_move(cx.listener(|this, e: &MouseMoveEvent, window, cx| {
+                        if e.pressed_button != Some(MouseButton::Left) {
+                            this.resizing = false;
+                            cx.notify();
+                            return;
+                        }
+                        let left = px(SIDEBAR_WIDTH);
+                        let width = window.viewport_size().width - left;
+                        if width > px(0.) {
+                            let share = (e.position.x - left) / width;
+                            this.state.update(cx, |s, cx| {
+                                s.panes.set_ratio(share);
+                                cx.notify();
+                            });
+                        }
+                    }))
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.resizing = false;
+                            cx.notify();
+                        }),
+                    )
+            })
             .size_full()
             .bg(c(WINDOW))
             .text_color(c(TEXT))
@@ -161,7 +359,7 @@ impl Render for OrreryApp {
                     .min_h_0()
                     .items_stretch()
                     .child(self.sidebar.clone())
-                    .child(div().flex_1().min_w_0().h_full().child(page)),
+                    .child(content),
             )
             .children(self.palette.as_ref().map(|(p, _)| p.clone()))
     }

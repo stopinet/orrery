@@ -32,6 +32,10 @@ enum Command {
     Act(ObjectKey, Action),
     AllowChanges(ClusterId),
     Lock(ClusterId),
+    /// The page again beside it, or closing the pane when split.
+    Split,
+    ClosePane,
+    OtherPane,
 }
 
 impl Command {
@@ -140,7 +144,10 @@ impl Palette {
                         this.selected = 0;
                         this.refresh(cx);
                     }
-                    InputEvent::PressEnter { .. } => this.confirm(window, cx),
+                    // Ctrl+Enter (⌘↵): beside, in the other pane.
+                    InputEvent::PressEnter { secondary, .. } => {
+                        this.confirm(*secondary, window, cx)
+                    }
                     _ => {}
                 },
             ),
@@ -236,6 +243,24 @@ impl Palette {
             "page",
             Command::Go(Page::Connections),
         ));
+        if s.panes.is_split() {
+            out.push(CommandItem::new(
+                "Close this pane",
+                "pane",
+                Command::ClosePane,
+            ));
+            out.push(CommandItem::new(
+                "Switch to the other pane",
+                "pane",
+                Command::OtherPane,
+            ));
+        } else {
+            out.push(CommandItem::new(
+                "Split view: this page side by side",
+                "pane",
+                Command::Split,
+            ));
+        }
         out.push(CommandItem::new(
             "Show all clusters (combined view)",
             "scope",
@@ -406,11 +431,12 @@ impl Palette {
         cx.notify();
     }
 
-    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open(self.selected, window, cx);
+    fn confirm(&mut self, beside: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.open(self.selected, beside, window, cx);
     }
 
-    fn open(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+    /// Opens entry `ix`; a page `beside` the active one, in the other pane.
+    fn open(&mut self, ix: usize, beside: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.entries.get(ix) else {
             return;
         };
@@ -421,7 +447,11 @@ impl Palette {
                     if !s.selected.contains(&key.cluster) {
                         s.selected.insert(key.cluster.clone());
                     }
-                    s.navigate(Page::Detail(key), cx)
+                    if beside {
+                        s.navigate_beside(Page::Detail(key), cx)
+                    } else {
+                        s.navigate(Page::Detail(key), cx)
+                    }
                 });
             }
             Entry::Command(cmd) => {
@@ -445,7 +475,15 @@ impl Palette {
                         return;
                     }
                     cmd => state.update(cx, |s, cx| match cmd {
+                        Command::Go(page) if beside => s.navigate_beside(page, cx),
                         Command::Go(page) => s.navigate(page, cx),
+                        Command::Split => s.toggle_split(cx),
+                        Command::ClosePane => s.close_pane(s.panes.active(), cx),
+                        Command::OtherPane => {
+                            if let Some(other) = s.panes.other() {
+                                s.activate_pane(other, cx);
+                            }
+                        }
                         Command::ScopeOnly(id) => s.select_only(&id, cx),
                         Command::ScopeAll => s.select_all(cx),
                         Command::Retry(id) => s.manager.retry(&id),
@@ -474,7 +512,7 @@ impl Palette {
             .when(on, |d| d.bg(c(SELECTED_BG)))
             .hover(|s| s.bg(c(0x161C24)))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| this.open(ix, window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.open(ix, false, window, cx)))
             .child(
                 pill(o.key.kind.short(), c(PROVIDER_FG), c(PROVIDER_BG))
                     .min_w(px(74.))
@@ -523,7 +561,7 @@ impl Palette {
             .when(on, |d| d.bg(c(SELECTED_BG)))
             .hover(|s| s.bg(c(0x161C24)))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| this.open(ix, window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.open(ix, false, window, cx)))
             .child(
                 div()
                     .w(px(74.))
@@ -781,6 +819,16 @@ impl Render for Palette {
                                     .child("move"),
                             )
                             .child(h_flex().gap(px(4.)).child(kbd("↵")).child("open"))
+                            .child(
+                                h_flex()
+                                    .gap(px(4.))
+                                    .child(kbd(if cfg!(target_os = "macos") {
+                                        "⌘↵"
+                                    } else {
+                                        "Ctrl+↵"
+                                    }))
+                                    .child("open beside"),
+                            )
                             .child(div().flex_1())
                             .child(h_flex().gap(px(4.)).child(kbd("esc")).child("close")),
                     ),

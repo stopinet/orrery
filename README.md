@@ -222,7 +222,7 @@ view across clusters.
   always types its character. Dead keys, compose sequences and input methods
   work: ´ then e types é, and what is still being composed is shown underlined
   at the cursor until it is done. While the
-  terminal has focus, Ctrl+K, Ctrl+[ ], Ctrl+Q and Alt+←/→ go to the shell (the
+  terminal has focus, Ctrl+K, Ctrl+[ ], Ctrl+Q, Ctrl+\\, F6 and Alt+←/→ go to the shell (the
   palette is still on the Search box). A shell can change anything in the
   container, so it is a change: production needs *Allow changes…* first (offered
   on the tab), the account must be allowed to `create pods/exec` (asked of the
@@ -270,6 +270,17 @@ view across clusters.
   15-minute sparkline of the cluster's summed node usage (a node missing from one
   poll counts with its last reading, so the line does not dip); pod status by namespace (by cluster or
   combined); a "Needs attention" list ranked by severity.
+- **Split view**: Ctrl+\\ (⌘\\ on macOS), or *Split view* in the palette, shows
+  the page twice side by side, each pane with its own history and state: logs
+  beside a pod's shell, a list beside the object opened from it, or the same
+  Deployment in two clusters. Ctrl+Enter (⌘↵) in the palette opens a result in
+  the other pane (splitting first when needed). The pane you last clicked in is
+  the active one, marked in its header: the sidebar, the palette, back and
+  forward and the window title follow it, and F6 switches to the other. Drag
+  the divider to share the width differently; a narrow pane wraps its tabs and
+  gives a pod's logs the whole width. ✕ in a pane's header (or Ctrl+\\ again,
+  for the active pane) closes it, ending a shell open in it. The cluster scope
+  is shared by both panes.
 - **Command palette** (Ctrl+K / ⌘K): fuzzy search over resources in every connected
   cluster plus commands; clusters that could not be searched are listed with the reason.
   Whichever group has the better best match is listed first, so Enter opens it:
@@ -349,7 +360,8 @@ Windows and Linux and the traffic lights on macOS. The Windows build carries the
 icon for Explorer, the taskbar and Alt+Tab (`crates/orrery-app/build.rs` embeds
 `assets/orrery.ico` when building with the MSVC toolchain, the Rust default on Windows).
 
-Keyboard: Ctrl+K / ⌘K palette, Alt+←/→ or Ctrl/⌘+[ ] back and forward, Esc closes the palette.
+Keyboard: Ctrl+K / ⌘K palette, Alt+←/→ or Ctrl/⌘+[ ] back and forward, Ctrl/⌘+\\ split
+view, F6 the other pane, Esc closes the palette.
 In a pod's shell those keys (except ⌘ ones on macOS) go to the shell; see *Shell* above.
 
 ## Releasing
@@ -474,7 +486,8 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Unit tests cover the store, filtering and sorting, status tabs, gauge colour rules,
+Unit tests cover split panes (each pane's own history, opening beside, closing,
+the width kept in bounds), the store, filtering and sorting, status tabs, gauge colour rules,
 quantities, health ranking, the log buffer, the log file (folder per platform, size cap, roll-over, copies running at once, retry after a failure, file modes), the Windows resource file (icon and version layout), the macOS login shell environment (startup noise, time limit), log search (words, exclusions, phrases, highlights) and which pods a page's logs show, fuzzy search, YAML output, kubeconfig and
 context parsing (multiple files, merge order), object conversion (including the
 generic kinds, Helm releases and CRD printer columns), the JSONPath subset, the custom

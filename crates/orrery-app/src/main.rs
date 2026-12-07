@@ -26,7 +26,18 @@ mod winres;
 
 use gpui_kit::*;
 
-actions!(orrery, [GoBack, GoForward, OpenPalette, ClosePalette, Quit]);
+actions!(
+    orrery,
+    [
+        GoBack,
+        GoForward,
+        OpenPalette,
+        ClosePalette,
+        SplitPane,
+        FocusOtherPane,
+        Quit
+    ]
+);
 
 /// Process start, for startup timing.
 pub static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -62,9 +73,9 @@ fn main() {
 
             // "secondary" = cmd on macOS, ctrl elsewhere.
             #[cfg(target_os = "macos")]
-            let k = ["cmd-k", "cmd-[", "cmd-]", "cmd-q"];
+            let k = ["cmd-k", "cmd-[", "cmd-]", "cmd-q", "cmd-\\"];
             #[cfg(not(target_os = "macos"))]
-            let k = ["ctrl-k", "ctrl-[", "ctrl-]", "ctrl-q"];
+            let k = ["ctrl-k", "ctrl-[", "ctrl-]", "ctrl-q", "ctrl-\\"];
             cx.bind_keys([
                 KeyBinding::new(k[0], OpenPalette, None),
                 KeyBinding::new("alt-left", GoBack, None),
@@ -72,11 +83,14 @@ fn main() {
                 KeyBinding::new(k[1], GoBack, None),
                 KeyBinding::new(k[2], GoForward, None),
                 KeyBinding::new(k[3], Quit, None),
+                KeyBinding::new(k[4], SplitPane, None),
+                KeyBinding::new("f6", FocusOtherPane, None),
             ]);
             // In a pod's shell these keys belong to the shell (ctrl-k kills
-            // the line, ctrl-[ is Escape, alt-arrows move by word).
+            // the line, ctrl-[ is Escape, ctrl-\ quits, alt-arrows move by
+            // word, F6 is a key in mc and others).
             cx.bind_keys(
-                ["alt-left", "alt-right"]
+                ["alt-left", "alt-right", "f6"]
                     .into_iter()
                     .chain(
                         cfg!(not(target_os = "macos"))

@@ -32,8 +32,8 @@ pub fn window_options() -> WindowOptions {
 
 pub fn title_bar(state: &Entity<AppState>, cx: &App) -> TitleBar {
     let state = state.read(cx);
-    let can_back = state.history.can_back();
-    let can_forward = state.history.can_forward();
+    let can_back = state.history().can_back();
+    let can_forward = state.history().can_forward();
     let nav_btn = |id: &'static str, icon: IconName, enabled: bool| {
         div()
             .id(id)

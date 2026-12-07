@@ -15,7 +15,7 @@ use orrery_core::object::ObjectData;
 use orrery_core::{ClusterId, ClusterInfo, Kind, ObjectKey, Store};
 use orrery_kube::ClusterManager;
 
-use crate::nav::{History, Page};
+use crate::nav::{History, Page, Panes};
 use crate::pages::detail::Tab;
 use crate::pages::graph::GraphView;
 
@@ -85,7 +85,8 @@ pub struct AppState {
     pub clusters: Vec<ClusterInfo>,
     /// Clusters the views are scoped to (the cluster switcher selection).
     pub selected: BTreeSet<ClusterId>,
-    pub history: History,
+    /// The views side by side, each with its own history.
+    pub panes: Panes,
     /// Kubeconfig files the contexts came from.
     pub sources: Vec<String>,
     /// Failing Flux objects per kind in the selected clusters.
@@ -115,7 +116,7 @@ impl AppState {
             tick,
             clusters,
             selected,
-            history: History::new(Page::Clusters),
+            panes: Panes::new(Page::Clusters),
             flux_failing: HashMap::new(),
             pending_namespace: None,
             started: crate::START
@@ -250,8 +251,14 @@ impl AppState {
         }
     }
 
+    /// The active pane's page.
     pub fn page(&self) -> &Page {
-        self.history.current()
+        self.panes.history().current()
+    }
+
+    /// The active pane's history.
+    pub fn history(&self) -> &History {
+        self.panes.history()
     }
 
     /// How the detail page of `key` was left (default when never opened).
@@ -275,19 +282,51 @@ impl AppState {
         self.memory.borrow_mut().update(key, f);
     }
 
+    /// Shows `page` in the active pane.
     pub fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
-        self.history.push(page);
+        self.panes.history_mut().push(page);
         cx.notify();
     }
 
     pub fn back(&mut self, cx: &mut Context<Self>) {
-        if self.history.back() {
+        if self.panes.history_mut().back() {
             cx.notify();
         }
     }
 
     pub fn forward(&mut self, cx: &mut Context<Self>) {
-        if self.history.forward() {
+        if self.panes.history_mut().forward() {
+            cx.notify();
+        }
+    }
+
+    /// Shows `page` in the other pane, opening one when the view is not
+    /// split.
+    pub fn navigate_beside(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.panes.open_beside(page);
+        cx.notify();
+    }
+
+    /// Splits the view: the active page again beside it; closes the active
+    /// pane when already split.
+    pub fn toggle_split(&mut self, cx: &mut Context<Self>) {
+        if self.panes.is_split() {
+            self.panes.close(self.panes.active());
+        } else {
+            self.panes.split(self.page().clone());
+        }
+        cx.notify();
+    }
+
+    pub fn close_pane(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.panes.close(i) {
+            cx.notify();
+        }
+    }
+
+    /// Makes pane `i` the one the sidebar, palette and back/forward act on.
+    pub fn activate_pane(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.panes.activate(i) {
             cx.notify();
         }
     }

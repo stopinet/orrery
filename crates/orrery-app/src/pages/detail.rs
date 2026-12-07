@@ -52,8 +52,13 @@ struct CausesData {
     warnings: Vec<Option<Arc<Object>>>,
 }
 
+/// Below this width the Logs tab leaves out the summary beside the logs.
+const LOGS_SIDE_FROM: f32 = 900.;
+
 pub struct DetailPage {
     key: ObjectKey,
+    /// The page's width, as last drawn.
+    width: std::rc::Rc<std::cell::Cell<f32>>,
     state: Entity<AppState>,
     tab: Tab,
     logs: Option<Entity<LogsPanel>>,
@@ -96,6 +101,7 @@ impl DetailPage {
         let is_pod = key.kind == Kind::Pod;
         let mut this = Self {
             key,
+            width: Default::default(),
             state,
             tab: if is_pod { Tab::Logs } else { Tab::Summary },
             logs: None,
@@ -1684,7 +1690,9 @@ impl Render for DetailPage {
         let kind = self.key.kind.page_kind();
 
         let mut tabs = h_flex()
-            .gap(px(22.))
+            // A narrow page (a pane) puts the tabs on two rows.
+            .flex_wrap()
+            .gap_x(px(22.))
             .border_b_1()
             .border_color(c(BORDER_SOFT));
         let mut tab_list = vec![(Tab::Summary, "Summary")];
@@ -1748,14 +1756,17 @@ impl Render for DetailPage {
                 .size_full()
                 .items_stretch()
                 .gap(px(14.))
-                .child(
-                    div()
-                        .id("logs-side")
-                        .w(px(340.))
-                        .flex_none()
-                        .overflow_y_scroll()
-                        .child(self.render_summary_cards(object.as_ref(), true, cx)),
-                )
+                // A narrow page (a pane) gives the logs all of it.
+                .when(self.width.get() >= LOGS_SIDE_FROM, |row| {
+                    row.child(
+                        div()
+                            .id("logs-side")
+                            .w(px(340.))
+                            .flex_none()
+                            .overflow_y_scroll()
+                            .child(self.render_summary_cards(object.as_ref(), true, cx)),
+                    )
+                })
                 .child(
                     div()
                         .flex_1()
@@ -1786,6 +1797,8 @@ impl Render for DetailPage {
 
         let cluster = self.key.cluster.clone();
         v_flex()
+            .relative()
+            .child(width_probe(self.width.clone()))
             .size_full()
             .px(px(28.))
             .pt(px(22.))
@@ -1793,6 +1806,7 @@ impl Render for DetailPage {
             .gap(px(14.))
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap(px(8.))
                     .text_size(px(12.5))
                     .text_color(c(LABEL))
@@ -1821,6 +1835,7 @@ impl Render for DetailPage {
                     .gap(px(12.))
                     .child(
                         h_flex()
+                            .flex_wrap()
                             .gap(px(12.))
                             .min_w_0()
                             .when_some(

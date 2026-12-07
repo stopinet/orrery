@@ -374,3 +374,23 @@ pub fn sparkline(line: orrery_core::history::Line, height: f32, color: Hsla) -> 
     .w_full()
     .h(px(height))
 }
+
+/// Measures the width of the element it is put in (absolutely, over it),
+/// into `width`; the window draws again when it changed, so a view can lay
+/// itself out for the room it has (a pane after a split, say).
+pub fn width_probe(width: std::rc::Rc<std::cell::Cell<f32>>) -> impl IntoElement {
+    canvas(
+        move |bounds, window, _| {
+            let w = f32::from(bounds.size.width);
+            if (w - width.get()).abs() >= 1. {
+                width.set(w);
+                window.refresh();
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
