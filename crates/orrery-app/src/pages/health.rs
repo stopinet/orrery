@@ -284,9 +284,10 @@ impl HealthPage {
                         let scope_to = scope_to.clone();
                         let beside = e.modifiers().secondary(cx);
                         this.state.update(cx, |s, cx| {
-                            // Open first: the scope is the destination pane's.
-                            s.pending_namespace = Some(ns);
+                            // Open first: the scope and the namespace are for
+                            // the pane it opened in.
                             s.open(Page::Resources(Kind::Pod), beside, cx);
+                            s.pending_namespace = Some((s.active_pane_id(), Kind::Pod, ns));
                             if let Some(c) = &scope_to {
                                 s.select_only(c, cx);
                             }

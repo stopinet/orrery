@@ -111,8 +111,9 @@ pub struct AppState {
     pub sources: Vec<String>,
     /// Failing Flux objects per kind in the selected clusters.
     pub flux_failing: HashMap<Kind, usize>,
-    /// Namespace filter for the next resource page that opens (Health drill-down).
-    pub pending_namespace: Option<String>,
+    /// Namespace filter for a pane's list of a kind (Health drill-down),
+    /// taken by that list whether it opens now or is already showing.
+    pub pending_namespace: Option<(u64, Kind, String)>,
     /// Startup timestamp for measuring time-to-first-list.
     pub started: std::time::Instant,
     /// Detail view state per object; a `RefCell` so views can record it while
@@ -382,8 +383,10 @@ impl AppState {
             .into_iter()
             .enumerate()
             .filter_map(|(i, p)| {
+                // Contexts not loaded now stay in: harmless while missing,
+                // and back in the scope once their kubeconfig is.
                 let scope = match p.scope {
-                    Some(ids) => ids.into_iter().filter(|c| all.contains(c)).collect(),
+                    Some(ids) => ids.into_iter().collect(),
                     None => all.clone(),
                 };
                 Some((panes.id(i)?, scope))
@@ -454,12 +457,23 @@ impl AppState {
     }
 
     fn selected_mut(&mut self) -> &mut BTreeSet<ClusterId> {
-        self.selected_mut_in(self.active_pane_id())
-    }
-
-    fn selected_mut_in(&mut self, pane: u64) -> &mut BTreeSet<ClusterId> {
+        let pane = self.active_pane_id();
         let all = self.clusters.iter().map(|c| c.id.clone()).collect();
         self.scopes.entry(pane).or_insert(all)
+    }
+
+    /// Pane `pane`'s selection while it is open; `None` once it is closed
+    /// (a menu of its may still be up).
+    fn selected_mut_in(&mut self, pane: u64) -> Option<&mut BTreeSet<ClusterId>> {
+        if pane == self.active_pane_id() {
+            return Some(self.selected_mut());
+        }
+        let open = (0..self.panes.len()).any(|i| self.panes.id(i) == Some(pane));
+        if !open {
+            return None;
+        }
+        let all = self.clusters.iter().map(|c| c.id.clone()).collect();
+        Some(self.scopes.entry(pane).or_insert(all))
     }
 
     /// The active pane's selected clusters, in display order (as listed in
@@ -500,7 +514,9 @@ impl AppState {
     /// Adds or removes a cluster from pane `pane`'s selection (from a menu
     /// drawn outside the pane, which does not make it the active one).
     pub fn toggle_cluster_in(&mut self, pane: u64, id: &ClusterId, cx: &mut Context<Self>) {
-        let selected = self.selected_mut_in(pane);
+        let Some(selected) = self.selected_mut_in(pane) else {
+            return;
+        };
         if !selected.remove(id) {
             selected.insert(id.clone());
         }
@@ -510,8 +526,11 @@ impl AppState {
 
     /// Adds a cluster to the active pane's selection (opening one of its
     /// objects from elsewhere).
-    pub fn include_cluster(&mut self, id: &ClusterId) {
-        self.selected_mut().insert(id.clone());
+    pub fn include_cluster(&mut self, id: &ClusterId, cx: &mut Context<Self>) {
+        if self.selected_mut().insert(id.clone()) {
+            self.refresh_flux(cx);
+            cx.notify();
+        }
     }
 
     /// Scopes the active pane to exactly one cluster.

@@ -252,7 +252,20 @@ pub struct ResourcesPage {
     /// Custom kind registry revision the columns were built for.
     custom_revision: u64,
     rewatch: crate::rewatch::Rewatch,
+    /// Whether the last mouse press on the table held Ctrl/⌘ (a row it
+    /// selects opens beside); cleared by a key, so keyboard moves do not.
+    press_beside: bool,
     _subs: Vec<Subscription>,
+}
+
+/// The namespace a drill-down asked pane `pane`'s list of `kind` to show.
+fn take_namespace(s: &mut AppState, pane: u64, kind: Kind) -> Option<String> {
+    match &s.pending_namespace {
+        Some((p, k, _)) if *p == pane && *k == kind => {
+            s.pending_namespace.take().map(|(_, _, ns)| ns)
+        }
+        _ => None,
+    }
 }
 
 impl ResourcesPage {
@@ -264,7 +277,7 @@ impl ResourcesPage {
         cx: &mut Context<Self>,
     ) -> Self {
         let store = state.read(cx).store.clone();
-        let namespace = state.update(cx, |s, _| s.pending_namespace.take());
+        let namespace = state.update(cx, |s, _| take_namespace(s, pane, kind));
         let table = cx.new(|cx| {
             TableState::new(ResourceTable::new(kind), window, cx)
                 .col_movable(false)
@@ -274,7 +287,13 @@ impl ResourcesPage {
             cx.new(|cx| InputState::new(window, cx).placeholder("name, label or status!=Running"));
         let tick = state.read(cx).tick.clone();
         let subs = vec![
-            cx.observe(&state, |this: &mut Self, _, cx| {
+            cx.observe(&state, |this: &mut Self, state, cx| {
+                // A drill-down into this list while it is already showing.
+                let (pane, kind) = (this.pane, this.kind);
+                if let Some(ns) = state.update(cx, |s, _| take_namespace(s, pane, kind)) {
+                    this.namespace = Some(ns);
+                    this.refresh(true, cx);
+                }
                 this.touch(cx);
                 this.refresh(false, cx);
             }),
@@ -292,7 +311,7 @@ impl ResourcesPage {
             cx.subscribe_in(
                 &table,
                 window,
-                |this: &mut Self, table, ev: &TableEvent, window, cx| {
+                |this: &mut Self, table, ev: &TableEvent, _, cx| {
                     let row = match ev {
                         TableEvent::SelectRow(ix) | TableEvent::DoubleClickedRow(ix) => Some(*ix),
                         _ => None,
@@ -300,7 +319,7 @@ impl ResourcesPage {
                     if let Some(ix) = row {
                         let key = table.read(cx).delegate().row(ix).map(|o| o.key.clone());
                         if let Some(key) = key {
-                            let beside = window.modifiers().secondary(cx);
+                            let beside = std::mem::take(&mut this.press_beside);
                             this.state
                                 .update(cx, |s, cx| s.open(Page::Detail(key), beside, cx));
                         }
@@ -332,6 +351,7 @@ impl ResourcesPage {
             deferred: None,
             custom_revision: orrery_core::custom::revision(),
             rewatch: Default::default(),
+            press_beside: false,
             _subs: subs,
         };
         // Through `rewatch`, so the first tick does not declare them again.
@@ -935,6 +955,10 @@ impl Render for ResourcesPage {
                     .rounded(px(10.))
                     .overflow_hidden()
                     .bg(c(TABLE))
+                    .capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, _, cx| {
+                        this.press_beside = e.modifiers.secondary(cx);
+                    }))
+                    .capture_key_down(cx.listener(|this, _, _, _| this.press_beside = false))
                     .child(DataTable::new(&self.table).bordered(false).stripe(false)),
             )
             .child(self.render_footer(cx))

@@ -453,13 +453,11 @@ impl Palette {
             Entry::Resource(hit) => {
                 let key = hit.object.key.clone();
                 self.state.update(cx, |s, cx| {
-                    if beside {
-                        s.navigate_beside(Page::Detail(key), cx)
-                    } else {
-                        // The object's cluster joins the pane's selection.
-                        s.include_cluster(&key.cluster);
-                        s.navigate(Page::Detail(key), cx)
-                    }
+                    let cluster = key.cluster.clone();
+                    s.open(Page::Detail(key), beside, cx);
+                    // The object's cluster joins the selection of the pane it
+                    // opened in (the active one now).
+                    s.include_cluster(&cluster, cx);
                 });
             }
             Entry::Command(cmd) => {

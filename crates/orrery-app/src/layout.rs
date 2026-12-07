@@ -7,7 +7,9 @@
 //! only known once its cluster is read, or an object on a context that is
 //! gone) comes back as the cluster hub.
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 
 use gpui_kit::*;
 use orrery_core::{ClusterId, Kind, ObjectKey};
@@ -41,15 +43,29 @@ pub fn init(state: Entity<AppState>, cx: &mut App) {
         state.update(cx, |s, cx| s.restore_layout(layout, cx));
     }
     // What is on disk, so an unchanged layout is not written again.
-    let mut last = text.unwrap_or_default();
-    cx.observe(&state, move |state, cx| {
-        let now = serialize(&state.read(cx).layout());
-        if now != last {
-            save(&path, &now);
-            last = now;
+    let last = Rc::new(RefCell::new(text.unwrap_or_default()));
+    let save_now = move |state: &Entity<AppState>, cx: &mut App| {
+        let s = state.read(cx);
+        // Without a single context (a kubeconfig missing for now) the
+        // panes are not what the user left; keep the saved ones.
+        if s.clusters.is_empty() {
+            return;
         }
-    })
-    .detach();
+        let now = serialize(&s.layout());
+        let mut last = last.borrow_mut();
+        if *last != now {
+            save(&path, &now);
+            *last = now;
+        }
+    };
+    let on_state = Rc::new(save_now);
+    let on_tick = on_state.clone();
+    cx.observe(&state, move |state, cx| on_state(&state, cx))
+        .detach();
+    // Switching panes notifies only the pane tick (so pages are not
+    // refreshed for it).
+    let tick = state.read(cx).pane_tick.clone();
+    cx.observe(&tick, move |_, cx| on_tick(&state, cx)).detach();
 }
 
 fn save(path: &Path, text: &str) {
