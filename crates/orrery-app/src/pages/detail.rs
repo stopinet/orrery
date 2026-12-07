@@ -101,7 +101,9 @@ impl DetailPage {
         let is_pod = key.kind == Kind::Pod;
         let mut this = Self {
             key,
-            width: Default::default(),
+            // Wide until measured: a full window shows the summary beside
+            // the logs from the first frame.
+            width: std::rc::Rc::new(std::cell::Cell::new(LOGS_SIDE_FROM)),
             state,
             tab: if is_pod { Tab::Logs } else { Tab::Summary },
             logs: None,

@@ -32,7 +32,7 @@ enum Command {
     Act(ObjectKey, Action),
     AllowChanges(ClusterId),
     Lock(ClusterId),
-    /// The page again beside it, or closing the pane when split.
+    /// The page again beside it.
     Split,
     ClosePane,
     OtherPane,
@@ -477,7 +477,7 @@ impl Palette {
                     cmd => state.update(cx, |s, cx| match cmd {
                         Command::Go(page) if beside => s.navigate_beside(page, cx),
                         Command::Go(page) => s.navigate(page, cx),
-                        Command::Split => s.toggle_split(cx),
+                        Command::Split => s.split(cx),
                         Command::ClosePane => s.close_pane(s.panes.active(), cx),
                         Command::OtherPane => {
                             if let Some(other) = s.panes.other() {

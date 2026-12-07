@@ -278,8 +278,8 @@ view across clusters.
   the active one, marked in its header: the sidebar, the palette, back and
   forward and the window title follow it, and F6 switches to the other. Drag
   the divider to share the width differently; a narrow pane wraps its tabs and
-  gives a pod's logs the whole width. ✕ in a pane's header (or Ctrl+\\ again,
-  for the active pane) closes it, ending a shell open in it. The cluster scope
+  gives a pod's logs the whole width. ✕ in a pane's header (or *Close this pane*
+  in the palette) closes it, ending a shell open in it; a key alone never does. The cluster scope
   is shared by both panes.
 - **Command palette** (Ctrl+K / ⌘K): fuzzy search over resources in every connected
   cluster plus commands; clusters that could not be searched are listed with the reason.

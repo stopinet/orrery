@@ -73,6 +73,10 @@ impl Memories {
 
 /// Ticks whenever the store changes (coalesced to one per frame) or every few
 /// seconds. Pages observe it and rebuild only when their fingerprint changed.
+/// Notified when only the active pane changed: what shows it (the sidebar,
+/// the root view) draws again, while the pages, which do not care, are left.
+pub struct PaneTick;
+
 pub struct StoreTick {
     pub rev: u64,
     pub ticks: u64,
@@ -82,6 +86,7 @@ pub struct AppState {
     pub manager: Arc<ClusterManager>,
     pub store: Arc<Store>,
     pub tick: Entity<StoreTick>,
+    pub pane_tick: Entity<PaneTick>,
     pub clusters: Vec<ClusterInfo>,
     /// Clusters the views are scoped to (the cluster switcher selection).
     pub selected: BTreeSet<ClusterId>,
@@ -109,11 +114,13 @@ impl AppState {
         let selected = clusters.iter().map(|c| c.id.clone()).collect();
         let store = manager.store();
         let tick = cx.new(|_| StoreTick { rev: 0, ticks: 0 });
+        let pane_tick = cx.new(|_| PaneTick);
         let mut this = Self {
             sources: manager.sources(),
             manager,
             store,
             tick,
+            pane_tick,
             clusters,
             selected,
             panes: Panes::new(Page::Clusters),
@@ -307,15 +314,12 @@ impl AppState {
         cx.notify();
     }
 
-    /// Splits the view: the active page again beside it; closes the active
-    /// pane when already split.
-    pub fn toggle_split(&mut self, cx: &mut Context<Self>) {
-        if self.panes.is_split() {
-            self.panes.close(self.panes.active());
-        } else {
-            self.panes.split(self.page().clone());
+    /// Splits the view: the active page again beside it. Only an explicit
+    /// close closes a pane (a shell in it would end).
+    pub fn split(&mut self, cx: &mut Context<Self>) {
+        if self.panes.split(self.page().clone()) {
+            cx.notify();
         }
-        cx.notify();
     }
 
     pub fn close_pane(&mut self, i: usize, cx: &mut Context<Self>) {
@@ -327,7 +331,7 @@ impl AppState {
     /// Makes pane `i` the one the sidebar, palette and back/forward act on.
     pub fn activate_pane(&mut self, i: usize, cx: &mut Context<Self>) {
         if self.panes.activate(i) {
-            cx.notify();
+            self.pane_tick.update(cx, |_, cx| cx.notify());
         }
     }
 

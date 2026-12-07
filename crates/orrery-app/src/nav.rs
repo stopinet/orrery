@@ -130,8 +130,6 @@ pub struct Panes {
     ids: Vec<u64>,
     next_id: u64,
     active: usize,
-    /// The first pane's share of the width.
-    ratio: f32,
 }
 
 /// The most panes side by side.
@@ -146,7 +144,6 @@ impl Panes {
             ids: vec![0],
             next_id: 1,
             active: 0,
-            ratio: 0.5,
         }
     }
 
@@ -218,7 +215,6 @@ impl Panes {
         if self.active >= self.panes.len() || self.active > i {
             self.active = self.active.saturating_sub(1);
         }
-        self.ratio = 0.5;
         true
     }
 
@@ -235,16 +231,15 @@ impl Panes {
             }
         }
     }
+}
 
-    pub fn ratio(&self) -> f32 {
-        self.ratio
-    }
-
-    /// Sets the first pane's share, kept so neither pane gets too narrow.
-    pub fn set_ratio(&mut self, ratio: f32) {
-        if ratio.is_finite() {
-            self.ratio = ratio.clamp(MIN_SHARE, 1. - MIN_SHARE);
-        }
+/// The first pane's share of the width for a divider dragged to `share`,
+/// kept so neither pane gets too narrow; `current` when it is not a number.
+pub fn pane_share(share: f32, current: f32) -> f32 {
+    if share.is_finite() {
+        share.clamp(MIN_SHARE, 1. - MIN_SHARE)
+    } else {
+        current
     }
 }
 
@@ -280,22 +275,25 @@ mod tests {
         assert_eq!((p.active(), p.page(1)), (1, Some(&Page::Connections)));
         assert!(p.history().can_back());
         // Closing the first leaves the second, active.
-        p.set_ratio(0.9);
-        assert_eq!(p.ratio(), 0.8);
-        p.set_ratio(f32::NAN);
-        assert_eq!(p.ratio(), 0.8);
         let second = p.id(1);
         assert!(p.close(0));
         assert_eq!((p.len(), p.active()), (1, 0));
         // The pane left keeps its id (and so its view).
         assert_eq!(p.id(0), second);
         assert_eq!(p.page(0), Some(&Page::Connections));
-        assert_eq!(p.ratio(), 0.5);
         // Closing the active second pane activates the first.
         p.open_beside(Page::Flux);
         assert_eq!((p.len(), p.active(), p.page(1)), (2, 1, Some(&Page::Flux)));
         assert!(p.close(1));
         assert_eq!((p.active(), p.page(0)), (0, Some(&Page::Connections)));
+    }
+
+    #[test]
+    fn panes_keep_a_usable_width() {
+        assert_eq!(pane_share(0.6, 0.5), 0.6);
+        assert_eq!(pane_share(0.95, 0.5), 0.8);
+        assert_eq!(pane_share(-1., 0.5), 0.2);
+        assert_eq!(pane_share(f32::NAN, 0.7), 0.7);
     }
 
     #[test]

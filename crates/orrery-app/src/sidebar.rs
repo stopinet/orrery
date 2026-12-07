@@ -206,16 +206,21 @@ pub struct Sidebar {
     open: HashMap<GroupId, bool>,
     switcher_open: bool,
     _observe: Subscription,
+    _observe_panes: Subscription,
 }
 
 impl Sidebar {
     pub fn new(state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let _observe = cx.observe(&state, |_, _, cx| cx.notify());
+        // The highlighted item follows the active pane.
+        let panes = state.read(cx).pane_tick.clone();
+        let _observe_panes = cx.observe(&panes, |_, _, cx| cx.notify());
         Self {
             state,
             open: HashMap::new(),
             switcher_open: false,
             _observe,
+            _observe_panes,
         }
     }
 

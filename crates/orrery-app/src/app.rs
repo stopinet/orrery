@@ -33,6 +33,10 @@ pub struct OrreryApp {
     title: Option<String>,
     /// The divider is being dragged.
     resizing: bool,
+    /// The first pane's share of the width (kept here: dragging only lays
+    /// out again, the pages need not hear of it).
+    ratio: f32,
+    _observe_panes: Subscription,
     focus: FocusHandle,
     palette: Option<(Entity<Palette>, Subscription)>,
     frame_stats: Option<FrameStats>,
@@ -43,6 +47,8 @@ impl OrreryApp {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let sidebar = cx.new(|cx| Sidebar::new(state.clone(), cx));
         let _observe = cx.observe(&state, |_, _, cx| cx.notify());
+        let panes = state.read(cx).pane_tick.clone();
+        let _observe_panes = cx.observe(&panes, |_, _, cx| cx.notify());
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         Self {
@@ -51,6 +57,8 @@ impl OrreryApp {
             pages: HashMap::new(),
             title: None,
             resizing: false,
+            ratio: 0.5,
+            _observe_panes,
             focus,
             palette: None,
             frame_stats: std::env::var_os("ORRERY_FRAME_STATS").map(|_| FrameStats::default()),
@@ -100,6 +108,10 @@ impl OrreryApp {
             (0..panes.len()).filter_map(|i| panes.id(i)).collect()
         };
         self.pages.retain(|id, _| ids.contains(id));
+        // A new split starts even.
+        if ids.len() < 2 {
+            self.ratio = 0.5;
+        }
         let views = (0..ids.len())
             .map(|i| self.ensure_page(i, window, cx))
             .collect();
@@ -169,10 +181,8 @@ impl FrameStats {
 impl OrreryApp {
     /// The page, or the panes side by side with headers and a divider.
     fn render_panes(&mut self, views: Vec<AnyView>, cx: &mut Context<Self>) -> AnyElement {
-        let (active, ratio) = {
-            let panes = &self.state.read(cx).panes;
-            (panes.active(), panes.ratio())
-        };
+        let active = self.state.read(cx).panes.active();
+        let ratio = self.ratio;
         let mut views = views.into_iter();
         if views.len() == 1 {
             let view = views.next().unwrap();
@@ -306,7 +316,7 @@ impl Render for OrreryApp {
                 cx.listener(|this, _: &OpenPalette, window, cx| this.toggle_palette(window, cx)),
             )
             .on_action(cx.listener(|this, _: &SplitPane, window, cx| {
-                this.state.update(cx, |s, cx| s.toggle_split(cx));
+                this.state.update(cx, |s, cx| s.split(cx));
                 window.focus(&this.focus, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusOtherPane, window, cx| {
@@ -328,14 +338,13 @@ impl Render for OrreryApp {
                             cx.notify();
                             return;
                         }
+                        // The divider's middle under the pointer.
                         let left = px(SIDEBAR_WIDTH);
                         let width = window.viewport_size().width - left;
                         if width > px(0.) {
-                            let share = (e.position.x - left) / width;
-                            this.state.update(cx, |s, cx| {
-                                s.panes.set_ratio(share);
-                                cx.notify();
-                            });
+                            let share = (e.position.x - px(DIVIDER / 2.) - left) / width;
+                            this.ratio = crate::nav::pane_share(share, this.ratio);
+                            cx.notify();
                         }
                     }))
                     .on_mouse_up(
