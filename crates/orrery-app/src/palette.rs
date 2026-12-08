@@ -374,7 +374,8 @@ impl Palette {
         let mut targets = Vec::new();
         if let Some((action, rest)) = actions::parse_command(&self.query) {
             targets = self.action_targets(action, rest, &searchable, cx);
-        } else if !self.query.trim().is_empty() {
+        }
+        if searches_resources(&self.query) {
             // The watched kinds, plus whatever tables have already loaded
             // (roles, custom resources, ...); no extra watches are started.
             let mut kinds: Vec<Kind> = Kind::SEARCHABLE.to_vec();
@@ -639,6 +640,14 @@ fn act(
     }
 }
 
+/// Whether `query` searches resources: anything but an action with a target
+/// ("restart web"). A bare verb ("run", "pause") still does, as it may be the
+/// start of a name ("runner").
+fn searches_resources(query: &str) -> bool {
+    !query.trim().is_empty()
+        && actions::parse_command(query).is_none_or(|(_, rest)| rest.is_empty())
+}
+
 fn group(label: &'static str, top_border: bool) -> Div {
     div()
         .px(px(18.))
@@ -690,10 +699,7 @@ impl Render for Palette {
         }
         // No resource matched (commands, if any, then come first). An action
         // query ("restart web") lists objects as actions instead.
-        if !self.query.trim().is_empty()
-            && n_resources == 0
-            && actions::parse_command(&self.query).is_none()
-        {
+        if n_resources == 0 && searches_resources(&self.query) {
             list = list.child(group("RESOURCES", seen_command)).child(
                 div()
                     .px(px(18.))

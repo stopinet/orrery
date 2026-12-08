@@ -427,16 +427,19 @@ impl ClusterManager {
     /// when it cannot; the cluster-info channel fires once an answer comes.
     /// Cheap to call on every frame.
     pub fn denied(&self, key: &ObjectKey, action: Action) -> Option<String> {
-        // Run now creates a Job beside the CronJob: asked of jobs there.
+        // Run now reads the CronJob and creates a Job beside it: both are
+        // asked about.
         let target = action.target_kind(key.kind);
         if target != key.kind {
-            let key = ObjectKey::new(
+            let job = ObjectKey::new(
                 key.cluster.clone(),
                 target,
                 key.namespace.as_deref(),
                 &key.name,
             );
-            return self.access_denied(&key, action.verb(), None);
+            return self
+                .access_denied(key, "get", None)
+                .or_else(|| self.access_denied(&job, action.verb(), None));
         }
         self.access_denied(key, action.verb(), None)
     }
@@ -943,13 +946,13 @@ impl ClusterManager {
 /// A workload and the ReplicaSets or ControllerRevisions next to it.
 pub type Revisions = Result<(serde_json::Value, Vec<serde_json::Value>), String>;
 
-/// A short reason for a refused change: the API server's message where there
-/// is one ("pods \"web\" is forbidden: User ... cannot delete ..."), not the
-/// whole error chain.
 /// An action refused by its uid guard.
 const STALE: &str =
     "The object was deleted and created again since the page loaded; nothing was changed";
 
+/// A short reason for a refused change: the API server's message where there
+/// is one ("pods \"web\" is forbidden: User ... cannot delete ..."), not the
+/// whole error chain.
 fn action_error(err: &kube::Error) -> String {
     match err {
         // The uid guard: the object was deleted and created again (a patch

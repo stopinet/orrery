@@ -514,6 +514,7 @@ pub fn job_from_cron(cron: &Value) -> Option<Value> {
             "name": name,
             "uid": uid,
             "controller": true,
+            "blockOwnerDeletion": true,
         }],
     });
     if let Some(ns) = meta.get("namespace") {
@@ -627,6 +628,7 @@ pub fn denial(
         (_, Some("portforward")) => format!("forward ports of {resource}"),
         ("delete", _) => format!("delete {resource}"),
         ("create", _) => format!("create {resource}"),
+        ("get", _) => format!("read {resource}"),
         _ => format!("change {resource}"),
     };
     match namespace {
@@ -647,7 +649,8 @@ pub fn parse_command(query: &str) -> Option<(Action, &str)> {
     })?;
     let mut rest = rest.trim_start();
     // The label's second word may be typed or left out: "delete pod web" and
-    // "delete web", "run now backup" and "run backup".
+    // "delete web", "run now backup" and "run backup". So "run now" alone
+    // searches for nothing yet; a CronJob called "now" is "run now now".
     if let Some((_, second)) = action.label().split_once(' ') {
         if let Some((word, after)) = rest.split_once(char::is_whitespace)
             && word.eq_ignore_ascii_case(second)
@@ -1300,6 +1303,10 @@ mod tests {
             denial("create", "jobs", None, Some("apps")),
             "Your account may not create jobs in apps"
         );
+        assert_eq!(
+            denial("get", "cronjobs", None, Some("apps")),
+            "Your account may not read cronjobs in apps"
+        );
         let shown = Action::RunNow
             .request(&c, "t", None)
             .unwrap()
@@ -1345,7 +1352,7 @@ mod tests {
                     "annotations": {"a": "b", INSTANTIATE_ANNOTATION: "manual"},
                     "ownerReferences": [{
                         "apiVersion": "batch/v1", "kind": "CronJob", "name": "backup",
-                        "uid": "c-1", "controller": true
+                        "uid": "c-1", "controller": true, "blockOwnerDeletion": true
                     }]
                 },
                 "spec": {"backoffLimit": 2, "template": {"spec": {"containers": []}}}

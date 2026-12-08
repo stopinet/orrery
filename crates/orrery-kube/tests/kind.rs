@@ -900,6 +900,27 @@ fn permissions_are_asked_of_the_cluster_before_a_change() {
             },
         );
 
+        // Run now is asked as creating Jobs (`view` may read the CronJob);
+        // a cordon as changing nodes, which have no namespace.
+        let cron = key(&viewer, Kind::CronJob, "anything");
+        wait_for(
+            "the viewer's run now denied",
+            Duration::from_secs(10),
+            || {
+                m.denied(&cron, Action::RunNow).as_deref()
+                    == Some("Your account may not create jobs in payments")
+            },
+        );
+        let node = ObjectKey::new(viewer.clone(), Kind::Node, None, "anything");
+        wait_for(
+            "the viewer's cordon denied",
+            Duration::from_secs(10),
+            || {
+                m.denied(&node, Action::Cordon).as_deref()
+                    == Some("Your account may not change nodes")
+            },
+        );
+
         // The admin may; the answer stays "not denied" once it came.
         let admin = key(&dev(), Kind::Deployment, "payment-api");
         assert_eq!(m.denied(&admin, Action::Restart), None);
@@ -1703,9 +1724,6 @@ fn pause_run_now_and_cordon() {
             store.get(&ckey).is_some()
         });
         let c = store.get(&ckey).unwrap();
-        wait_for("run now allowed", Duration::from_secs(10), || {
-            m.denied(&ckey, Action::RunNow).is_none()
-        });
         let mut stale = (*c).clone();
         stale.uid = "00000000-0000-0000-0000-000000000000".into();
         let err = act(&stale, Action::RunNow).unwrap_err();

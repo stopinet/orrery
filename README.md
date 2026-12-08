@@ -192,8 +192,9 @@ view across clusters.
   *Run now* on CronJobs (as `kubectl create job --from=cronjob/…`: a Job named
   `<cronjob>-manual-<random>` from the job template read fresh when sent, with the
   `cronjob.kubernetes.io/instantiate: manual` annotation and the CronJob as its
-  owner; it runs even while the CronJob is suspended, and needs permission to
-  create Jobs), *Cordon* and *Uncordon* on nodes (as `kubectl cordon` and
+  owner, which blocks the CronJob's foreground deletion until the Job is gone; it
+  runs even while the CronJob is suspended, and needs permission to read the
+  CronJob and create Jobs), *Cordon* and *Uncordon* on nodes (as `kubectl cordon` and
   `uncordon`: `spec.unschedulable`; nothing is drained) and *Delete pod* on pods. Each
   asks first in a dialog that names the cluster, says what will happen (a pod
   nothing owns is gone for good; anything managing the object from Git may put it
@@ -337,7 +338,8 @@ view across clusters.
   lists what it can be made on across clusters: `restart pay`, `scale web`,
   `pause web`, `run now backup` (or `run backup`), `cordon worker-2`,
   `reconcile apps`, `delete pod web` (or `delete web`); the Flux kinds are watched for it where served.
-  Those that cannot be made now are listed last with the reason. Each opens the same
+  Those that cannot be made now are listed last with the reason. A verb alone
+  (`run`, `pause`) still searches resources, as it may begin a name. Each opens the same
   confirmation dialog as its button. *Allow changes to production* and *Lock
   production* are commands for every production cluster.
 
