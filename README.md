@@ -175,15 +175,18 @@ view across clusters.
   sources (as `flux reconcile`, `flux suspend` and `flux resume`: the
   `reconcile.fluxcd.io/requestedAt` annotation and `spec.suspend`; a suspended
   object offers only Resume), *Suspend* and *Resume* on CronJobs (`spec.suspend`;
-  Jobs already running carry on), *Restart* on Deployments, StatefulSets and
+  Jobs already running carry on, and a run missed while suspended may start at
+  once on resume unless its `startingDeadlineSeconds` has passed), *Restart* on Deployments, StatefulSets and
   DaemonSets (as `kubectl rollout restart`: the pod template's
   `kubectl.kubernetes.io/restartedAt` annotation), *Scale* on Deployments and
   StatefulSets (`spec.replicas`, typed in the dialog from the current count, 0 to
-  10000; zero turns the button red, and the dialog warns that an autoscaler sets
-  the count again), *Roll back to this* on a revision in the Revisions tab (as
+  10000; zero turns the button red, Enter does not send, and the dialog warns
+  that an autoscaler sets the count again), *Roll back to this* on a revision in the Revisions tab (as
   `kubectl rollout undo --to-revision`: a strategic merge patch that replaces the
   pod template whole with the revision's, without its `pod-template-hash` label;
-  refused on a paused Deployment, as kubectl does) and *Delete pod* on pods. Each
+  annotations such as `kubernetes.io/change-cause` are left as they are; greyed
+  out on a paused Deployment and on an `OnDelete` workload, and on a revision with
+  the current pod template, which kubectl skips) and *Delete pod* on pods. Each
   asks first in a dialog that names the cluster, says what will happen (a pod
   nothing owns is gone for good; anything managing the object from Git may put it
   back) and shows the exact patch or delete; only a click on its button sends it. Each change is one request for that one object,

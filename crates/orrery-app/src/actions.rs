@@ -187,7 +187,7 @@ pub fn open_confirm(
         dialog
             .title(title)
             .w(px(560.))
-            // Only a click on the button (or Enter in a valid count) sends.
+            // Only a click on the button sends; Enter does not close it either.
             .on_ok(|_, _, _| false)
             .child(form.clone())
     });
@@ -222,18 +222,20 @@ impl ConfirmForm {
             .owner_key(&obj)
             .and_then(|k| state.read(cx).store.get(&k));
         let (replicas, sub) = if action == Action::Scale && arg.is_none() {
-            let desired = obj.workload().map(|w| w.desired).unwrap_or(0);
-            let input = cx.new(|cx| InputState::new(window, cx).default_value(desired.to_string()));
-            let sub =
-                cx.subscribe_in(
-                    &input,
-                    window,
-                    |this, _, ev: &InputEvent, window, cx| match ev {
-                        InputEvent::Change => cx.notify(),
-                        InputEvent::PressEnter { .. } => this.confirm(window, cx),
-                        _ => {}
-                    },
-                );
+            // Empty when the count is not known, rather than a zero that
+            // would stop every pod.
+            let desired = obj
+                .workload()
+                .map(|w| w.desired.to_string())
+                .unwrap_or_default();
+            let input = cx.new(|cx| InputState::new(window, cx).default_value(desired));
+            // Enter does not send: scaling to zero, above all on production,
+            // takes a click on the red button.
+            let sub = cx.subscribe_in(&input, window, |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify()
+                }
+            });
             (Some(input), Some(sub))
         } else {
             (None, None)
@@ -265,7 +267,11 @@ impl ConfirmForm {
 
     fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let arg = self.arg(cx);
-        if arg.is_none() && self.action.needs_arg() {
+        if self
+            .action
+            .request(&self.obj, &self.now, arg.as_ref())
+            .is_none()
+        {
             return;
         }
         window.close_dialog(cx);
@@ -278,7 +284,6 @@ impl Render for ConfirmForm {
         let key = &self.obj.key;
         let kind = key.kind.meta().kind;
         let arg = self.arg(cx);
-        let ready = arg.is_some() || !self.action.needs_arg();
         let explain = self
             .action
             .explain(&self.obj, self.owner.as_deref(), arg.as_ref());
@@ -286,6 +291,9 @@ impl Render for ConfirmForm {
             .action
             .request(&self.obj, &self.now, arg.as_ref())
             .map(|r| r.describe(key));
+        // Sendable only when there is a request to send: a count typed, a
+        // revision with a template.
+        let ready = change.is_some();
         let place = h_flex()
             .gap(px(8.))
             .text_size(px(12.5))

@@ -177,7 +177,8 @@ impl Action {
                  Jobs already running carry on."
                 .to_string(),
             Action::Resume if cron => {
-                "The CronJob starts Jobs on its schedule again, from the next scheduled time."
+                "The CronJob starts Jobs on its schedule again. A run missed while it was \
+                 suspended may start at once, unless its startingDeadlineSeconds has passed."
                     .to_string()
             }
             Action::Scale => {
@@ -202,9 +203,9 @@ impl Action {
                 };
                 format!(
                     "Puts the pod template of {to} back in place, as kubectl rollout undo \
-                     does: a new rollout replaces the pods. Replicas and the rest of the \
-                     {kind} stay as they are, and anything managing it from Git (Flux, \
-                     Argo CD) may put its own template back."
+                     does with the template: a new rollout replaces the pods. Replicas, \
+                     annotations and the rest of the {kind} stay as they are, and anything \
+                     managing it from Git (Flux, Argo CD) may put its own template back."
                 )
             }
             Action::Reconcile => format!(
@@ -312,6 +313,9 @@ impl Action {
             ),
             Action::Restart if w.on_delete => Some(
                 "Its update strategy is OnDelete: pods are replaced only when deleted, so a restart would replace none",
+            ),
+            Action::Rollback if w.on_delete => Some(
+                "Its update strategy is OnDelete: pods are replaced only when deleted, so a roll back would replace none",
             ),
             // As kubectl, which refuses to roll back a paused Deployment.
             Action::Rollback if w.paused => {
@@ -934,12 +938,21 @@ mod tests {
         );
         assert_eq!(Action::Rollback.blocked(&d), None);
         info.paused = true;
-        let paused = workload(Kind::Deployment, info);
+        let paused = workload(Kind::Deployment, info.clone());
         assert!(
             Action::Rollback
                 .blocked(&paused)
                 .unwrap()
                 .contains("paused")
+        );
+        info.paused = false;
+        info.on_delete = true;
+        let on_delete = workload(Kind::StatefulSet, info);
+        assert!(
+            Action::Rollback
+                .blocked(&on_delete)
+                .unwrap()
+                .contains("OnDelete")
         );
         // Offered on a revision, not as a button or palette command.
         assert!(!Action::ALL.contains(&Action::Rollback));

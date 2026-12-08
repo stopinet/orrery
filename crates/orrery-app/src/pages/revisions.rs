@@ -222,28 +222,40 @@ impl RevisionsPanel {
             )
             .when(rev.current, |d| d.child(tone_pill("Current", Tone::Ok)))
             .child(div().flex_1());
+        // A revision without a template (an odd item) offers no roll back.
         if !rev.current
+            && rev.restore.is_object()
             && let Some(obj) = self.state.read(cx).store.get(&self.key)
             && Action::Rollback.kinds().contains(&obj.key.kind)
         {
-            let arg = Arg::Revision(RollbackTo {
-                number: rev.number,
-                template: rev.restore.clone(),
-            });
-            header = header.child(
+            let id = SharedString::from(format!("rev-rollback-{}", rev.name));
+            let same = entries
+                .iter()
+                .any(|e| e.revision.current && e.revision.template == rev.template);
+            let btn = if same {
+                // As kubectl, which skips such a roll back.
+                disabled_btn(id, "Roll back to this").tooltip(|window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(
+                        "Same pod template as the current revision: nothing would change",
+                    )
+                    .build(window, cx)
+                })
+            } else {
+                let arg = Arg::Revision(RollbackTo {
+                    number: rev.number,
+                    template: rev.restore.clone(),
+                });
                 crate::actions::arg_btn(
                     &self.state,
                     &obj,
                     Action::Rollback,
                     Some(arg),
-                    SharedString::from(format!("rev-rollback-{}", rev.name)),
+                    id,
                     "Roll back to this",
                     cx,
                 )
-                .h(px(24.))
-                .px(px(8.))
-                .text_size(px(11.5)),
-            );
+            };
+            header = header.child(btn.h(px(24.)).px(px(8.)).text_size(px(11.5)));
         }
         if let Some(r) = rev.replicas {
             header = header.child(
