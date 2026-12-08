@@ -775,13 +775,10 @@ impl ClusterManager {
     /// [`orrery_core::edit::not_editable`]), or the account may not update
     /// it. Asks the cluster like [`Self::denied`].
     pub fn edit_blocked(&self, key: &ObjectKey) -> Option<String> {
-        if let Some(why) = orrery_core::edit::not_editable(key.kind) {
-            return Some(why.to_string());
-        }
-        if let Some(why) = self.change_blocked(&key.cluster) {
-            return Some(why.to_string());
-        }
+        // What allowing changes would not fix comes first: told "read-only"
+        // the user would allow changes only to be refused again.
         self.edit_denied(key)
+            .or_else(|| self.change_blocked(&key.cluster).map(str::to_string))
     }
 
     /// Why `key` could not be edited even with changes allowed: the kind

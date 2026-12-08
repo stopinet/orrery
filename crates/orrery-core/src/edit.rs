@@ -88,10 +88,7 @@ fn to_json(y: Yaml) -> Result<Value, String> {
         Yaml::Boolean(b) => Value::Bool(b),
         Yaml::Integer(i) => Value::from(i),
         Yaml::String(s) => Value::String(s),
-        Yaml::Real(s) => match s.parse::<f64>().ok().and_then(Number::from_f64) {
-            Some(n) => Value::Number(n),
-            None => return Err(format!("{s} is not a number JSON can hold")),
-        },
+        Yaml::Real(s) => number(&s)?,
         Yaml::Array(items) => {
             Value::Array(items.into_iter().map(to_json).collect::<Result<_, _>>()?)
         }
@@ -112,6 +109,48 @@ fn to_json(y: Yaml) -> Result<Value, String> {
         Yaml::Alias(_) => return Err("YAML aliases (*name) are not supported".into()),
         Yaml::BadValue => return Err("The YAML holds a value that cannot be read".into()),
     })
+}
+
+/// A number the YAML reader left as text: an integer too large for i64,
+/// or a float. Integers stay integers (never rounded through a float), and
+/// an exponent without a decimal point that comes out whole is one too
+/// (`1e3` is 1000, as an int32 field wants it).
+fn number(s: &str) -> Result<Value, String> {
+    let digits = s.strip_prefix(['+', '-']).unwrap_or(s);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        return s
+            .trim_start_matches('+')
+            .parse::<u64>()
+            .map(Value::from)
+            .map_err(|_| format!("{s} is too large a number"));
+    }
+    let f = s
+        .parse::<f64>()
+        .ok()
+        .filter(|f| f.is_finite())
+        .ok_or_else(|| format!("{s} is not a number JSON can hold"))?;
+    if !s.contains('.') && f.fract() == 0.0 && f.abs() < 9.0e15 {
+        return Ok(Value::from(f as i64));
+    }
+    Number::from_f64(f)
+        .map(Value::Number)
+        .ok_or_else(|| format!("{s} is not a number JSON can hold"))
+}
+
+/// Refusal of an edit whose object was deleted and created again.
+pub const RECREATED: &str =
+    "The object was deleted and created again since you started editing; nothing was saved";
+
+/// The newer copy of the object to continue an edit against (after a change
+/// made meanwhile): refused when it is another object by the same name, or
+/// one that cannot be edited (see [`start`]).
+pub fn rebase(base: &Value, newer: Value) -> Result<Value, String> {
+    let uid = |v: &Value| v.pointer("/metadata/uid").cloned();
+    if uid(base) != uid(&newer) {
+        return Err(RECREATED.into());
+    }
+    start(&newer)?;
+    Ok(newer)
 }
 
 /// A checked edit, ready to send.
@@ -286,6 +325,38 @@ mod tests {
         assert_eq!(v["80"], "port");
         assert_eq!(v["n"], -3);
         assert!(parse("a: .nan\n").is_err());
+    }
+
+    #[test]
+    fn numbers_keep_their_value() {
+        let v = parse(
+            "big: 18446744073709551615\nneg: -9223372036854775808\nexp: 1e3\nf: 1.0\nh: 0.5e1\n",
+        )
+        .unwrap();
+        assert_eq!(v["big"], json!(u64::MAX));
+        assert_eq!(v["neg"], json!(i64::MIN));
+        assert!(v["exp"].is_i64() && v["exp"] == 1000);
+        assert!(v["f"].is_f64() && v["f"] == 1.0);
+        assert!(v["h"].is_f64() && v["h"] == 5.0);
+        assert!(
+            parse("x: 99999999999999999999\n")
+                .unwrap_err()
+                .contains("too large")
+        );
+        assert!(parse("x: .inf\n").is_err());
+    }
+
+    #[test]
+    fn an_edit_continues_only_on_the_same_object() {
+        let base = deployment();
+        let mut newer = base.clone();
+        newer["metadata"]["resourceVersion"] = json!("42");
+        newer["spec"]["replicas"] = json!(3);
+        assert_eq!(rebase(&base, newer.clone()).unwrap(), newer);
+        // Deleted and created again: another uid.
+        let mut other = newer.clone();
+        other["metadata"]["uid"] = json!("u-2");
+        assert_eq!(rebase(&base, other).unwrap_err(), RECREATED);
     }
 
     #[test]

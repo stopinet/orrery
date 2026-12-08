@@ -45,6 +45,8 @@ enum Stage {
     Typing,
     /// The dry run is out.
     Checking,
+    /// Fetching the newer object to continue against (the text is kept).
+    Reloading,
     Review(Reviewed),
     Saving(Reviewed),
 }
@@ -206,7 +208,12 @@ impl DetailPage {
         let Some(e) = &mut self.edit else {
             return;
         };
-        let Stage::Review(reviewed) = std::mem::replace(&mut e.stage, Stage::Starting) else {
+        // Only from Review (a second click lands before Save is redrawn
+        // as Saving…).
+        if !matches!(e.stage, Stage::Review(_)) {
+            return;
+        }
+        let Stage::Review(reviewed) = std::mem::replace(&mut e.stage, Stage::Typing) else {
             return;
         };
         let rx = self
@@ -241,17 +248,21 @@ impl DetailPage {
     fn rebase_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx = self.state.read(cx).manager.fetch_object(&self.key);
         if let Some(e) = &mut self.edit {
-            e.stage = Stage::Checking;
+            e.stage = Stage::Reloading;
+            e.error = None;
+            e.stale = false;
         }
         self._edit_task = Some(cx.spawn_in(window, async move |this, cx| {
             let fetched = rx.await.unwrap_or_else(|_| Err("request cancelled".into()));
             let _ = this.update(cx, |p, cx| {
-                if let Some(e) = &mut p.edit {
-                    match fetched {
+                if let Some(e) = &mut p.edit
+                    && matches!(e.stage, Stage::Reloading)
+                {
+                    // The same object (not one created again under its name),
+                    // and one that can be edited.
+                    match fetched.and_then(|newer| edit::rebase(&e.base, newer)) {
                         Ok(base) => {
                             e.base = base;
-                            e.error = None;
-                            e.stale = false;
                             e.stage = Stage::Typing;
                         }
                         Err(why) => e.refused(why),
@@ -269,11 +280,14 @@ impl DetailPage {
             return div().into_any_element();
         };
         let production = self.key.cluster.is_production();
-        let mut bar = h_flex().gap(px(8.)).child(
+        // Once Save is sent it cannot be called back: no Cancel then.
+        let cancel = if matches!(e.stage, Stage::Saving(_)) {
+            disabled_btn("yaml-cancel", "Cancel")
+        } else {
             btn("yaml-cancel", "Cancel")
-                .h(px(30.))
-                .on_click(cx.listener(|this, _, window, cx| this.cancel_edit(window, cx))),
-        );
+                .on_click(cx.listener(|this, _, window, cx| this.cancel_edit(window, cx)))
+        };
+        let mut bar = h_flex().gap(px(8.)).child(cancel.h(px(30.)));
         let note: String = match &e.stage {
             Stage::Starting => {
                 bar = bar.child(disabled_btn("yaml-review", "Loading…").h(px(30.)));
@@ -290,6 +304,10 @@ impl DetailPage {
             Stage::Checking => {
                 bar = bar.child(disabled_btn("yaml-review", "Checking…").h(px(30.)));
                 "Asking the cluster to try it without saving".into()
+            }
+            Stage::Reloading => {
+                bar = bar.child(disabled_btn("yaml-review", "Reloading…").h(px(30.)));
+                "Fetching the object as it is now; your text stays".into()
             }
             Stage::Review(r) => {
                 let save = if production {
@@ -336,6 +354,13 @@ impl DetailPage {
     pub(super) fn edit_error(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let e = self.edit.as_ref()?;
         let why = e.error.clone()?;
+        // Locked meanwhile (from another page or pane): allow again here
+        // without losing the text.
+        let manager = &self.state.read(cx).manager;
+        let cluster = &self.key.cluster;
+        let locked =
+            orrery_core::actions::needs_unlock(cluster) && !manager.changes_allowed(cluster);
+        let (state, id) = (self.state.clone(), cluster.clone());
         Some(
             h_flex()
                 .gap(px(10.))
@@ -346,6 +371,15 @@ impl DetailPage {
                 .text_size(px(12.5))
                 .text_color(c(DANGER_TEXT))
                 .child(div().flex_1().min_w_0().child(why))
+                .when(locked, |d| {
+                    d.child(
+                        btn("yaml-unlock-again", "Allow changes…")
+                            .h(px(28.))
+                            .on_click(move |_, window, cx| {
+                                open_unlock(state.clone(), id.clone(), window, cx)
+                            }),
+                    )
+                })
                 .when(e.stale, |d| {
                     d.child(
                         btn("yaml-rebase", "Reload and keep my edits")
