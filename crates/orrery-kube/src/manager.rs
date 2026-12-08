@@ -427,6 +427,17 @@ impl ClusterManager {
     /// when it cannot; the cluster-info channel fires once an answer comes.
     /// Cheap to call on every frame.
     pub fn denied(&self, key: &ObjectKey, action: Action) -> Option<String> {
+        // Run now creates a Job beside the CronJob: asked of jobs there.
+        let target = action.target_kind(key.kind);
+        if target != key.kind {
+            let key = ObjectKey::new(
+                key.cluster.clone(),
+                target,
+                key.namespace.as_deref(),
+                &key.name,
+            );
+            return self.access_denied(&key, action.verb(), None);
+        }
         self.access_denied(key, action.verb(), None)
     }
 
@@ -767,6 +778,25 @@ impl ClusterManager {
                         };
                         api.delete(&key.name, &params).await.map(drop)
                     }
+                    Request::CreateJobFrom { uid } => {
+                        // The job template is read fresh, from the CronJob
+                        // the dialog was about.
+                        let cron = api.get(&key.name).await.map_err(|e| action_error(&e))?;
+                        if cron.metadata.uid.as_deref() != Some(uid.as_str()) {
+                            return Err(STALE.to_string());
+                        }
+                        let cron = serde_json::to_value(&cron).map_err(|e| e.to_string())?;
+                        let job = orrery_core::actions::job_from_cron(&cron)
+                            .ok_or("The CronJob has no job template")?;
+                        let job: DynamicObject =
+                            serde_json::from_value(job).map_err(|e| e.to_string())?;
+                        let jobs = dynamic_api(&session, Kind::Job, key.namespace.as_deref())?;
+                        let params = PostParams {
+                            field_manager: Some(FIELD_MANAGER.into()),
+                            ..Default::default()
+                        };
+                        jobs.create(&params, &job).await.map(drop)
+                    }
                 }
                 .map_err(|e| action_error(&e))
             }
@@ -916,6 +946,10 @@ pub type Revisions = Result<(serde_json::Value, Vec<serde_json::Value>), String>
 /// A short reason for a refused change: the API server's message where there
 /// is one ("pods \"web\" is forbidden: User ... cannot delete ..."), not the
 /// whole error chain.
+/// An action refused by its uid guard.
+const STALE: &str =
+    "The object was deleted and created again since the page loaded; nothing was changed";
+
 fn action_error(err: &kube::Error) -> String {
     match err {
         // The uid guard: the object was deleted and created again (a patch
@@ -926,8 +960,7 @@ fn action_error(err: &kube::Error) -> String {
                     && (status.message.contains("Precondition failed: UID")
                         || status.message.contains("UID in the precondition"))) =>
         {
-            "The object was deleted and created again since the page loaded; nothing was changed"
-                .into()
+            STALE.into()
         }
         kube::Error::Api(status) if status.code == 409 && status.reason == "Conflict" => {
             format!("{}; nothing was changed", capitalized(&status.message))

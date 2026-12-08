@@ -1,5 +1,6 @@
 //! The action buttons (reconcile, suspend and resume a Flux object or a
-//! CronJob, restart or scale a workload, roll it back, delete a pod) of the
+//! CronJob, restart, scale, pause or roll back a workload, run a CronJob now,
+//! cordon a node, delete a pod) of the
 //! detail page, the Revisions tab and the Flux overview, the
 //! dialog that confirms each one and the switch that allows changes to a
 //! production cluster. The command palette opens the same dialog.
@@ -493,10 +494,10 @@ impl Render for UnlockForm {
                     .child(pill("Production", c(DANGER_TEXT), c(DANGER_BG))),
             )
             .child(div().text_size(px(13.)).text_color(c(TEXT_SOFT)).child(
-                "Reconcile, Suspend, Resume, Restart, Scale, Roll back, Delete pod, Edit \
-                         YAML and pod shells become available for this cluster until you lock \
-                         it again or quit Orrery. Each change still asks first; locking closes \
-                         open shells.",
+                "Every action (reconcile, suspend, resume, pause, restart, scale, roll back, \
+                 run now, cordon, delete pod), Edit YAML and pod shells become available \
+                 for this cluster until you lock it again or quit Orrery. Each change still \
+                 asks first; locking closes open shells.",
             ))
             .child(caption("Type the context name to confirm"))
             .child(Input::new(&self.input))

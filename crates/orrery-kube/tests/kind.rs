@@ -1540,13 +1540,16 @@ fn scale_roll_back_and_cron_jobs_suspend() {
             store.get(&ckey).is_some()
         });
         let c = store.get(&ckey).unwrap();
-        assert_eq!(orrery_core::actions::available(&c), vec![Action::Suspend]);
+        assert_eq!(
+            orrery_core::actions::available(&c),
+            vec![Action::Suspend, Action::RunNow]
+        );
         act(&c, Action::Suspend, None).unwrap();
         assert_eq!(fetch(&ckey)["spec"]["suspend"], true);
         wait_for("suspended in store", Duration::from_secs(10), || {
             store
                 .get(&ckey)
-                .is_some_and(|o| orrery_core::actions::available(&o) == vec![Action::Resume])
+                .is_some_and(|o| orrery_core::actions::available(&o)[0] == Action::Resume)
         });
         act(&c, Action::Resume, None).unwrap();
         assert_eq!(fetch(&ckey)["spec"]["suspend"], false);
@@ -1567,6 +1570,205 @@ fn scale_roll_back_and_cron_jobs_suspend() {
         let mut pd = (*store.get(&pkey).unwrap()).clone();
         pd.uid = "00000000-0000-0000-0000-000000000000".into();
         let err = act(&pd, Action::Scale, Some(Arg::Replicas(0))).unwrap_err();
+        assert!(err.contains("read-only"), "{err}");
+    }));
+    cleanup();
+    if let Err(e) = result {
+        std::panic::resume_unwind(e);
+    }
+}
+
+#[test]
+#[ignore]
+fn pause_run_now_and_cordon() {
+    use k8s_openapi::api::apps::v1::Deployment;
+    use k8s_openapi::api::batch::v1::{CronJob, Job};
+    use k8s_openapi::api::core::v1::Node;
+    use orrery_core::actions::{Action, INSTANTIATE_ANNOTATION};
+
+    let m = manager();
+    let store = m.store();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let client = dev_client(&rt);
+    let act = |obj: &orrery_core::Object, a: Action| rt.block_on(m.act(obj, a, None)).unwrap();
+    let fetch = |key: &ObjectKey| rt.block_on(m.fetch_object(key)).unwrap().unwrap();
+
+    let deployments: Api<Deployment> = Api::namespaced(client.clone(), "default");
+    let cronjobs: Api<CronJob> = Api::namespaced(client.clone(), "default");
+    let jobs: Api<Job> = Api::namespaced(client.clone(), "default");
+    let nodes: Api<Node> = Api::all(client.clone());
+    let image = rt
+        .block_on(Api::<Deployment>::namespaced(client.clone(), "payments").get("cache"))
+        .unwrap()
+        .spec
+        .and_then(|s| s.template.spec)
+        .map(|p| p.containers[0].image.clone().unwrap())
+        .unwrap();
+    let name = format!("orrery-pause-{}", std::process::id());
+    let d: Deployment = serde_json::from_value(serde_json::json!({
+        "metadata": {"name": name},
+        "spec": {
+            "replicas": 1,
+            "selector": {"matchLabels": {"app": name}},
+            "template": {
+                "metadata": {"labels": {"app": name}},
+                "spec": {"containers": [{
+                    "name": "main", "image": image,
+                    "command": ["sh", "-c", "sleep 3600"]
+                }]}
+            }
+        }
+    }))
+    .unwrap();
+    let cj: CronJob = serde_json::from_value(serde_json::json!({
+        "metadata": {"name": name},
+        "spec": {
+            "schedule": "0 0 1 1 *",
+            "suspend": true,
+            "jobTemplate": {
+                "metadata": {"labels": {"orrery-test": name}},
+                "spec": {"template": {"spec": {
+                    "restartPolicy": "Never",
+                    "containers": [{"name": "main", "image": image, "command": ["true"]}]
+                }}}
+            }
+        }
+    }))
+    .unwrap();
+    rt.block_on(deployments.create(&PostParams::default(), &d))
+        .unwrap();
+    rt.block_on(cronjobs.create(&PostParams::default(), &cj))
+        .unwrap();
+    let node_name = rt.block_on(nodes.list(&Default::default())).unwrap().items[0]
+        .metadata
+        .name
+        .clone()
+        .unwrap();
+    let selector = format!("orrery-test={name}");
+    let manual_jobs = || {
+        rt.block_on(jobs.list(&kube::api::ListParams::default().labels(&selector)))
+            .unwrap()
+            .items
+    };
+    let cleanup = || {
+        let _ = rt.block_on(deployments.delete(&name, &DeleteParams::default()));
+        let _ = rt.block_on(cronjobs.delete(&name, &DeleteParams::background()));
+        let _ = rt.block_on(jobs.delete_collection(
+            &DeleteParams::background(),
+            &kube::api::ListParams::default().labels(&selector),
+        ));
+        // Never leave the dev cluster's node cordoned.
+        let body = serde_json::json!({"spec": {"unschedulable": false}});
+        let _ = rt.block_on(nodes.patch(
+            &node_name,
+            &kube::api::PatchParams::default(),
+            &kube::api::Patch::Merge(&body),
+        ));
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        m.watch(&[dev()], &[Kind::Deployment, Kind::CronJob, Kind::Node]);
+
+        // Pause and resume a Deployment's rollout.
+        let key = ObjectKey::new(dev(), Kind::Deployment, Some("default"), &name);
+        wait_for("deployment in store", Duration::from_secs(20), || {
+            store.get(&key).is_some()
+        });
+        let deploy = store.get(&key).unwrap();
+        act(&deploy, Action::Pause).unwrap();
+        assert_eq!(fetch(&key)["spec"]["paused"], true);
+        wait_for("paused in store", Duration::from_secs(10), || {
+            store
+                .get(&key)
+                .is_some_and(|o| orrery_core::actions::available(&o).contains(&Action::Resume))
+        });
+        let err = act(&deploy, Action::Restart).unwrap_err();
+        assert!(err.contains("paused"), "{err}");
+        act(&deploy, Action::Resume).unwrap();
+        let v = fetch(&key);
+        // false is left out by the API server.
+        assert!(v["spec"].get("paused").is_none_or(|p| p == false), "{v}");
+        assert!(
+            v["metadata"]
+                .get("annotations")
+                .is_none_or(|a| a.get(orrery_core::actions::RECONCILE_ANNOTATION).is_none()),
+            "no Flux annotation on a Deployment: {v}"
+        );
+
+        // Run a suspended CronJob now: a Job owned by it, with kubectl's annotation.
+        let ckey = ObjectKey::new(dev(), Kind::CronJob, Some("default"), &name);
+        wait_for("cronjob in store", Duration::from_secs(20), || {
+            store.get(&ckey).is_some()
+        });
+        let c = store.get(&ckey).unwrap();
+        wait_for("run now allowed", Duration::from_secs(10), || {
+            m.denied(&ckey, Action::RunNow).is_none()
+        });
+        let mut stale = (*c).clone();
+        stale.uid = "00000000-0000-0000-0000-000000000000".into();
+        let err = act(&stale, Action::RunNow).unwrap_err();
+        assert!(err.contains("created again"), "{err}");
+        assert!(manual_jobs().is_empty(), "a stale run created a Job");
+        act(&c, Action::RunNow).unwrap();
+        let made = manual_jobs();
+        assert_eq!(made.len(), 1);
+        let job = &made[0];
+        assert!(
+            job.metadata
+                .name
+                .as_deref()
+                .is_some_and(|n| n.starts_with(&format!("{name}-manual-"))),
+            "{:?}",
+            job.metadata.name
+        );
+        assert_eq!(
+            job.metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(INSTANTIATE_ANNOTATION))
+                .map(String::as_str),
+            Some("manual")
+        );
+        let owner = &job.metadata.owner_references.as_ref().unwrap()[0];
+        assert_eq!(
+            (owner.kind.as_str(), owner.name.as_str(), owner.uid.as_str()),
+            ("CronJob", name.as_str(), c.uid.as_str())
+        );
+        assert_eq!(owner.controller, Some(true));
+        assert_eq!(fetch(&ckey)["spec"]["suspend"], true, "still suspended");
+
+        // Cordon and uncordon the node.
+        let nkey = ObjectKey::new(dev(), Kind::Node, None, &node_name);
+        wait_for("node in store", Duration::from_secs(20), || {
+            store.get(&nkey).is_some()
+        });
+        let node = store.get(&nkey).unwrap();
+        assert_eq!(orrery_core::actions::available(&node), vec![Action::Cordon]);
+        act(&node, Action::Cordon).unwrap();
+        assert_eq!(fetch(&nkey)["spec"]["unschedulable"], true);
+        wait_for("cordoned in store", Duration::from_secs(10), || {
+            store
+                .get(&nkey)
+                .is_some_and(|o| orrery_core::actions::available(&o) == vec![Action::Uncordon])
+        });
+        act(&node, Action::Uncordon).unwrap();
+        assert!(
+            fetch(&nkey)["spec"]
+                .get("unschedulable")
+                .is_none_or(|v| v == false),
+            "uncordoned"
+        );
+
+        // Production refuses a cordon until changes are allowed.
+        m.watch(&[prod()], &[Kind::Node]);
+        wait_for("prod node in store", Duration::from_secs(20), || {
+            !store.list(&[prod()], Kind::Node).is_empty()
+        });
+        let mut pn = (*store.list(&[prod()], Kind::Node)[0]).clone();
+        pn.uid = "00000000-0000-0000-0000-000000000000".into();
+        let err = act(&pn, Action::Cordon).unwrap_err();
         assert!(err.contains("read-only"), "{err}");
     }));
     cleanup();

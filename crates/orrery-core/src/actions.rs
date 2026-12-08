@@ -3,9 +3,10 @@
 //! Besides editing an object's YAML (see [`crate::edit`]), these are the "I
 //! found the problem, now nudge it" actions: ask Flux to reconcile, suspend or
 //! resume it (or a CronJob), restart a workload's pods, scale it, roll it back
-//! to an earlier revision, delete a pod. Each is a single patch or delete of
-//! one object, described here so the confirmation dialog can show the user the
-//! exact change before it is sent.
+//! to an earlier revision, pause or resume a Deployment's rollout, run a
+//! CronJob now, cordon or uncordon a node, delete a pod. Each is a single
+//! patch, delete or create of one object, described here so the confirmation
+//! dialog can show the user the exact change before it is sent.
 //!
 //! Production clusters (see [`crate::cluster::is_production`]) stay read-only
 //! until the user allows changes for that cluster, which lasts until Orrery
@@ -22,6 +23,8 @@ pub const RECONCILE_ANNOTATION: &str = "reconcile.fluxcd.io/requestedAt";
 pub const RESTART_ANNOTATION: &str = "kubectl.kubernetes.io/restartedAt";
 /// Field manager recorded on Orrery's patches.
 pub const FIELD_MANAGER: &str = "orrery";
+/// The annotation `kubectl create job --from=cronjob/…` puts on the Job.
+pub const INSTANTIATE_ANNOTATION: &str = "cronjob.kubernetes.io/instantiate";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Action {
@@ -30,8 +33,17 @@ pub enum Action {
     /// Stop Flux reconciling an object, or a CronJob starting Jobs
     /// (`spec.suspend: true`).
     Suspend,
-    /// Let Flux reconcile it again, right away, or the CronJob run again.
+    /// Let Flux reconcile it again, right away, the CronJob run again, or a
+    /// paused Deployment roll out again (`spec.paused: false`).
     Resume,
+    /// Pause a Deployment's rollout (`spec.paused: true`).
+    Pause,
+    /// Start a Job from a CronJob's job template now.
+    RunNow,
+    /// Mark a node unschedulable.
+    Cordon,
+    /// Let pods be scheduled on a node again.
+    Uncordon,
     /// Replace a workload's pods with a rolling update.
     Restart,
     /// Delete a pod (its controller, if any, creates a new one).
@@ -71,6 +83,9 @@ pub enum Request {
     /// A delete, only if the object still has this uid (a pod recreated under
     /// the same name since the page was drawn is left alone).
     Delete { uid: String },
+    /// A Job created from the CronJob's job template (see [`job_from_cron`]),
+    /// read fresh when sent, only if the CronJob still has this uid.
+    CreateJobFrom { uid: String },
 }
 
 impl Action {
@@ -83,6 +98,10 @@ impl Action {
             Action::DeletePod => "Delete pod",
             Action::Scale => "Scale",
             Action::Rollback => "Roll back",
+            Action::Pause => "Pause",
+            Action::RunNow => "Run now",
+            Action::Cordon => "Cordon",
+            Action::Uncordon => "Uncordon",
         }
     }
 
@@ -91,7 +110,17 @@ impl Action {
     pub fn verb(self) -> &'static str {
         match self {
             Action::DeletePod => "delete",
+            Action::RunNow => "create",
             _ => "patch",
+        }
+    }
+
+    /// The kind whose resource the action changes, when it is not `kind`
+    /// itself: Run now creates a Job.
+    pub fn target_kind(self, kind: Kind) -> Kind {
+        match self {
+            Action::RunNow => Kind::Job,
+            _ => kind,
         }
     }
 
@@ -99,7 +128,11 @@ impl Action {
     pub fn kinds(self) -> &'static [Kind] {
         match self {
             Action::Reconcile => &Kind::FLUX,
-            Action::Suspend | Action::Resume => &SUSPENDABLE,
+            Action::Suspend => &SUSPENDABLE,
+            Action::Resume => &RESUMABLE,
+            Action::Pause => &[Kind::Deployment],
+            Action::RunNow => &[Kind::CronJob],
+            Action::Cordon | Action::Uncordon => &[Kind::Node],
             Action::Restart | Action::Rollback => {
                 &[Kind::Deployment, Kind::StatefulSet, Kind::DaemonSet]
             }
@@ -110,12 +143,16 @@ impl Action {
 
     /// The actions offered as buttons and palette commands. Roll back is
     /// offered on a revision instead (the Revisions tab).
-    pub const ALL: [Action; 6] = [
+    pub const ALL: [Action; 10] = [
         Action::Reconcile,
         Action::Suspend,
         Action::Resume,
+        Action::Pause,
         Action::Restart,
         Action::Scale,
+        Action::RunNow,
+        Action::Cordon,
+        Action::Uncordon,
         Action::DeletePod,
     ];
 
@@ -134,6 +171,10 @@ impl Action {
             Action::DeletePod => "Deleted",
             Action::Scale => "Scaled",
             Action::Rollback => "Roll back started",
+            Action::Pause => "Rollout paused",
+            Action::RunNow => "Job started",
+            Action::Cordon => "Cordoned",
+            Action::Uncordon => "Uncordoned",
         }
     }
 
@@ -152,6 +193,11 @@ impl Action {
     pub fn title(self, obj: &Object, arg: Option<&Arg>) -> String {
         match (self, arg) {
             (Action::DeletePod, _) => format!("Delete pod {}?", obj.key.name),
+            (Action::Pause, _) => format!("Pause the rollout of Deployment {}?", obj.key.name),
+            (Action::Resume, _) if obj.key.kind == Kind::Deployment => {
+                format!("Resume the rollout of Deployment {}?", obj.key.name)
+            }
+            (Action::RunNow, _) => format!("Run CronJob {} now?", obj.key.name),
             (Action::Rollback, Some(Arg::Revision(r))) => format!(
                 "Roll back {} {} to revision {}?",
                 obj.key.kind.meta().kind,
@@ -173,6 +219,32 @@ impl Action {
         let kind = obj.key.kind.meta().kind;
         let cron = obj.key.kind == Kind::CronJob;
         match self {
+            Action::Pause => "The rollout is paused: changes to the pod template (a new image, \
+                 a restart, a roll back) are not rolled out until it is resumed. Running pods \
+                 stay, and scaling still works."
+                .to_string(),
+            Action::Resume if obj.key.kind == Kind::Deployment => {
+                "The rollout carries on: a pod template changed while it was paused rolls \
+                 out now, replacing pods."
+                    .to_string()
+            }
+            Action::RunNow => {
+                let suspended = obj.workload().is_some_and(|w| w.suspend);
+                format!(
+                    "Starts a Job now from this CronJob's job template, as kubectl create job \
+                     --from=cronjob does. It runs alongside any Job already running, whatever \
+                     the concurrency policy, and the schedule is unchanged{}.",
+                    if suspended {
+                        " (the CronJob stays suspended)"
+                    } else {
+                        ""
+                    }
+                )
+            }
+            Action::Cordon => "Marks the node unschedulable: no new pods are placed on it. \
+                 Pods already running on it stay; nothing is drained."
+                .to_string(),
+            Action::Uncordon => "Lets new pods be placed on the node again.".to_string(),
             Action::Suspend if cron => "The CronJob starts no new Jobs until it is resumed. \
                  Jobs already running carry on."
                 .to_string(),
@@ -336,6 +408,21 @@ impl Action {
                 "metadata": { "uid": uid },
                 "spec": { "suspend": false }
             })),
+            Action::Resume if obj.key.kind == Kind::Deployment => Request::MergePatch(json!({
+                "metadata": { "uid": uid },
+                "spec": { "paused": false }
+            })),
+            Action::Pause => Request::MergePatch(json!({
+                "metadata": { "uid": uid },
+                "spec": { "paused": true }
+            })),
+            Action::RunNow => Request::CreateJobFrom {
+                uid: uid.to_string(),
+            },
+            Action::Cordon | Action::Uncordon => Request::MergePatch(json!({
+                "metadata": { "uid": uid },
+                "spec": { "unschedulable": self == Action::Cordon }
+            })),
             Action::Scale => {
                 let Some(Arg::Replicas(n)) = arg else {
                     return None;
@@ -391,6 +478,58 @@ const SUSPENDABLE: [Kind; 6] = [
     Kind::CronJob,
 ];
 
+/// [`SUSPENDABLE`] and paused Deployments.
+const RESUMABLE: [Kind; 7] = [
+    Kind::Kustomization,
+    Kind::HelmRelease,
+    Kind::GitRepository,
+    Kind::HelmRepository,
+    Kind::OciRepository,
+    Kind::CronJob,
+    Kind::Deployment,
+];
+
+/// The Job `kubectl create job --from=cronjob/<name>` makes from `cron` (the
+/// CronJob as the API server returns it): its job template's labels,
+/// annotations and spec, the instantiate annotation, and the CronJob as its
+/// controlling owner (so deleting the CronJob deletes it). The name is
+/// generated by the server from `<name>-manual-`.
+pub fn job_from_cron(cron: &Value) -> Option<Value> {
+    let meta = cron.get("metadata")?;
+    let name = meta.get("name")?.as_str()?;
+    let uid = meta.get("uid")?.as_str()?;
+    let template = cron.pointer("/spec/jobTemplate")?;
+    let mut annotations = template
+        .pointer("/metadata/annotations")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    annotations.insert(INSTANTIATE_ANNOTATION.into(), json!("manual"));
+    let mut metadata = json!({
+        "generateName": format!("{name}-manual-"),
+        "annotations": annotations,
+        "ownerReferences": [{
+            "apiVersion": "batch/v1",
+            "kind": "CronJob",
+            "name": name,
+            "uid": uid,
+            "controller": true,
+        }],
+    });
+    if let Some(ns) = meta.get("namespace") {
+        metadata["namespace"] = ns.clone();
+    }
+    if let Some(labels) = template.pointer("/metadata/labels") {
+        metadata["labels"] = labels.clone();
+    }
+    Some(json!({
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": metadata,
+        "spec": template.get("spec")?.clone(),
+    }))
+}
+
 impl Request {
     /// The change as the dialog shows it: the patch as YAML-ish JSON, or the
     /// delete.
@@ -408,6 +547,12 @@ impl Request {
                 serde_json::to_string_pretty(&shown).unwrap_or_default()
             }
             Request::Delete { .. } => format!("DELETE {} {}", key.kind.meta().kind, key.name),
+            Request::CreateJobFrom { .. } => format!(
+                "CREATE Job {}-manual-… in {}\n  from the job template of CronJob {}, owned by it\n  annotation {INSTANTIATE_ANNOTATION}: manual",
+                key.name,
+                key.namespace(),
+                key.name
+            ),
         }
     }
 }
@@ -424,15 +569,38 @@ pub fn available(obj: &Object) -> Vec<Action> {
                 vec![Action::Reconcile, Action::Suspend]
             }
         }
-        Kind::Deployment | Kind::StatefulSet => vec![Action::Scale, Action::Restart],
+        Kind::Deployment => {
+            let paused = obj.workload().is_some_and(|w| w.paused);
+            vec![
+                Action::Scale,
+                Action::Restart,
+                if paused {
+                    Action::Resume
+                } else {
+                    Action::Pause
+                },
+            ]
+        }
+        Kind::StatefulSet => vec![Action::Scale, Action::Restart],
+        Kind::Node => {
+            let cordoned = matches!(&obj.data, ObjectData::Node(n) if n.unschedulable);
+            vec![if cordoned {
+                Action::Uncordon
+            } else {
+                Action::Cordon
+            }]
+        }
         Kind::DaemonSet => vec![Action::Restart],
         Kind::CronJob => {
             let suspended = obj.workload().is_some_and(|w| w.suspend);
-            vec![if suspended {
-                Action::Resume
-            } else {
-                Action::Suspend
-            }]
+            vec![
+                if suspended {
+                    Action::Resume
+                } else {
+                    Action::Suspend
+                },
+                Action::RunNow,
+            ]
         }
         Kind::Pod => {
             let deleting = matches!(&obj.data, ObjectData::Pod(p) if p.deleting);
@@ -458,6 +626,7 @@ pub fn denial(
         (_, Some("exec")) => format!("open shells in {resource}"),
         (_, Some("portforward")) => format!("forward ports of {resource}"),
         ("delete", _) => format!("delete {resource}"),
+        ("create", _) => format!("create {resource}"),
         _ => format!("change {resource}"),
     };
     match namespace {
@@ -477,13 +646,14 @@ pub fn parse_command(query: &str) -> Option<(Action, &str)> {
         first.eq_ignore_ascii_case(verb)
     })?;
     let mut rest = rest.trim_start();
-    if action == Action::DeletePod {
-        // "delete pod web" and "delete web" both work.
+    // The label's second word may be typed or left out: "delete pod web" and
+    // "delete web", "run now backup" and "run backup".
+    if let Some((_, second)) = action.label().split_once(' ') {
         if let Some((word, after)) = rest.split_once(char::is_whitespace)
-            && word.eq_ignore_ascii_case("pod")
+            && word.eq_ignore_ascii_case(second)
         {
             rest = after.trim_start();
-        } else if rest.eq_ignore_ascii_case("pod") {
+        } else if rest.eq_ignore_ascii_case(second) {
             rest = "";
         }
     }
@@ -553,12 +723,14 @@ mod tests {
 
     #[test]
     fn workloads_restart_and_pods_delete_unless_already_deleting() {
-        for kind in [Kind::Deployment, Kind::StatefulSet] {
-            assert_eq!(
-                available(&obj(kind, ObjectData::Meta)),
-                [Action::Scale, Action::Restart]
-            );
-        }
+        assert_eq!(
+            available(&obj(Kind::Deployment, ObjectData::Meta)),
+            [Action::Scale, Action::Restart, Action::Pause]
+        );
+        assert_eq!(
+            available(&obj(Kind::StatefulSet, ObjectData::Meta)),
+            [Action::Scale, Action::Restart]
+        );
         assert_eq!(
             available(&obj(Kind::DaemonSet, ObjectData::Meta)),
             [Action::Restart]
@@ -835,8 +1007,8 @@ mod tests {
                 },
             )
         };
-        assert_eq!(available(&cron(false)), [Action::Suspend]);
-        assert_eq!(available(&cron(true)), [Action::Resume]);
+        assert_eq!(available(&cron(false)), [Action::Suspend, Action::RunNow]);
+        assert_eq!(available(&cron(true)), [Action::Resume, Action::RunNow]);
         // No Flux annotation on a CronJob.
         assert_eq!(
             Action::Resume.request(&cron(true), "t", None),
@@ -968,6 +1140,14 @@ mod tests {
                         suspend: action == Action::Resume,
                         ..Default::default()
                     }),
+                    Kind::Deployment => ObjectData::Workload(crate::object::WorkloadInfo {
+                        paused: action == Action::Resume,
+                        ..Default::default()
+                    }),
+                    Kind::Node => ObjectData::Node(crate::object::NodeInfo {
+                        unschedulable: action == Action::Uncordon,
+                        ..Default::default()
+                    }),
                     _ => ObjectData::Meta,
                 };
                 let offered = available(&obj(kind, data)).contains(&action);
@@ -1020,5 +1200,161 @@ mod tests {
         ] {
             assert_eq!(parse_replicas(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn deployments_pause_and_resume_their_rollout() {
+        let d = |paused| {
+            workload(
+                Kind::Deployment,
+                crate::object::WorkloadInfo {
+                    paused,
+                    ..Default::default()
+                },
+            )
+        };
+        assert_eq!(
+            available(&d(false)),
+            [Action::Scale, Action::Restart, Action::Pause]
+        );
+        assert_eq!(
+            available(&d(true)),
+            [Action::Scale, Action::Restart, Action::Resume]
+        );
+        assert_eq!(
+            Action::Pause.request(&d(false), "t", None),
+            Some(Request::MergePatch(
+                json!({"metadata": {"uid": "u-1"}, "spec": {"paused": true}})
+            ))
+        );
+        // No Flux annotation, and paused, not suspend.
+        assert_eq!(
+            Action::Resume.request(&d(true), "t", None),
+            Some(Request::MergePatch(
+                json!({"metadata": {"uid": "u-1"}, "spec": {"paused": false}})
+            ))
+        );
+        assert_eq!(
+            Action::Resume.title(&d(true), None),
+            "Resume the rollout of Deployment web?"
+        );
+        assert!(
+            Action::Resume
+                .explain(&d(true), None, None)
+                .contains("rolls out now")
+        );
+        assert!(!Action::Pause.destructive(None));
+        assert_eq!(parse_command("pause web"), Some((Action::Pause, "web")));
+    }
+
+    #[test]
+    fn nodes_cordon_and_uncordon() {
+        let node = |unschedulable| {
+            obj(
+                Kind::Node,
+                ObjectData::Node(crate::object::NodeInfo {
+                    unschedulable,
+                    ..Default::default()
+                }),
+            )
+        };
+        assert_eq!(available(&node(false)), [Action::Cordon]);
+        assert_eq!(available(&node(true)), [Action::Uncordon]);
+        assert_eq!(
+            Action::Cordon.request(&node(false), "t", None),
+            Some(Request::MergePatch(
+                json!({"metadata": {"uid": "u-1"}, "spec": {"unschedulable": true}})
+            ))
+        );
+        assert_eq!(
+            Action::Uncordon.request(&node(true), "t", None),
+            Some(Request::MergePatch(
+                json!({"metadata": {"uid": "u-1"}, "spec": {"unschedulable": false}})
+            ))
+        );
+        assert!(
+            Action::Cordon
+                .explain(&node(false), None, None)
+                .contains("nothing is drained")
+        );
+        assert_eq!(
+            parse_command("uncordon worker-1"),
+            Some((Action::Uncordon, "worker-1"))
+        );
+    }
+
+    #[test]
+    fn run_now_creates_a_job_owned_by_the_cron_job() {
+        let c = workload(Kind::CronJob, crate::object::WorkloadInfo::default());
+        assert_eq!(
+            Action::RunNow.request(&c, "t", None),
+            Some(Request::CreateJobFrom { uid: "u-1".into() })
+        );
+        assert_eq!(Action::RunNow.verb(), "create");
+        assert_eq!(Action::RunNow.target_kind(Kind::CronJob), Kind::Job);
+        assert_eq!(
+            Action::Scale.target_kind(Kind::Deployment),
+            Kind::Deployment
+        );
+        assert_eq!(
+            denial("create", "jobs", None, Some("apps")),
+            "Your account may not create jobs in apps"
+        );
+        let shown = Action::RunNow
+            .request(&c, "t", None)
+            .unwrap()
+            .describe(&c.key);
+        assert!(shown.starts_with("CREATE Job web-manual-"), "{shown}");
+        let suspended = workload(
+            Kind::CronJob,
+            crate::object::WorkloadInfo {
+                suspend: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            Action::RunNow
+                .explain(&suspended, None, None)
+                .contains("stays suspended")
+        );
+        for q in ["run now backup", "run backup", "RUN NOW  backup "] {
+            assert_eq!(parse_command(q), Some((Action::RunNow, "backup")), "{q}");
+        }
+        assert_eq!(parse_command("run now"), Some((Action::RunNow, "")));
+        // "running" is a search, not the action.
+        assert_eq!(parse_command("running"), None);
+
+        let cron = json!({
+            "metadata": {"name": "backup", "namespace": "ops", "uid": "c-1",
+                         "labels": {"team": "x"}},
+            "spec": {"schedule": "0 1 * * *", "jobTemplate": {
+                "metadata": {"labels": {"app": "backup"}, "annotations": {"a": "b"}},
+                "spec": {"backoffLimit": 2, "template": {"spec": {"containers": []}}}
+            }}
+        });
+        let job = job_from_cron(&cron).unwrap();
+        assert_eq!(
+            job,
+            json!({
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {
+                    "generateName": "backup-manual-",
+                    "namespace": "ops",
+                    "labels": {"app": "backup"},
+                    "annotations": {"a": "b", INSTANTIATE_ANNOTATION: "manual"},
+                    "ownerReferences": [{
+                        "apiVersion": "batch/v1", "kind": "CronJob", "name": "backup",
+                        "uid": "c-1", "controller": true
+                    }]
+                },
+                "spec": {"backoffLimit": 2, "template": {"spec": {"containers": []}}}
+            })
+        );
+        // Without a job template there is nothing to run.
+        assert_eq!(
+            job_from_cron(&json!({"metadata": {"name": "b", "uid": "u"}})),
+            None
+        );
     }
 }

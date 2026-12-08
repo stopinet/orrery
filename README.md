@@ -4,7 +4,8 @@ A native, multi-cluster Kubernetes desktop client written in Rust: GPUI through
 [gpui-kit](https://github.com/longbridge/gpui-kit) for a GPU-rendered UI,
 [kube-rs](https://kube.rs) for the cluster layer. This is **v0.1, the MVP**:
 read-only apart from a few confirmed actions (reconcile, suspend and resume Flux
-objects and CronJobs, restart, scale and roll back a workload, delete a pod), editing an object's YAML with a
+objects and CronJobs, restart, scale, pause and roll back a workload, run a CronJob
+now, cordon a node, delete a pod), editing an object's YAML with a
 reviewed diff, a shell in a container and port forwarding, every kubeconfig context as an independent live session, and one combined
 view across clusters.
 
@@ -186,7 +187,14 @@ view across clusters.
   pod template whole with the revision's, without its `pod-template-hash` label;
   annotations such as `kubernetes.io/change-cause` are left as they are; greyed
   out on a paused Deployment and on an `OnDelete` workload, and on a revision with
-  the current pod template, which kubectl skips) and *Delete pod* on pods. Each
+  the current pod template, which kubectl skips), *Pause* and *Resume* on a
+  Deployment's rollout (as `kubectl rollout pause` and `resume`: `spec.paused`),
+  *Run now* on CronJobs (as `kubectl create job --from=cronjob/…`: a Job named
+  `<cronjob>-manual-<random>` from the job template read fresh when sent, with the
+  `cronjob.kubernetes.io/instantiate: manual` annotation and the CronJob as its
+  owner; it runs even while the CronJob is suspended, and needs permission to
+  create Jobs), *Cordon* and *Uncordon* on nodes (as `kubectl cordon` and
+  `uncordon`: `spec.unschedulable`; nothing is drained) and *Delete pod* on pods. Each
   asks first in a dialog that names the cluster, says what will happen (a pod
   nothing owns is gone for good; anything managing the object from Git may put it
   back) and shows the exact patch or delete; only a click on its button sends it. Each change is one request for that one object,
@@ -327,6 +335,7 @@ view across clusters.
   ...) are searched once a table has loaded them, without starting extra watches.
   The open object's actions are commands too, and a query that starts with an action
   lists what it can be made on across clusters: `restart pay`, `scale web`,
+  `pause web`, `run now backup` (or `run backup`), `cordon worker-2`,
   `reconcile apps`, `delete pod web` (or `delete web`); the Flux kinds are watched for it where served.
   Those that cannot be made now are listed last with the reason. Each opens the same
   confirmation dialog as its button. *Allow changes to production* and *Lock
@@ -559,7 +568,9 @@ redaction and fingerprinting for Compare, a Deployment's revisions, offline and 
 resource discovery with printer columns, and the actions: restart, delete pod,
 Flux reconcile, suspend and resume, scale (to zero, and refused without a count),
 a roll back to revision 1 after a template change, CronJob suspend and resume
-without a Flux annotation, a stale uid refused for each kind of request,
+without a Flux annotation, pause and resume of a rollout, Run now on a suspended
+CronJob (the Job's name, annotation and owner; a stale uid creates nothing), cordon
+and uncordon, a stale uid refused for each kind of request,
 a restart refused when the Deployment was paused after the dialog took its copy,
 a production cluster refused until changes are allowed and again once locked,
 YAML edits (a dry run that stores nothing and reports what the cluster refuses,
