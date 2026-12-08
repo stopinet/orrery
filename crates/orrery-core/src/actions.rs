@@ -1,8 +1,9 @@
 //! The few changes Orrery can make to a cluster, and exactly what each sends.
 //!
-//! Everything else in Orrery is read-only. These are the "I found the problem,
-//! now nudge it" actions: ask Flux to reconcile, suspend or resume it, restart
-//! a workload's pods, delete a pod. Each is a single merge patch or delete of
+//! Besides editing an object's YAML (see [`crate::edit`]), these are the "I
+//! found the problem, now nudge it" actions: ask Flux to reconcile, suspend or
+//! resume it (or a CronJob), restart a workload's pods, scale it, roll it back
+//! to an earlier revision, delete a pod. Each is a single patch or delete of
 //! one object, described here so the confirmation dialog can show the user the
 //! exact change before it is sent.
 //!
@@ -26,21 +27,47 @@ pub const FIELD_MANAGER: &str = "orrery";
 pub enum Action {
     /// Ask a Flux object's controller to reconcile now.
     Reconcile,
-    /// Stop Flux reconciling an object (`spec.suspend: true`).
+    /// Stop Flux reconciling an object, or a CronJob starting Jobs
+    /// (`spec.suspend: true`).
     Suspend,
-    /// Let Flux reconcile it again, right away.
+    /// Let Flux reconcile it again, right away, or the CronJob run again.
     Resume,
     /// Replace a workload's pods with a rolling update.
     Restart,
     /// Delete a pod (its controller, if any, creates a new one).
     DeletePod,
+    /// Set a Deployment's or StatefulSet's replicas ([`Arg::Replicas`]).
+    Scale,
+    /// Put an earlier revision's pod template back ([`Arg::Revision`]).
+    Rollback,
 }
+
+/// What an action that needs more than the object is made with.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Arg {
+    Replicas(u32),
+    Revision(RollbackTo),
+}
+
+/// The revision a roll back returns to.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RollbackTo {
+    pub number: i64,
+    /// Its pod template, as [`crate::rollout::restore_template`] gives it.
+    pub template: Value,
+}
+
+/// The most replicas a scale asks for (a typo guard, far below int32).
+pub const MAX_REPLICAS: u32 = 10_000;
 
 /// What an action sends.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     /// A JSON merge patch (`application/merge-patch+json`).
     MergePatch(Value),
+    /// A strategic merge patch, for replacing a pod template whole
+    /// (`$patch: replace`), as `kubectl rollout undo` sends.
+    StrategicPatch(Value),
     /// A delete, only if the object still has this uid (a pod recreated under
     /// the same name since the page was drawn is left alone).
     Delete { uid: String },
@@ -54,6 +81,8 @@ impl Action {
             Action::Resume => "Resume",
             Action::Restart => "Restart",
             Action::DeletePod => "Delete pod",
+            Action::Scale => "Scale",
+            Action::Rollback => "Roll back",
         }
     }
 
@@ -69,19 +98,31 @@ impl Action {
     /// The kinds the action can be offered for (see [`available`]).
     pub fn kinds(self) -> &'static [Kind] {
         match self {
-            Action::Reconcile | Action::Suspend | Action::Resume => &Kind::FLUX,
-            Action::Restart => &[Kind::Deployment, Kind::StatefulSet, Kind::DaemonSet],
+            Action::Reconcile => &Kind::FLUX,
+            Action::Suspend | Action::Resume => &SUSPENDABLE,
+            Action::Restart | Action::Rollback => {
+                &[Kind::Deployment, Kind::StatefulSet, Kind::DaemonSet]
+            }
+            Action::Scale => &[Kind::Deployment, Kind::StatefulSet],
             Action::DeletePod => &[Kind::Pod],
         }
     }
 
-    pub const ALL: [Action; 5] = [
+    /// The actions offered as buttons and palette commands. Roll back is
+    /// offered on a revision instead (the Revisions tab).
+    pub const ALL: [Action; 6] = [
         Action::Reconcile,
         Action::Suspend,
         Action::Resume,
         Action::Restart,
+        Action::Scale,
         Action::DeletePod,
     ];
+
+    /// Whether the action needs an [`Arg`].
+    pub fn needs_arg(self) -> bool {
+        matches!(self, Action::Scale | Action::Rollback)
+    }
 
     /// Past tense, for the notification once the cluster accepted it.
     pub fn done(self) -> &'static str {
@@ -91,19 +132,32 @@ impl Action {
             Action::Resume => "Resumed",
             Action::Restart => "Restart started",
             Action::DeletePod => "Deleted",
+            Action::Scale => "Scaled",
+            Action::Rollback => "Roll back started",
         }
     }
 
-    /// Whether the action takes something away (the confirm button is red).
-    pub fn destructive(self) -> bool {
-        matches!(self, Action::Suspend | Action::DeletePod)
+    /// Whether the action takes something away (the confirm button is red):
+    /// scaling to zero does.
+    pub fn destructive(self, arg: Option<&Arg>) -> bool {
+        match self {
+            Action::Suspend | Action::DeletePod => true,
+            Action::Scale => matches!(arg, Some(Arg::Replicas(0))),
+            _ => false,
+        }
     }
 
     /// The confirmation dialog's question: "Restart Deployment web?",
-    /// "Delete pod web-1?".
-    pub fn title(self, obj: &Object) -> String {
-        match self {
-            Action::DeletePod => format!("Delete pod {}?", obj.key.name),
+    /// "Delete pod web-1?", "Roll back Deployment web to revision 3?".
+    pub fn title(self, obj: &Object, arg: Option<&Arg>) -> String {
+        match (self, arg) {
+            (Action::DeletePod, _) => format!("Delete pod {}?", obj.key.name),
+            (Action::Rollback, Some(Arg::Revision(r))) => format!(
+                "Roll back {} {} to revision {}?",
+                obj.key.kind.meta().kind,
+                obj.key.name,
+                r.number
+            ),
             _ => format!(
                 "{} {} {}?",
                 self.label(),
@@ -115,9 +169,44 @@ impl Action {
 
     /// What it does to `obj`, in a sentence, for the confirmation dialog.
     /// `owner` is the object at [`Self::owner_key`], when the store has it.
-    pub fn explain(self, obj: &Object, owner: Option<&Object>) -> String {
+    pub fn explain(self, obj: &Object, owner: Option<&Object>, arg: Option<&Arg>) -> String {
         let kind = obj.key.kind.meta().kind;
+        let cron = obj.key.kind == Kind::CronJob;
         match self {
+            Action::Suspend if cron => "The CronJob starts no new Jobs until it is resumed. \
+                 Jobs already running carry on."
+                .to_string(),
+            Action::Resume if cron => {
+                "The CronJob starts Jobs on its schedule again, from the next scheduled time."
+                    .to_string()
+            }
+            Action::Scale => {
+                let now = obj.workload().map(|w| w.desired);
+                match (arg, now) {
+                    (Some(Arg::Replicas(0)), _) => format!(
+                        "Sets this {kind} to no pods: every pod of it is stopped until it is \
+                         scaled up again."
+                    ),
+                    (Some(Arg::Replicas(n)), Some(now)) => format!(
+                        "Sets this {kind} to {n} pod{} (it wants {now} now). If an autoscaler \
+                         manages it, the autoscaler sets the count again.",
+                        if *n == 1 { "" } else { "s" }
+                    ),
+                    _ => format!("Sets how many pods this {kind} runs."),
+                }
+            }
+            Action::Rollback => {
+                let to = match arg {
+                    Some(Arg::Revision(r)) => format!("revision {}", r.number),
+                    _ => "an earlier revision".to_string(),
+                };
+                format!(
+                    "Puts the pod template of {to} back in place, as kubectl rollout undo \
+                     does: a new rollout replaces the pods. Replicas and the rest of the \
+                     {kind} stay as they are, and anything managing it from Git (Flux, \
+                     Argo CD) may put its own template back."
+                )
+            }
             Action::Reconcile => format!(
                 "Asks Flux to reconcile this {kind} now instead of at its next interval. \
                  Nothing in Git changes."
@@ -224,16 +313,47 @@ impl Action {
             Action::Restart if w.on_delete => Some(
                 "Its update strategy is OnDelete: pods are replaced only when deleted, so a restart would replace none",
             ),
+            // As kubectl, which refuses to roll back a paused Deployment.
+            Action::Rollback if w.paused => {
+                Some("The rollout is paused: resume it before rolling back")
+            }
             _ => None,
         }
     }
 
-    /// What is sent, with `now` (RFC 3339) as the requested or restart time.
-    pub fn request(self, obj: &Object, now: &str) -> Request {
+    /// What is sent, with `now` (RFC 3339) as the requested or restart time;
+    /// `None` when the action needs an [`Arg`] it was not given.
+    pub fn request(self, obj: &Object, now: &str, arg: Option<&Arg>) -> Option<Request> {
         // The uid makes a patch fail rather than change an object that was
         // deleted and created again under the same name.
         let uid = obj.uid.as_str();
-        match self {
+        Some(match self {
+            Action::Resume if obj.key.kind == Kind::CronJob => Request::MergePatch(json!({
+                "metadata": { "uid": uid },
+                "spec": { "suspend": false }
+            })),
+            Action::Scale => {
+                let Some(Arg::Replicas(n)) = arg else {
+                    return None;
+                };
+                Request::MergePatch(json!({
+                    "metadata": { "uid": uid },
+                    "spec": { "replicas": n }
+                }))
+            }
+            Action::Rollback => {
+                let Some(Arg::Revision(r)) = arg else {
+                    return None;
+                };
+                let mut template = r.template.clone();
+                template
+                    .as_object_mut()?
+                    .insert("$patch".into(), json!("replace"));
+                Request::StrategicPatch(json!({
+                    "metadata": { "uid": uid },
+                    "spec": { "template": template }
+                }))
+            }
             Action::Reconcile => Request::MergePatch(json!({
                 "metadata": { "uid": uid, "annotations": { RECONCILE_ANNOTATION: now } }
             })),
@@ -253,16 +373,26 @@ impl Action {
             Action::DeletePod => Request::Delete {
                 uid: uid.to_string(),
             },
-        }
+        })
     }
 }
+
+/// The kinds that can be suspended and resumed: Flux's and CronJobs.
+const SUSPENDABLE: [Kind; 6] = [
+    Kind::Kustomization,
+    Kind::HelmRelease,
+    Kind::GitRepository,
+    Kind::HelmRepository,
+    Kind::OciRepository,
+    Kind::CronJob,
+];
 
 impl Request {
     /// The change as the dialog shows it: the patch as YAML-ish JSON, or the
     /// delete.
     pub fn describe(&self, key: &ObjectKey) -> String {
         match self {
-            Request::MergePatch(v) => {
+            Request::MergePatch(v) | Request::StrategicPatch(v) => {
                 // The uid is a guard, not a change.
                 let mut shown = v.clone();
                 if let Some(meta) = shown.get_mut("metadata").and_then(Value::as_object_mut) {
@@ -290,7 +420,16 @@ pub fn available(obj: &Object) -> Vec<Action> {
                 vec![Action::Reconcile, Action::Suspend]
             }
         }
-        Kind::Deployment | Kind::StatefulSet | Kind::DaemonSet => vec![Action::Restart],
+        Kind::Deployment | Kind::StatefulSet => vec![Action::Scale, Action::Restart],
+        Kind::DaemonSet => vec![Action::Restart],
+        Kind::CronJob => {
+            let suspended = obj.workload().is_some_and(|w| w.suspend);
+            vec![if suspended {
+                Action::Resume
+            } else {
+                Action::Suspend
+            }]
+        }
         Kind::Pod => {
             let deleting = matches!(&obj.data, ObjectData::Pod(p) if p.deleting);
             if deleting {
@@ -347,6 +486,15 @@ pub fn parse_command(query: &str) -> Option<(Action, &str)> {
     Some((action, rest.trim_end()))
 }
 
+/// A typed replica count: digits only, at most [`MAX_REPLICAS`].
+pub fn parse_replicas(typed: &str) -> Option<u32> {
+    let typed = typed.trim();
+    if typed.is_empty() || !typed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    typed.parse().ok().filter(|n| *n <= MAX_REPLICAS)
+}
+
 /// Whether changes to `cluster` need the user to allow them first.
 pub fn needs_unlock(cluster: &crate::ClusterId) -> bool {
     cluster.is_production()
@@ -401,9 +549,16 @@ mod tests {
 
     #[test]
     fn workloads_restart_and_pods_delete_unless_already_deleting() {
-        for kind in [Kind::Deployment, Kind::StatefulSet, Kind::DaemonSet] {
-            assert_eq!(available(&obj(kind, ObjectData::Meta)), [Action::Restart]);
+        for kind in [Kind::Deployment, Kind::StatefulSet] {
+            assert_eq!(
+                available(&obj(kind, ObjectData::Meta)),
+                [Action::Scale, Action::Restart]
+            );
         }
+        assert_eq!(
+            available(&obj(Kind::DaemonSet, ObjectData::Meta)),
+            [Action::Restart]
+        );
         let pod = |deleting| {
             let mut p = crate::object::testutil::pod("dev", "apps", "web", "Running");
             if let ObjectData::Pod(info) = &mut p.data {
@@ -413,13 +568,7 @@ mod tests {
         };
         assert_eq!(available(&pod(false)), [Action::DeletePod]);
         assert!(available(&pod(true)).is_empty());
-        for kind in [
-            Kind::ReplicaSet,
-            Kind::Job,
-            Kind::CronJob,
-            Kind::Service,
-            Kind::Secret,
-        ] {
+        for kind in [Kind::ReplicaSet, Kind::Job, Kind::Service, Kind::Secret] {
             assert!(
                 available(&obj(kind, ObjectData::Meta)).is_empty(),
                 "{kind:?}"
@@ -432,17 +581,17 @@ mod tests {
         let now = "2026-12-04T18:00:00Z";
         let k = obj(Kind::Kustomization, flux(false));
         assert_eq!(
-            Action::Reconcile.request(&k, now),
+            Action::Reconcile.request(&k, now, None).unwrap(),
             Request::MergePatch(json!({
                 "metadata": {"uid": "u-1", "annotations": {RECONCILE_ANNOTATION: now}}
             }))
         );
         assert_eq!(
-            Action::Suspend.request(&k, now),
+            Action::Suspend.request(&k, now, None).unwrap(),
             Request::MergePatch(json!({"metadata": {"uid": "u-1"}, "spec": {"suspend": true}}))
         );
         assert_eq!(
-            Action::Resume.request(&k, now),
+            Action::Resume.request(&k, now, None).unwrap(),
             Request::MergePatch(json!({
                 "metadata": {"uid": "u-1", "annotations": {RECONCILE_ANNOTATION: now}},
                 "spec": {"suspend": false}
@@ -450,14 +599,16 @@ mod tests {
         );
         let d = obj(Kind::Deployment, ObjectData::Meta);
         assert_eq!(
-            Action::Restart.request(&d, now),
+            Action::Restart.request(&d, now, None).unwrap(),
             Request::MergePatch(json!({
                 "metadata": {"uid": "u-1"},
                 "spec": {"template": {"metadata": {"annotations": {RESTART_ANNOTATION: now}}}}
             }))
         );
         assert_eq!(
-            Action::DeletePod.request(&obj(Kind::Pod, ObjectData::Meta), now),
+            Action::DeletePod
+                .request(&obj(Kind::Pod, ObjectData::Meta), now, None)
+                .unwrap(),
             Request::Delete { uid: "u-1".into() }
         );
     }
@@ -465,20 +616,29 @@ mod tests {
     #[test]
     fn the_shown_change_leaves_out_the_uid_guard() {
         let k = obj(Kind::Kustomization, flux(false));
-        let shown = Action::Suspend.request(&k, "t").describe(&k.key);
+        let shown = Action::Suspend
+            .request(&k, "t", None)
+            .unwrap()
+            .describe(&k.key);
         assert!(
             !shown.contains("u-1") && !shown.contains("metadata"),
             "{shown}"
         );
         assert!(shown.contains("\"suspend\": true"), "{shown}");
-        let shown = Action::Reconcile.request(&k, "t").describe(&k.key);
+        let shown = Action::Reconcile
+            .request(&k, "t", None)
+            .unwrap()
+            .describe(&k.key);
         assert!(
             shown.contains(RECONCILE_ANNOTATION) && !shown.contains("uid"),
             "{shown}"
         );
         let p = obj(Kind::Pod, ObjectData::Meta);
         assert_eq!(
-            Action::DeletePod.request(&p, "t").describe(&p.key),
+            Action::DeletePod
+                .request(&p, "t", None)
+                .unwrap()
+                .describe(&p.key),
             "DELETE Pod web"
         );
     }
@@ -486,11 +646,14 @@ mod tests {
     #[test]
     fn dialog_titles_name_the_kind_once() {
         let d = obj(Kind::Deployment, ObjectData::Meta);
-        assert_eq!(Action::Restart.title(&d), "Restart Deployment web?");
+        assert_eq!(Action::Restart.title(&d, None), "Restart Deployment web?");
         let k = obj(Kind::Kustomization, flux(false));
-        assert_eq!(Action::Suspend.title(&k), "Suspend Kustomization web?");
+        assert_eq!(
+            Action::Suspend.title(&k, None),
+            "Suspend Kustomization web?"
+        );
         let p = obj(Kind::Pod, ObjectData::Meta);
-        assert_eq!(Action::DeletePod.title(&p), "Delete pod web?");
+        assert_eq!(Action::DeletePod.title(&p, None), "Delete pod web?");
     }
 
     #[test]
@@ -519,7 +682,7 @@ mod tests {
                 .contains("OnDelete")
         );
         // Still offered, so the button can say why it is greyed out.
-        assert_eq!(available(&w(true, false)), [Action::Restart]);
+        assert!(available(&w(true, false)).contains(&Action::Restart));
         assert_eq!(
             Action::Reconcile.blocked(&obj(Kind::Kustomization, flux(false))),
             None
@@ -531,7 +694,7 @@ mod tests {
         let mut p = obj(Kind::Pod, ObjectData::Meta);
         assert!(
             Action::DeletePod
-                .explain(&p, None)
+                .explain(&p, None, None)
                 .contains("gone for good")
         );
         p.owners.push(OwnerRef {
@@ -551,7 +714,8 @@ mod tests {
                 }),
             )
         };
-        let explain = |p: &Object, o: Option<Object>| Action::DeletePod.explain(p, o.as_ref());
+        let explain =
+            |p: &Object, o: Option<Object>| Action::DeletePod.explain(p, o.as_ref(), None);
         assert!(
             explain(&p, Some(owner(3, false))).ends_with("ReplicaSet web-1 creates a new one.")
         );
@@ -652,12 +816,145 @@ mod tests {
         assert_eq!(parse_command(""), None);
     }
 
+    fn workload(kind: Kind, info: crate::object::WorkloadInfo) -> Object {
+        obj(kind, ObjectData::Workload(info))
+    }
+
+    #[test]
+    fn cron_jobs_suspend_and_resume_without_flux() {
+        let cron = |suspend| {
+            workload(
+                Kind::CronJob,
+                crate::object::WorkloadInfo {
+                    suspend,
+                    ..Default::default()
+                },
+            )
+        };
+        assert_eq!(available(&cron(false)), [Action::Suspend]);
+        assert_eq!(available(&cron(true)), [Action::Resume]);
+        // No Flux annotation on a CronJob.
+        assert_eq!(
+            Action::Resume.request(&cron(true), "t", None),
+            Some(Request::MergePatch(
+                json!({"metadata": {"uid": "u-1"}, "spec": {"suspend": false}})
+            ))
+        );
+        assert_eq!(
+            Action::Suspend.request(&cron(false), "t", None),
+            Some(Request::MergePatch(
+                json!({"metadata": {"uid": "u-1"}, "spec": {"suspend": true}})
+            ))
+        );
+        assert!(
+            Action::Suspend
+                .explain(&cron(false), None, None)
+                .contains("no new Jobs")
+        );
+        assert!(
+            !Action::Resume
+                .explain(&cron(true), None, None)
+                .contains("Flux")
+        );
+    }
+
+    #[test]
+    fn scale_sets_replicas_and_warns_at_zero() {
+        let d = workload(
+            Kind::Deployment,
+            crate::object::WorkloadInfo {
+                desired: 2,
+                ..Default::default()
+            },
+        );
+        assert_eq!(Action::Scale.request(&d, "t", None), None);
+        assert_eq!(
+            Action::Scale.request(&d, "t", Some(&Arg::Replicas(5))),
+            Some(Request::MergePatch(
+                json!({"metadata": {"uid": "u-1"}, "spec": {"replicas": 5}})
+            ))
+        );
+        assert!(Action::Scale.destructive(Some(&Arg::Replicas(0))));
+        assert!(!Action::Scale.destructive(Some(&Arg::Replicas(1))));
+        let explain = Action::Scale.explain(&d, None, Some(&Arg::Replicas(5)));
+        assert!(
+            explain.contains("5 pods") && explain.contains("wants 2"),
+            "{explain}"
+        );
+        assert!(
+            Action::Scale
+                .explain(&d, None, Some(&Arg::Replicas(0)))
+                .contains("no pods")
+        );
+        // A revision is not a replica count.
+        let r = Arg::Revision(RollbackTo {
+            number: 1,
+            template: json!({}),
+        });
+        assert_eq!(Action::Scale.request(&d, "t", Some(&r)), None);
+    }
+
+    #[test]
+    fn rollback_replaces_the_template_whole() {
+        let mut info = crate::object::WorkloadInfo::default();
+        let d = workload(Kind::Deployment, info.clone());
+        let to = Arg::Revision(RollbackTo {
+            number: 3,
+            template: json!({"metadata": {"labels": {"app": "web"}}, "spec": {"containers": []}}),
+        });
+        assert_eq!(
+            Action::Rollback.request(&d, "t", Some(&to)),
+            Some(Request::StrategicPatch(json!({
+                "metadata": {"uid": "u-1"},
+                "spec": {"template": {
+                    "metadata": {"labels": {"app": "web"}},
+                    "spec": {"containers": []},
+                    "$patch": "replace"
+                }}
+            })))
+        );
+        assert_eq!(Action::Rollback.request(&d, "t", None), None);
+        assert_eq!(
+            Action::Rollback.title(&d, Some(&to)),
+            "Roll back Deployment web to revision 3?"
+        );
+        assert!(
+            Action::Rollback
+                .explain(&d, None, Some(&to))
+                .contains("revision 3")
+        );
+        // The uid guard is not shown as a change.
+        let shown = Action::Rollback
+            .request(&d, "t", Some(&to))
+            .unwrap()
+            .describe(&d.key);
+        assert!(
+            !shown.contains("u-1") && shown.contains("$patch"),
+            "{shown}"
+        );
+        assert_eq!(Action::Rollback.blocked(&d), None);
+        info.paused = true;
+        let paused = workload(Kind::Deployment, info);
+        assert!(
+            Action::Rollback
+                .blocked(&paused)
+                .unwrap()
+                .contains("paused")
+        );
+        // Offered on a revision, not as a button or palette command.
+        assert!(!Action::ALL.contains(&Action::Rollback));
+    }
+
     #[test]
     fn each_action_is_offered_only_for_its_kinds() {
         for action in Action::ALL {
             for kind in Kind::ALL {
                 let data = match kind {
                     k if Kind::FLUX.contains(&k) => flux(action == Action::Resume),
+                    Kind::CronJob => ObjectData::Workload(crate::object::WorkloadInfo {
+                        suspend: action == Action::Resume,
+                        ..Default::default()
+                    }),
                     _ => ObjectData::Meta,
                 };
                 let offered = available(&obj(kind, data)).contains(&action);
@@ -691,5 +988,24 @@ mod tests {
             denial("create", "pods", Some("portforward"), None),
             "Your account may not forward ports of pods"
         );
+    }
+
+    #[test]
+    fn replica_counts_are_digits_within_the_limit() {
+        assert_eq!(parse_replicas("3"), Some(3));
+        assert_eq!(parse_replicas(" 0 "), Some(0));
+        assert_eq!(parse_replicas("10000"), Some(MAX_REPLICAS));
+        for bad in [
+            "",
+            "10001",
+            "-1",
+            "+2",
+            "1.5",
+            "2e3",
+            "99999999999999999999",
+            "٣",
+        ] {
+            assert_eq!(parse_replicas(bad), None, "{bad:?}");
+        }
     }
 }

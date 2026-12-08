@@ -58,6 +58,9 @@ pub struct Revision {
     pub current: bool,
     /// The pod template, normalised.
     pub template: Value,
+    /// The pod template as the revision holds it, to put back on a roll
+    /// back (see [`restore_template`]).
+    pub restore: Value,
 }
 
 fn str_at<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
@@ -94,6 +97,31 @@ pub fn template_of(item: &Value) -> Value {
         && meta.is_empty()
     {
         t.as_object_mut().map(|m| m.remove("metadata"));
+    }
+    t
+}
+
+/// The pod template a roll back to `item` puts back, as `kubectl rollout
+/// undo` does: a ReplicaSet's without the `pod-template-hash` label its
+/// Deployment's controller adds, a ControllerRevision's without its patch
+/// directive. `Null` if it holds none.
+pub fn restore_template(item: &Value) -> Value {
+    let controller_revision =
+        item.get("kind").and_then(Value::as_str) == Some("ControllerRevision");
+    let template = if controller_revision {
+        item.pointer("/data/spec/template")
+    } else {
+        item.pointer("/spec/template")
+    };
+    let mut t = template.cloned().unwrap_or(Value::Null);
+    if let Some(m) = t.as_object_mut() {
+        m.remove("$patch");
+    }
+    if let Some(labels) = t
+        .pointer_mut("/metadata/labels")
+        .and_then(Value::as_object_mut)
+    {
+        labels.remove("pod-template-hash");
     }
     t
 }
@@ -160,6 +188,7 @@ pub fn revisions(owner: &Value, items: &[Value]) -> Vec<Revision> {
                     .map(str::to_string),
                 current: false,
                 template,
+                restore: restore_template(item),
             }
         })
         .collect();
@@ -552,6 +581,30 @@ mod tests {
             "spec": {"replicas": if rev == "10" { 3 } else { 0 }, "template": t},
             "status": {"readyReplicas": if rev == "10" { 2 } else { 0 }}
         })
+    }
+
+    #[test]
+    fn a_roll_back_puts_the_template_back_as_kept() {
+        // A Deployment's ReplicaSet: without the label its controller adds.
+        let rs = json!({
+            "kind": "ReplicaSet",
+            "spec": {"template": template("web:1", json!([]), "64Mi")},
+        });
+        let t = restore_template(&rs);
+        assert_eq!(t.pointer("/metadata/labels"), Some(&json!({"app": "web"})));
+        assert_eq!(t.pointer("/spec/containers/0/image"), Some(&json!("web:1")));
+        // Kept as it was, not normalised.
+        assert!(t.pointer("/metadata/creationTimestamp").is_some());
+        // A ControllerRevision: without its patch directive.
+        let cr = json!({
+            "kind": "ControllerRevision",
+            "data": {"spec": {"template": {"$patch": "replace", "spec": {"containers": []}}}},
+        });
+        assert_eq!(restore_template(&cr), json!({"spec": {"containers": []}}));
+        assert_eq!(
+            restore_template(&json!({"kind": "ReplicaSet"})),
+            Value::Null
+        );
     }
 
     #[test]

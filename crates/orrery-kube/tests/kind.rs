@@ -600,7 +600,7 @@ fn actions_restart_delete_and_flux_with_a_uid_guard() {
         .build()
         .unwrap();
     let client = dev_client(&rt);
-    let act = |obj: &orrery_core::Object, a: Action| rt.block_on(m.act(obj, a)).unwrap();
+    let act = |obj: &orrery_core::Object, a: Action| rt.block_on(m.act(obj, a, None)).unwrap();
     let fetch = |key: &ObjectKey| rt.block_on(m.fetch_object(key)).unwrap().unwrap();
 
     // A throwaway Deployment, running the image the sample workloads use.
@@ -1385,6 +1385,189 @@ fn yaml_edits_are_checked_saved_and_refused_when_stale() {
         // Secrets are never edited.
         let skey = ObjectKey::new(dev(), Kind::Secret, Some("default"), "x");
         assert!(m.edit_blocked(&skey).unwrap().contains("Secrets"));
+    }));
+    cleanup();
+    if let Err(e) = result {
+        std::panic::resume_unwind(e);
+    }
+}
+
+#[test]
+#[ignore]
+fn scale_roll_back_and_cron_jobs_suspend() {
+    use k8s_openapi::api::apps::v1::Deployment;
+    use k8s_openapi::api::batch::v1::CronJob;
+    use orrery_core::actions::{Action, Arg, RollbackTo};
+
+    let m = manager();
+    let store = m.store();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let client = dev_client(&rt);
+    let act = |obj: &orrery_core::Object, a: Action, arg: Option<Arg>| {
+        rt.block_on(m.act(obj, a, arg)).unwrap()
+    };
+    let fetch = |key: &ObjectKey| rt.block_on(m.fetch_object(key)).unwrap().unwrap();
+
+    let deployments: Api<Deployment> = Api::namespaced(client.clone(), "default");
+    let cronjobs: Api<CronJob> = Api::namespaced(client.clone(), "default");
+    let image = rt
+        .block_on(Api::<Deployment>::namespaced(client.clone(), "payments").get("cache"))
+        .unwrap()
+        .spec
+        .and_then(|s| s.template.spec)
+        .map(|p| p.containers[0].image.clone().unwrap())
+        .unwrap();
+    let name = format!("orrery-scale-{}", std::process::id());
+    let d: Deployment = serde_json::from_value(serde_json::json!({
+        "metadata": {"name": name},
+        "spec": {
+            "replicas": 1,
+            "selector": {"matchLabels": {"app": name}},
+            "template": {
+                "metadata": {"labels": {"app": name}},
+                "spec": {"containers": [{
+                    "name": "main", "image": image,
+                    "command": ["sh", "-c", "sleep 3600"]
+                }]}
+            }
+        }
+    }))
+    .unwrap();
+    let cj: CronJob = serde_json::from_value(serde_json::json!({
+        "metadata": {"name": name},
+        "spec": {
+            "schedule": "0 0 1 1 *",
+            "jobTemplate": {"spec": {"template": {"spec": {
+                "restartPolicy": "Never",
+                "containers": [{"name": "main", "image": image, "command": ["true"]}]
+            }}}}
+        }
+    }))
+    .unwrap();
+    rt.block_on(deployments.create(&PostParams::default(), &d))
+        .unwrap();
+    rt.block_on(cronjobs.create(&PostParams::default(), &cj))
+        .unwrap();
+    let cleanup = || {
+        let _ = rt.block_on(deployments.delete(&name, &DeleteParams::default()));
+        let _ = rt.block_on(cronjobs.delete(&name, &DeleteParams::default()));
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        m.watch(&[dev()], &[Kind::Deployment, Kind::CronJob]);
+        let key = ObjectKey::new(dev(), Kind::Deployment, Some("default"), &name);
+        wait_for("deployment in store", Duration::from_secs(20), || {
+            store.get(&key).is_some()
+        });
+        let deploy = store.get(&key).unwrap();
+
+        // Scale: the count is set; without a count nothing is sent.
+        act(&deploy, Action::Scale, Some(Arg::Replicas(3))).unwrap();
+        assert_eq!(fetch(&key)["spec"]["replicas"], 3);
+        let err = act(&deploy, Action::Scale, None).unwrap_err();
+        assert!(err.contains("needs a value"), "{err}");
+        act(&deploy, Action::Scale, Some(Arg::Replicas(0))).unwrap();
+        assert_eq!(fetch(&key)["spec"]["replicas"], 0);
+        let mut stale = (*deploy).clone();
+        stale.uid = "00000000-0000-0000-0000-000000000000".into();
+        let err = act(&stale, Action::Scale, Some(Arg::Replicas(5))).unwrap_err();
+        assert!(err.contains("created again"), "{err}");
+        assert_eq!(fetch(&key)["spec"]["replicas"], 0);
+
+        // Roll back: change the pod template, then put revision 1 back.
+        let body = serde_json::json!({"spec": {"template": {"metadata": {
+            "annotations": {"orrery.test/changed": "yes"}}}}});
+        rt.block_on(deployments.patch(
+            &name,
+            &kube::api::PatchParams::default(),
+            &kube::api::Patch::Merge(&body),
+        ))
+        .unwrap();
+        let revisions = || {
+            let (owner, items) = rt
+                .block_on(m.fetch_revisions(&key))
+                .unwrap()
+                .expect("revisions fetched");
+            orrery_core::rollout::revisions(&owner, &items)
+        };
+        wait_for("two revisions", Duration::from_secs(30), || {
+            revisions().len() == 2
+        });
+        let first = revisions().into_iter().find(|r| r.number == 1).unwrap();
+        assert!(!first.current);
+        assert!(
+            first.restore["metadata"]["labels"]
+                .get("pod-template-hash")
+                .is_none(),
+            "{}",
+            first.restore
+        );
+        let deploy = store.get(&key).unwrap();
+        let to = Arg::Revision(RollbackTo {
+            number: 1,
+            template: first.restore.clone(),
+        });
+        act(&deploy, Action::Rollback, Some(to.clone())).unwrap();
+        let v = fetch(&key);
+        assert!(
+            v["spec"]["template"]["metadata"]
+                .get("annotations")
+                .and_then(|a| a.get("orrery.test/changed"))
+                .is_none(),
+            "the changed annotation is gone after a roll back: {v}"
+        );
+        assert_eq!(v["spec"]["template"]["metadata"]["labels"]["app"], name);
+        // The roll back reuses revision 1's ReplicaSet, which becomes current.
+        wait_for(
+            "revision 1's template current",
+            Duration::from_secs(30),
+            || {
+                revisions()
+                    .iter()
+                    .any(|r| r.current && r.template == first.template)
+            },
+        );
+        let mut stale = (*deploy).clone();
+        stale.uid = "00000000-0000-0000-0000-000000000000".into();
+        let err = act(&stale, Action::Rollback, Some(to)).unwrap_err();
+        assert!(err.contains("created again"), "{err}");
+
+        // CronJob: suspend, then resume.
+        let ckey = ObjectKey::new(dev(), Kind::CronJob, Some("default"), &name);
+        wait_for("cronjob in store", Duration::from_secs(20), || {
+            store.get(&ckey).is_some()
+        });
+        let c = store.get(&ckey).unwrap();
+        assert_eq!(orrery_core::actions::available(&c), vec![Action::Suspend]);
+        act(&c, Action::Suspend, None).unwrap();
+        assert_eq!(fetch(&ckey)["spec"]["suspend"], true);
+        wait_for("suspended in store", Duration::from_secs(10), || {
+            store
+                .get(&ckey)
+                .is_some_and(|o| orrery_core::actions::available(&o) == vec![Action::Resume])
+        });
+        act(&c, Action::Resume, None).unwrap();
+        assert_eq!(fetch(&ckey)["spec"]["suspend"], false);
+        let v = fetch(&ckey);
+        assert!(
+            v["metadata"]
+                .get("annotations")
+                .is_none_or(|a| a.get(orrery_core::actions::RECONCILE_ANNOTATION).is_none()),
+            "no Flux annotation on a CronJob: {v}"
+        );
+
+        // Production refuses a scale until changes are allowed.
+        m.watch(&[prod()], &[Kind::Deployment]);
+        let pkey = ObjectKey::new(prod(), Kind::Deployment, Some("payments"), "payment-api");
+        wait_for("prod deployment in store", Duration::from_secs(20), || {
+            store.get(&pkey).is_some()
+        });
+        let mut pd = (*store.get(&pkey).unwrap()).clone();
+        pd.uid = "00000000-0000-0000-0000-000000000000".into();
+        let err = act(&pd, Action::Scale, Some(Arg::Replicas(0))).unwrap_err();
+        assert!(err.contains("read-only"), "{err}");
     }));
     cleanup();
     if let Err(e) = result {

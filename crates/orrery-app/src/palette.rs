@@ -77,7 +77,7 @@ impl CommandItem {
             None => obj.key.cluster.to_string(),
         };
         Self {
-            label: action.title(obj).trim_end_matches('?').to_string(),
+            label: action.title(obj, None).trim_end_matches('?').to_string(),
             hint: "action",
             command: Command::Act(obj.key.clone(), action),
             place: Some(place),
@@ -635,7 +635,7 @@ fn act(
                 .title(format!("Cannot {}", action.label().to_lowercase()));
             window.push_notification(note, cx);
         }
-        None => crate::actions::open_confirm(state.clone(), obj, action, window, cx),
+        None => crate::actions::open_confirm(state.clone(), obj, action, None, window, cx),
     }
 }
 

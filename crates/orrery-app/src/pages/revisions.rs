@@ -1,7 +1,8 @@
 //! The Revisions tab of Deployments, StatefulSets and DaemonSets: their
 //! rollout history (ReplicaSets or ControllerRevisions, newest first), what
 //! changed in each against the one before, and that change as a diff of the
-//! pod template. Read-only: there is no rollback.
+//! pod template. Each earlier revision offers a roll back to it, confirmed
+//! and guarded as the other actions are.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -9,6 +10,7 @@ use std::sync::Arc;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use orrery_core::actions::{Action, Arg, RollbackTo};
 use orrery_core::rollout::{self, Entry};
 use orrery_core::time::{ago, now_unix};
 use orrery_core::view::Tone;
@@ -220,6 +222,29 @@ impl RevisionsPanel {
             )
             .when(rev.current, |d| d.child(tone_pill("Current", Tone::Ok)))
             .child(div().flex_1());
+        if !rev.current
+            && let Some(obj) = self.state.read(cx).store.get(&self.key)
+            && Action::Rollback.kinds().contains(&obj.key.kind)
+        {
+            let arg = Arg::Revision(RollbackTo {
+                number: rev.number,
+                template: rev.restore.clone(),
+            });
+            header = header.child(
+                crate::actions::arg_btn(
+                    &self.state,
+                    &obj,
+                    Action::Rollback,
+                    Some(arg),
+                    SharedString::from(format!("rev-rollback-{}", rev.name)),
+                    "Roll back to this",
+                    cx,
+                )
+                .h(px(24.))
+                .px(px(8.))
+                .text_size(px(11.5)),
+            );
+        }
         if let Some(r) = rev.replicas {
             header = header.child(
                 div()
@@ -376,10 +401,7 @@ impl Render for RevisionsPanel {
                 },
             )
             .when(self.loading, |d| d.child(caption("Loading…")))
-            .child(div().flex_1())
-            .child(caption(
-                "Read-only: roll back with kubectl or your GitOps tool",
-            ));
+            .child(div().flex_1());
         col = col.child(header);
         match &self.revisions {
             None => {

@@ -13,7 +13,7 @@ use k8s_openapi::api::core::v1::Pod;
 use kube::api::{Api, DeleteParams, Patch, PatchParams, PostParams, Preconditions};
 use kube::core::DynamicObject;
 use orrery_connect::{ConnectionProvider, Direct};
-use orrery_core::actions::{Action, FIELD_MANAGER, Request};
+use orrery_core::actions::{Action, Arg, FIELD_MANAGER, Request};
 use orrery_core::{ClusterId, ClusterInfo, Kind, Object, ObjectKey, SessionState, Store};
 use tokio::runtime::Runtime;
 use tokio::sync::{oneshot, watch};
@@ -698,11 +698,22 @@ impl ClusterManager {
     /// outcome is logged. The caller asks the user first; a change the
     /// cluster or the object cannot take right now (see
     /// [`Self::change_blocked`] and [`Action::blocked`]) is refused here too.
-    pub fn act(&self, obj: &Object, action: Action) -> oneshot::Receiver<Result<(), String>> {
+    pub fn act(
+        &self,
+        obj: &Object,
+        action: Action,
+        arg: Option<Arg>,
+    ) -> oneshot::Receiver<Result<(), String>> {
         let (tx, rx) = oneshot::channel();
         let key = obj.key.clone();
         let now = orrery_core::time::format_rfc3339(orrery_core::time::now_unix());
-        let request = action.request(obj, &now);
+        let Some(request) = action.request(obj, &now, arg.as_ref()) else {
+            let _ = tx.send(Err(format!(
+                "{} needs a value it was not given",
+                action.label()
+            )));
+            return rx;
+        };
         // Checked against the object as the store has it now (the caller's
         // copy may predate a pause, say); the uid guard below still comes
         // from the caller's copy.
@@ -734,6 +745,15 @@ impl ClusterManager {
                             ..Default::default()
                         };
                         api.patch(&key.name, &params, &Patch::Merge(&body))
+                            .await
+                            .map(drop)
+                    }
+                    Request::StrategicPatch(body) => {
+                        let params = PatchParams {
+                            field_manager: Some(FIELD_MANAGER.into()),
+                            ..Default::default()
+                        };
+                        api.patch(&key.name, &params, &Patch::Strategic(&body))
                             .await
                             .map(drop)
                     }

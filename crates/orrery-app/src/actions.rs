@@ -1,5 +1,6 @@
-//! The action buttons (reconcile, suspend and resume a Flux object, restart a
-//! workload, delete a pod) of the detail page and the Flux overview, the
+//! The action buttons (reconcile, suspend and resume a Flux object or a
+//! CronJob, restart or scale a workload, roll it back, delete a pod) of the
+//! detail page, the Revisions tab and the Flux overview, the
 //! dialog that confirms each one and the switch that allows changes to a
 //! production cluster. The command palette opens the same dialog.
 //!
@@ -15,7 +16,7 @@ use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use orrery_core::actions::{self, Action};
+use orrery_core::actions::{self, Action, Arg};
 use orrery_core::time::{format_rfc3339, now_unix};
 use orrery_core::{ClusterId, Object};
 
@@ -97,15 +98,28 @@ pub fn action_btn(
     id: impl Into<ElementId>,
     cx: &App,
 ) -> Stateful<Div> {
+    arg_btn(state, obj, action, None, id, action.label(), cx)
+}
+
+/// [`action_btn`] for an action made with `arg` (a roll back's revision).
+pub fn arg_btn(
+    state: &Entity<AppState>,
+    obj: &Arc<Object>,
+    action: Action,
+    arg: Option<Arg>,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> Stateful<Div> {
     match why_not(state, obj, action, cx) {
-        Some(why) => disabled_btn(id, action.label()).tooltip(move |window, cx| {
+        Some(why) => disabled_btn(id, label).tooltip(move |window, cx| {
             gpui_kit::component::tooltip::Tooltip::new(why.clone()).build(window, cx)
         }),
         None => {
             let state = state.clone();
             let obj = obj.clone();
-            btn(id, action.label()).on_click(move |_, window, cx| {
-                open_confirm(state.clone(), obj.clone(), action, window, cx);
+            btn(id, label).on_click(move |_, window, cx| {
+                open_confirm(state.clone(), obj.clone(), action, arg.clone(), window, cx);
             })
         }
     }
@@ -152,26 +166,126 @@ fn lock_btn(
 }
 
 /// Asks before sending `action`: what it does, where, and the exact change.
+/// `arg` is what a roll back returns to; a scale asks for the count here.
 pub fn open_confirm(
     state: Entity<AppState>,
     obj: Arc<Object>,
     action: Action,
+    arg: Option<Arg>,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let key = obj.key.clone();
-    let kind = key.kind.meta().kind;
-    let title = action.title(&obj);
-    let owner = action
-        .owner_key(&obj)
-        .and_then(|k| state.read(cx).store.get(&k));
-    let explain = action.explain(&obj, owner.as_deref());
-    // The time shown is the time of the dialog; the request takes the time
-    // it is sent.
-    let change = action
-        .request(&obj, &format_rfc3339(now_unix()))
-        .describe(&key);
-    window.open_dialog(cx, move |dialog, _, _| {
+    let form = cx.new(|cx| ConfirmForm::new(state, obj, action, arg, window, cx));
+    let first = Cell::new(true);
+    window.open_dialog(cx, move |dialog, window, cx| {
+        if first.replace(false)
+            && let Some(input) = form.read(cx).replicas.clone()
+        {
+            input.update(cx, |i, cx| i.focus(window, cx));
+        }
+        let title = form.read(cx).title(cx);
+        dialog
+            .title(title)
+            .w(px(560.))
+            // Only a click on the button (or Enter in a valid count) sends.
+            .on_ok(|_, _, _| false)
+            .child(form.clone())
+    });
+}
+
+/// The confirm dialog's body, redrawn as a scale's count is typed.
+struct ConfirmForm {
+    state: Entity<AppState>,
+    obj: Arc<Object>,
+    action: Action,
+    /// Given by the caller (a roll back's revision).
+    arg: Option<Arg>,
+    /// A scale's count, starting at the current desired count.
+    replicas: Option<Entity<InputState>>,
+    owner: Option<Arc<Object>>,
+    /// The time shown is the time of the dialog; the request takes the time
+    /// it is sent.
+    now: String,
+    _sub: Option<Subscription>,
+}
+
+impl ConfirmForm {
+    fn new(
+        state: Entity<AppState>,
+        obj: Arc<Object>,
+        action: Action,
+        arg: Option<Arg>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let owner = action
+            .owner_key(&obj)
+            .and_then(|k| state.read(cx).store.get(&k));
+        let (replicas, sub) = if action == Action::Scale && arg.is_none() {
+            let desired = obj.workload().map(|w| w.desired).unwrap_or(0);
+            let input = cx.new(|cx| InputState::new(window, cx).default_value(desired.to_string()));
+            let sub =
+                cx.subscribe_in(
+                    &input,
+                    window,
+                    |this, _, ev: &InputEvent, window, cx| match ev {
+                        InputEvent::Change => cx.notify(),
+                        InputEvent::PressEnter { .. } => this.confirm(window, cx),
+                        _ => {}
+                    },
+                );
+            (Some(input), Some(sub))
+        } else {
+            (None, None)
+        };
+        Self {
+            state,
+            obj,
+            action,
+            arg,
+            replicas,
+            owner,
+            now: format_rfc3339(now_unix()),
+            _sub: sub,
+        }
+    }
+
+    /// The argument as it stands: the caller's, or the typed count when it
+    /// is a whole number in range.
+    fn arg(&self, cx: &App) -> Option<Arg> {
+        match &self.replicas {
+            Some(input) => actions::parse_replicas(&input.read(cx).value()).map(Arg::Replicas),
+            None => self.arg.clone(),
+        }
+    }
+
+    fn title(&self, cx: &App) -> SharedString {
+        self.action.title(&self.obj, self.arg(cx).as_ref()).into()
+    }
+
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let arg = self.arg(cx);
+        if arg.is_none() && self.action.needs_arg() {
+            return;
+        }
+        window.close_dialog(cx);
+        send(&self.state, &self.obj, self.action, arg, window, cx);
+    }
+}
+
+impl Render for ConfirmForm {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let key = &self.obj.key;
+        let kind = key.kind.meta().kind;
+        let arg = self.arg(cx);
+        let ready = arg.is_some() || !self.action.needs_arg();
+        let explain = self
+            .action
+            .explain(&self.obj, self.owner.as_deref(), arg.as_ref());
+        let change = self
+            .action
+            .request(&self.obj, &self.now, arg.as_ref())
+            .map(|r| r.describe(key));
         let place = h_flex()
             .gap(px(8.))
             .text_size(px(12.5))
@@ -190,50 +304,61 @@ pub fn open_confirm(
             .when(key.cluster.is_production(), |d| {
                 d.child(pill("Production", c(DANGER_TEXT), c(DANGER_BG)))
             });
-        let confirm = {
-            let state = state.clone();
-            let obj = obj.clone();
-            let id = SharedString::from("act-confirm");
-            let b = if action.destructive() {
-                danger_btn(id, action.label())
-            } else {
-                primary_btn(id, action.label())
-            };
-            b.on_click(move |_, window, cx| {
-                window.close_dialog(cx);
-                send(&state, &obj, action, window, cx);
+        let label = self.action.label();
+        let confirm = if !ready {
+            disabled_btn("act-confirm", label)
+        } else if self.action.destructive(arg.as_ref()) {
+            danger_btn("act-confirm", label)
+        } else {
+            primary_btn("act-confirm", label)
+        }
+        .when(ready, |b| {
+            b.on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx)))
+        });
+        v_flex()
+            .gap(px(12.))
+            .child(place)
+            .when_some(self.replicas.clone(), |d, input| {
+                d.child(caption("Replicas"))
+                    .child(Input::new(&input))
+                    .when(arg.is_none(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(c(DANGER_TEXT))
+                                .child(format!(
+                                    "A whole number from 0 to {}",
+                                    actions::MAX_REPLICAS
+                                )),
+                        )
+                    })
             })
-        };
-        dialog
-            .title(title.clone())
-            .w(px(560.))
-            // Only a click on the button sends; Enter does not close it either.
-            .on_ok(|_, _, _| false)
             .child(
-                v_flex()
-                    .gap(px(12.))
-                    .child(place)
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(c(TEXT_SOFT))
-                            .child(explain.clone()),
-                    )
-                    .child(caption("Change sent to the cluster"))
-                    .child(
-                        mono()
-                            .p(px(10.))
-                            .rounded(px(6.))
-                            .bg(c(CODE))
-                            .border_1()
-                            .border_color(c(BORDER_SOFT))
-                            .text_size(px(12.))
-                            .text_color(c(TEXT_SOFT))
-                            .whitespace_normal()
-                            .children(change.lines().map(|l| div().child(l.to_string()))),
-                    ),
+                div()
+                    .text_size(px(13.))
+                    .text_color(c(TEXT_SOFT))
+                    .child(explain),
             )
-            .footer(
+            .when_some(change, |d, change| {
+                d.child(caption("Change sent to the cluster")).child(
+                    // A roll back sends a whole pod template: it scrolls, so
+                    // the buttons stay in view.
+                    mono()
+                        .id("act-change")
+                        .max_h(px(320.))
+                        .overflow_y_scroll()
+                        .p(px(10.))
+                        .rounded(px(6.))
+                        .bg(c(CODE))
+                        .border_1()
+                        .border_color(c(BORDER_SOFT))
+                        .text_size(px(12.))
+                        .text_color(c(TEXT_SOFT))
+                        .whitespace_normal()
+                        .children(change.lines().map(|l| div().child(l.to_string()))),
+                )
+            })
+            .child(
                 h_flex()
                     .w_full()
                     .justify_end()
@@ -243,12 +368,19 @@ pub fn open_confirm(
                     }))
                     .child(confirm),
             )
-    });
+    }
 }
 
 /// Sends the change and reports the cluster's answer as a notification.
-fn send(state: &Entity<AppState>, obj: &Object, action: Action, window: &mut Window, cx: &mut App) {
-    let rx = state.read(cx).manager.act(obj, action);
+fn send(
+    state: &Entity<AppState>,
+    obj: &Object,
+    action: Action,
+    arg: Option<Arg>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let rx = state.read(cx).manager.act(obj, action, arg);
     let what = format!(
         "{} {} on {}",
         obj.key.kind.meta().kind,
@@ -353,9 +485,10 @@ impl Render for UnlockForm {
                     .child(pill("Production", c(DANGER_TEXT), c(DANGER_BG))),
             )
             .child(div().text_size(px(13.)).text_color(c(TEXT_SOFT)).child(
-                "Reconcile, Suspend, Resume, Restart, Delete pod and pod shells become \
-                         available for this cluster until you lock it again or quit Orrery. \
-                         Each change still asks first; locking closes open shells.",
+                "Reconcile, Suspend, Resume, Restart, Scale, Roll back, Delete pod, Edit \
+                         YAML and pod shells become available for this cluster until you lock \
+                         it again or quit Orrery. Each change still asks first; locking closes \
+                         open shells.",
             ))
             .child(caption("Type the context name to confirm"))
             .child(Input::new(&self.input))

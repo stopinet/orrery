@@ -4,7 +4,7 @@ A native, multi-cluster Kubernetes desktop client written in Rust: GPUI through
 [gpui-kit](https://github.com/longbridge/gpui-kit) for a GPU-rendered UI,
 [kube-rs](https://kube.rs) for the cluster layer. This is **v0.1, the MVP**:
 read-only apart from a few confirmed actions (reconcile, suspend and resume Flux
-objects, restart a workload, delete a pod), editing an object's YAML with a
+objects and CronJobs, restart, scale and roll back a workload, delete a pod), editing an object's YAML with a
 reviewed diff, a shell in a container and port forwarding, every kubeconfig context as an independent live session, and one combined
 view across clusters.
 
@@ -167,18 +167,26 @@ view across clusters.
   args, container order, other container and pod template fields). *Show diff* opens the pod
   template diff, normalised as in Compare. Revisions are fetched when the tab
   opens and again when the workload changes (at most every 2 s), not watched:
-  they carry whole pod templates. Read-only: there is no rollback.
+  they carry whole pod templates. Each revision but the current one offers *Roll
+  back to this* (see Actions).
 - **Actions**: the few changes Orrery makes, as buttons in a detail page's header
   (the Flux ones also on each Flux overview row, and all of them in the command palette):
   *Reconcile*, *Suspend* and *Resume* on Kustomizations, HelmReleases and Flux
   sources (as `flux reconcile`, `flux suspend` and `flux resume`: the
   `reconcile.fluxcd.io/requestedAt` annotation and `spec.suspend`; a suspended
-  object offers only Resume), *Restart* on Deployments, StatefulSets and DaemonSets
-  (as `kubectl rollout restart`: the pod template's
-  `kubectl.kubernetes.io/restartedAt` annotation) and *Delete pod* on pods. Each
+  object offers only Resume), *Suspend* and *Resume* on CronJobs (`spec.suspend`;
+  Jobs already running carry on), *Restart* on Deployments, StatefulSets and
+  DaemonSets (as `kubectl rollout restart`: the pod template's
+  `kubectl.kubernetes.io/restartedAt` annotation), *Scale* on Deployments and
+  StatefulSets (`spec.replicas`, typed in the dialog from the current count, 0 to
+  10000; zero turns the button red, and the dialog warns that an autoscaler sets
+  the count again), *Roll back to this* on a revision in the Revisions tab (as
+  `kubectl rollout undo --to-revision`: a strategic merge patch that replaces the
+  pod template whole with the revision's, without its `pod-template-hash` label;
+  refused on a paused Deployment, as kubectl does) and *Delete pod* on pods. Each
   asks first in a dialog that names the cluster, says what will happen (a pod
-  nothing owns is gone for good) and shows the exact merge patch or delete; only a
-  click on its button sends it. Each change is one request for that one object,
+  nothing owns is gone for good; anything managing the object from Git may put it
+  back) and shows the exact patch or delete; only a click on its button sends it. Each change is one request for that one object,
   sent with the field manager `orrery` and the object's uid as a guard: if the
   object was deleted and created again under the same name since the page loaded,
   nothing changes and the dialog's notification says so. The outcome appears as a
@@ -211,8 +219,6 @@ view across clusters.
   are; `nonprod`, `preprod` and `product-dev` are not). Set `ORRERY_PRODUCTION` to
   other comma-separated words to choose (`ORRERY_PRODUCTION=prod,live`), or to an
   empty value for none. Opening a shell counts as a change too (see below).
-  Scaling and rollback are not offered (editing the YAML can change
-  `replicas`).
 - **Logs**: follow, container picker (or all containers), previous instance, all
   replicas merged and colour-coded per pod, search, wrap, error lines highlighted.
   Search keeps lines that contain every word, in any order and ignoring case;
@@ -317,14 +323,13 @@ view across clusters.
   newest revision) are always searched; other kinds (RBAC, storage, custom resources,
   ...) are searched once a table has loaded them, without starting extra watches.
   The open object's actions are commands too, and a query that starts with an action
-  lists what it can be made on across clusters: `restart pay`, `reconcile apps`,
-  `delete pod web` (or `delete web`); the Flux kinds are watched for it where served.
+  lists what it can be made on across clusters: `restart pay`, `scale web`,
+  `reconcile apps`, `delete pod web` (or `delete web`); the Flux kinds are watched for it where served.
   Those that cannot be made now are listed last with the reason. Each opens the same
   confirmation dialog as its button. *Allow changes to production* and *Lock
   production* are commands for every production cluster.
 
-Out of scope for v0.1 (designed for, not built): applying YAML files, scaling
-and rollback buttons, Helm repositories (they live in the local Helm config, not
+Out of scope for v0.1 (designed for, not built): applying YAML files, Helm repositories (they live in the local Helm config, not
 the cluster), the Tailscale / NetBird / Cloudflare providers, plugins.
 
 ## Install
@@ -548,8 +553,10 @@ file, the configuration folder per platform).
 Integration tests run against the kind clusters (sessions and discovery, combined
 pod watch with problem pods, watch latency, log streaming across replicas, Secret
 redaction and fingerprinting for Compare, a Deployment's revisions, offline and auth-expired contexts, generic kinds, Helm releases and custom
-resource discovery with printer columns, and the actions: restart, delete pod and
-Flux reconcile, suspend and resume, a stale uid refused for each kind of request,
+resource discovery with printer columns, and the actions: restart, delete pod,
+Flux reconcile, suspend and resume, scale (to zero, and refused without a count),
+a roll back to revision 1 after a template change, CronJob suspend and resume
+without a Flux annotation, a stale uid refused for each kind of request,
 a restart refused when the Deployment was paused after the dialog took its copy,
 a production cluster refused until changes are allowed and again once locked,
 YAML edits (a dry run that stores nothing and reports what the cluster refuses,
