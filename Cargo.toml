@@ -27,6 +27,8 @@ futures = "0.3"
 flate2 = "1"
 # Approved: the terminal emulator behind a pod's Shell tab.
 alacritty_terminal = "0.26"
+# Approved: parses the YAML typed in the YAML tab's editor.
+yaml-rust2 = { version = "0.13", default-features = false }
 
 orrery-core = { path = "crates/orrery-core" }
 orrery-kube = { path = "crates/orrery-kube" }

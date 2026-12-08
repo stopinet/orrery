@@ -75,13 +75,22 @@ fn write_value_after_key(out: &mut String, v: &Value, level: usize) {
             out.push('\n');
             write_seq(out, a, level);
         }
-        Value::String(s) if s.contains('\n') => {
-            out.push_str(if s.ends_with('\n') { " |\n" } else { " |-\n" });
+        Value::String(s) if s.contains('\n') && block_safe(s) => {
+            // Clip keeps one final newline, strip none, keep all of them.
+            out.push_str(match s.len() - s.trim_end_matches('\n').len() {
+                0 => " |-\n",
+                1 => " |\n",
+                _ => " |+\n",
+            });
             for line in s.trim_end_matches('\n').split('\n') {
                 if !line.is_empty() {
                     indent(out, level + 2);
                     out.push_str(line);
                 }
+                out.push('\n');
+            }
+            // Kept final newlines are empty lines (one is the last line's).
+            for _ in 1..s.len() - s.trim_end_matches('\n').len() {
                 out.push('\n');
             }
         }
@@ -151,6 +160,28 @@ fn scalar(v: &Value) -> String {
     }
 }
 
+/// Whether a multi-line string reads back the same as a block scalar: its
+/// first line with text does not start with a space (the indentation would be taken
+/// from it), it has no blank-only lines before the end that a reader could
+/// fold, and no characters a block scalar cannot hold.
+fn block_safe(s: &str) -> bool {
+    let body = s.trim_end_matches('\n');
+    !body.is_empty()
+        && !body
+            .split('\n')
+            .find(|l| !l.is_empty())
+            .is_some_and(|l| l.starts_with([' ', '\t']))
+        && body
+            .split('\n')
+            .all(|l| !l.ends_with([' ', '\t']) || !l.trim().is_empty())
+        && !s.chars().any(|c| c != '\n' && escaped(c))
+}
+
+/// Characters written as escapes inside double quotes.
+fn escaped(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{feff}')
+}
+
 fn needs_quotes(s: &str) -> bool {
     if s.is_empty() {
         return true;
@@ -162,7 +193,16 @@ fn needs_quotes(s: &str) -> bool {
     ) {
         return true;
     }
-    if s.parse::<f64>().is_ok() || s.starts_with("0x") || s.starts_with("0o") {
+    // Numbers, also as YAML spells them (".inf", "0x1f", "1_000"), and
+    // anything a reader could take for one.
+    let numeric = lower.trim_start_matches(['+', '-']);
+    if s.parse::<f64>().is_ok()
+        || numeric.starts_with('.') && numeric[1..].starts_with(['i', 'n'])
+        || numeric.starts_with("0x")
+        || numeric.starts_with("0o")
+        || numeric.starts_with("0b")
+        || s.starts_with(|c: char| c.is_ascii_digit()) && s.replace('_', "").parse::<f64>().is_ok()
+    {
         return true;
     }
     let first = s.chars().next().unwrap();
@@ -172,7 +212,11 @@ fn needs_quotes(s: &str) -> bool {
     if s.ends_with(' ') || s.ends_with(':') {
         return true;
     }
-    s.contains(": ") || s.contains(" #") || s.contains('\t') || s.contains('\n')
+    s.contains(": ")
+        || s.contains(" #")
+        || s.contains(['\t', '\n', '\r'])
+        || s.chars().any(escaped)
+        || s.ends_with([' ', '\t'])
 }
 
 fn quote(s: &str) -> String {
@@ -184,7 +228,8 @@ fn quote(s: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02x}", c as u32)),
+            '\r' => out.push_str("\\r"),
+            c if escaped(c) => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
     }

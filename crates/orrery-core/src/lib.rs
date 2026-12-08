@@ -9,6 +9,7 @@ pub mod cluster;
 pub mod compare;
 pub mod custom;
 pub mod diff;
+pub mod edit;
 pub mod fluxview;
 pub mod gauge;
 pub mod generic;

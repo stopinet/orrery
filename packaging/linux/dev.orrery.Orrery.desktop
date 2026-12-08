@@ -2,7 +2,7 @@
 Type=Application
 Name=Orrery
 GenericName=Kubernetes Client
-Comment=Read-only desktop client for Kubernetes clusters
+Comment=Desktop client for Kubernetes clusters
 Exec=orrery
 Icon=dev.orrery.Orrery
 Terminal=false

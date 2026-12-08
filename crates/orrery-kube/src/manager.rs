@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use k8s_openapi::api::core::v1::Pod;
-use kube::api::{Api, DeleteParams, Patch, PatchParams, Preconditions};
+use kube::api::{Api, DeleteParams, Patch, PatchParams, PostParams, Preconditions};
 use kube::core::DynamicObject;
 use orrery_connect::{ConnectionProvider, Direct};
 use orrery_core::actions::{Action, FIELD_MANAGER, Request};
@@ -770,6 +770,95 @@ impl ClusterManager {
         rx
     }
 
+    /// Why `key`'s YAML cannot be edited right now: changes are blocked on
+    /// its cluster, the kind is not edited here (see
+    /// [`orrery_core::edit::not_editable`]), or the account may not update
+    /// it. Asks the cluster like [`Self::denied`].
+    pub fn edit_blocked(&self, key: &ObjectKey) -> Option<String> {
+        if let Some(why) = orrery_core::edit::not_editable(key.kind) {
+            return Some(why.to_string());
+        }
+        if let Some(why) = self.change_blocked(&key.cluster) {
+            return Some(why.to_string());
+        }
+        self.edit_denied(key)
+    }
+
+    /// Why `key` could not be edited even with changes allowed: the kind
+    /// is not edited here, or the account may not update it (asked like
+    /// [`Self::denied`]).
+    pub fn edit_denied(&self, key: &ObjectKey) -> Option<String> {
+        if let Some(why) = orrery_core::edit::not_editable(key.kind) {
+            return Some(why.to_string());
+        }
+        self.access_denied(key, "update", None)
+    }
+
+    /// Sends an edited object (from [`orrery_core::edit::prepare`]) as an
+    /// update of `key`; with `dry_run` the cluster only checks it (its
+    /// validation and admission run, nothing is stored). Refused when
+    /// [`Self::edit_blocked`] says so, and by the cluster when the object
+    /// changed since the edit started.
+    pub fn update_object(
+        &self,
+        key: &ObjectKey,
+        body: serde_json::Value,
+        dry_run: bool,
+    ) -> oneshot::Receiver<Result<(), String>> {
+        let (tx, rx) = oneshot::channel();
+        let blocked =
+            orrery_core::edit::not_editable(key.kind).or_else(|| self.change_blocked(&key.cluster));
+        if let Some(why) = blocked {
+            let _ = tx.send(Err(why.to_string()));
+            return rx;
+        }
+        let Some(session) = self.session(&key.cluster).cloned() else {
+            let _ = tx.send(Err("The cluster is not in the kubeconfig".into()));
+            return rx;
+        };
+        let key = key.clone();
+        if !dry_run {
+            tracing::info!(
+                target: "orrery::actions",
+                cluster = %key.cluster, kind = key.kind.meta().kind,
+                namespace = key.namespace(), name = %key.name, "sending edit"
+            );
+        }
+        self.runtime.spawn(async move {
+            let result = async {
+                let api = dynamic_api(&session, key.kind, key.namespace.as_deref())?;
+                let obj: DynamicObject = serde_json::from_value(body)
+                    .map_err(|e| format!("The object cannot be sent: {e}"))?;
+                let params = PostParams {
+                    dry_run,
+                    field_manager: Some(FIELD_MANAGER.into()),
+                };
+                api.replace(&key.name, &params, &obj)
+                    .await
+                    .map(drop)
+                    .map_err(|e| edit_error(&e))
+            }
+            .await;
+            if !dry_run {
+                match &result {
+                    Ok(()) => tracing::info!(
+                        target: "orrery::actions",
+                        cluster = %key.cluster, kind = key.kind.meta().kind,
+                        namespace = key.namespace(), name = %key.name, "edit accepted"
+                    ),
+                    Err(e) => tracing::warn!(
+                        target: "orrery::actions",
+                        cluster = %key.cluster, kind = key.kind.meta().kind,
+                        namespace = key.namespace(), name = %key.name, error = %e,
+                        "edit refused"
+                    ),
+                }
+            }
+            let _ = tx.send(result);
+        });
+        rx
+    }
+
     fn is_synthetic(&self, id: &ClusterId) -> bool {
         self.synthetic.as_ref().is_some_and(|s| &s.id == id)
     }
@@ -830,6 +919,22 @@ fn action_error(err: &kube::Error) -> String {
         other => capitalized(&crate::session::error_chain(other)),
     }
 }
+
+/// What an edit's refusal means for the user.
+fn edit_error(err: &kube::Error) -> String {
+    match err {
+        kube::Error::Api(status)
+            if status.code == 409 && status.message.contains("the object has been modified") =>
+        {
+            CHANGED_MEANWHILE.into()
+        }
+        other => action_error(other),
+    }
+}
+
+/// An edit refused because the object changed after the edit started.
+pub const CHANGED_MEANWHILE: &str =
+    "The object changed on the cluster since you started editing; nothing was saved";
 
 /// `text` with a capital first letter: refusals are shown as a sentence of
 /// their own. The API server's messages start in lower case ("pods \"web\" is

@@ -42,7 +42,7 @@
           Id="StartMenuShortcut"
           Directory="ProgramMenuFolder"
           Name="Orrery"
-          Description="Read-only desktop client for Kubernetes clusters"
+          Description="Desktop client for Kubernetes clusters"
           Target="[INSTALLFOLDER]orrery.exe"
           WorkingDirectory="INSTALLFOLDER" />
       <RegistryValue Root="HKCU" Key="Software\Orrery" Name="Installed" Type="integer" Value="1" KeyPath="yes" />

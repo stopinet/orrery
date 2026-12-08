@@ -1290,3 +1290,104 @@ fn services_forward_to_a_ready_pod() {
         m.stop_forward(f.id);
     }
 }
+
+#[test]
+#[ignore]
+fn yaml_edits_are_checked_saved_and_refused_when_stale() {
+    use orrery_core::edit;
+
+    let m = manager();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let client = dev_client(&rt);
+    let maps: Api<ConfigMap> = Api::namespaced(client.clone(), "default");
+    let name = format!("orrery-edit-{}", std::process::id());
+    let create = || {
+        let cm: ConfigMap = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": name, "labels": {"app": "edit"}},
+            "data": {"greeting": "hello", "multi": "a\nb\n"}
+        }))
+        .unwrap();
+        rt.block_on(maps.create(&PostParams::default(), &cm))
+            .unwrap();
+    };
+    create();
+    let cleanup = || {
+        let _ = rt.block_on(maps.delete(&name, &DeleteParams::default()));
+    };
+    let key = ObjectKey::new(dev(), Kind::ConfigMap, Some("default"), &name);
+    let fetch = || rt.block_on(m.fetch_object(&key)).unwrap().unwrap();
+    let send = |body, dry| rt.block_on(m.update_object(&key, body, dry)).unwrap();
+    let live = |k: &str| {
+        rt.block_on(maps.get(&name))
+            .unwrap()
+            .data
+            .unwrap_or_default()
+            .get(k)
+            .cloned()
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_for("edit permission", Duration::from_secs(10), || {
+            m.edit_blocked(&key).is_none()
+        });
+        let base = fetch();
+        let text = edit::start(&base).unwrap();
+        let typed = text.replace("greeting: hello", "greeting: bonjour");
+        let p = edit::prepare(&key, &base, &typed).unwrap();
+        assert_eq!(p.diff.changes(), 1);
+
+        // A dry run is checked by the cluster and stores nothing.
+        send(p.body.clone(), true).unwrap();
+        assert_eq!(live("greeting").as_deref(), Some("hello"));
+        // What the cluster refuses is refused by the dry run already.
+        let bad = edit::prepare(&key, &base, &typed.replace("app: edit", "app: \"a b\""));
+        let err = send(bad.unwrap().body, true).unwrap_err();
+        assert!(
+            err.contains("Invalid value") || err.contains("invalid"),
+            "{err}"
+        );
+
+        send(p.body.clone(), false).unwrap();
+        assert_eq!(live("greeting").as_deref(), Some("bonjour"));
+        assert_eq!(live("multi").as_deref(), Some("a\nb\n"));
+
+        // The same edit again is stale: the object changed since its base.
+        let err = send(p.body.clone(), false).unwrap_err();
+        assert_eq!(err, orrery_kube::CHANGED_MEANWHILE);
+
+        // Deleted and created again under the same name: refused too.
+        let base = fetch();
+        let p = edit::prepare(
+            &key,
+            &base,
+            &edit::start(&base).unwrap().replace("bonjour", "hi"),
+        )
+        .unwrap();
+        cleanup();
+        create();
+        let err = send(p.body, false).unwrap_err();
+        assert!(
+            err.contains("created again") || err == orrery_kube::CHANGED_MEANWHILE,
+            "{err}"
+        );
+        assert_eq!(live("greeting").as_deref(), Some("hello"));
+
+        // Production stays read-only, dry run included.
+        let pkey = ObjectKey::new(prod(), Kind::ConfigMap, Some("default"), "kube-root-ca.crt");
+        let err = rt
+            .block_on(m.update_object(&pkey, serde_json::json!({}), true))
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("read-only"), "{err}");
+        assert!(m.edit_blocked(&pkey).unwrap().contains("read-only"));
+        // Secrets are never edited.
+        let skey = ObjectKey::new(dev(), Kind::Secret, Some("default"), "x");
+        assert!(m.edit_blocked(&skey).unwrap().contains("Secrets"));
+    }));
+    cleanup();
+    if let Err(e) = result {
+        std::panic::resume_unwind(e);
+    }
+}

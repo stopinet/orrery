@@ -21,4 +21,4 @@ pub use debug::DebugRequest;
 pub use exec::{ShellEvent, ShellEvents, ShellRequest, ShellSession};
 pub use forward::ForwardInfo;
 pub use logs::{LogRequest, LogSession, LogSource};
-pub use manager::ClusterManager;
+pub use manager::{CHANGED_MEANWHILE, ClusterManager};

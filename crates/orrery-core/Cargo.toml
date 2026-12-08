@@ -9,3 +9,4 @@ description = "Orrery domain types, shared resource store and view models"
 tokio = { workspace = true, features = ["sync"] }
 nucleo-matcher.workspace = true
 serde_json.workspace = true
+yaml-rust2.workspace = true

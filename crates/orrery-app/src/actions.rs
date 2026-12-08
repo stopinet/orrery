@@ -35,11 +35,13 @@ pub fn header_controls(
     let manager = state.read(cx).manager.clone();
     let offered = obj.map(|o| actions::available(o)).unwrap_or_default();
     let allowed = manager.changes_allowed(cluster);
-    // Allowing changes is offered only where one of them could then be made.
+    // Allowing changes is offered only where one of them could then be made
+    // (an action, or editing the YAML).
     let could_act = obj.is_some_and(|o| {
         offered
             .iter()
             .any(|a| a.blocked(o).is_none() && manager.denied(&o.key, *a).is_none())
+            || manager.edit_denied(&o.key).is_none()
     });
 
     let mut row = h_flex().gap(px(8.)).flex_wrap();

@@ -4,8 +4,8 @@ A native, multi-cluster Kubernetes desktop client written in Rust: GPUI through
 [gpui-kit](https://github.com/longbridge/gpui-kit) for a GPU-rendered UI,
 [kube-rs](https://kube.rs) for the cluster layer. This is **v0.1, the MVP**:
 read-only apart from a few confirmed actions (reconcile, suspend and resume Flux
-objects, restart a workload, delete a pod), a shell in a container and port
-forwarding, every kubeconfig context as an independent live session, and one combined
+objects, restart a workload, delete a pod), editing an object's YAML with a
+reviewed diff, a shell in a container and port forwarding, every kubeconfig context as an independent live session, and one combined
 view across clusters.
 
 ![Cluster hub](docs/screenshots/hub.png)
@@ -123,9 +123,26 @@ view across clusters.
   lifetime: pod readings are recorded while pods are watched, node readings while
   pods or nodes are, and anything older than 15 minutes is not shown.
 - **Object detail**: breadcrumb, status, Summary (containers with state and exit
-  codes, node, IP, owner, QoS, image, age, recent events), Events and a read-only,
+  codes, node, IP, owner, QoS, image, age, recent events), Events and a
   tree-sitter highlighted YAML view (`managedFields` hidden by default, Secret
   values never shown).
+- **Edit YAML**: *Edit* on the YAML tab fetches the object afresh and opens it
+  without what the server owns (`status`, `managedFields`, uid, resource version,
+  timestamps; they are sent back unchanged). *Review changes* reads the YAML
+  (YAML 1.2: `yes` and `on` are words), refuses a changed name, namespace, kind
+  or apiVersion, asks the cluster to try the change without storing it (a dry
+  run: its validation and admission webhooks answer first) and shows the line
+  diff; *Save* sends it as an update carrying the resource version the edit
+  started from. If the object changed meanwhile the cluster refuses it and
+  nothing is overwritten: *Reload and keep my edits* takes the newer object as
+  the base, and the diff then shows what your text would undo of the other
+  change. An object deleted and created again under the same name is refused
+  too. Production clusters need *Allow changes…* first, as below, and Save says
+  which cluster it writes to; the account's permission to update the object is
+  asked of the cluster beforehand. Secrets (their values are never fetched in
+  the clear) and Helm releases (Helm's own records) are not edited. An object
+  that cannot be shown as YAML that reads back exactly the same is not offered
+  for editing either, so an unchanged field is never rewritten.
 - **Compare across clusters**: a *Compare* tab on detail pages while another cluster
   is connected shows the same object (kind, namespace, name) there, dev against
   prod, as a highlighted line diff of both YAMLs, long unchanged runs collapsed into
@@ -194,7 +211,8 @@ view across clusters.
   are; `nonprod`, `preprod` and `product-dev` are not). Set `ORRERY_PRODUCTION` to
   other comma-separated words to choose (`ORRERY_PRODUCTION=prod,live`), or to an
   empty value for none. Opening a shell counts as a change too (see below).
-  Editing YAML, scaling and rollback are not offered.
+  Scaling and rollback are not offered (editing the YAML can change
+  `replicas`).
 - **Logs**: follow, container picker (or all containers), previous instance, all
   replicas merged and colour-coded per pod, search, wrap, error lines highlighted.
   Search keeps lines that contain every word, in any order and ignoring case;
@@ -305,8 +323,8 @@ view across clusters.
   confirmation dialog as its button. *Allow changes to production* and *Lock
   production* are commands for every production cluster.
 
-Out of scope for v0.1 (designed for, not built): editing/applying YAML, scaling,
-rollback, Helm repositories (they live in the local Helm config, not
+Out of scope for v0.1 (designed for, not built): applying YAML files, scaling
+and rollback buttons, Helm repositories (they live in the local Helm config, not
 the cluster), the Tailscale / NetBird / Cloudflare providers, plugins.
 
 ## Install
@@ -496,7 +514,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 Unit tests cover split panes (each pane's own history, opening beside, closing,
 the width kept in bounds, the saved layout read back and what it cannot read), the store, filtering and sorting, status tabs, gauge colour rules,
-quantities, health ranking, the log buffer, the log file (folder per platform, size cap, roll-over, copies running at once, retry after a failure, file modes), the Windows resource file (icon and version layout), the macOS login shell environment (startup noise, time limit), log search (words, exclusions, phrases, highlights) and which pods a page's logs show, fuzzy search, YAML output, kubeconfig and
+quantities, health ranking, the log buffer, the log file (folder per platform, size cap, roll-over, copies running at once, retry after a failure, file modes), the Windows resource file (icon and version layout), the macOS login shell environment (startup noise, time limit), log search (words, exclusions, phrases, highlights) and which pods a page's logs show, fuzzy search, YAML output, YAML editing (what the editor hides and sends back, a renamed or moved object refused, YAML 1.2 values, and thousands of generated strings read back exactly as shown), kubeconfig and
 context parsing (multiple files, merge order), object conversion (including the
 generic kinds, Helm releases and CRD printer columns), the JSONPath subset, the custom
 kind registry and navigation, and the resource graphs: the Flux tree and layout,
@@ -534,7 +552,9 @@ resource discovery with printer columns, and the actions: restart, delete pod an
 Flux reconcile, suspend and resume, a stale uid refused for each kind of request,
 a restart refused when the Deployment was paused after the dialog took its copy,
 a production cluster refused until changes are allowed and again once locked,
-and a shell and port-forwards: what is typed runs at the size asked for and follows
+YAML edits (a dry run that stores nothing and reports what the cluster refuses,
+a save, the same edit again refused as stale, an object created again refused,
+production and Secrets refused), and a shell and port-forwards: what is typed runs at the size asked for and follows
 a resize, the exit code, a production shell refused, a forward answered through
 CoreDNS, a taken local port, the pod's port number used when free, a refused port
 reported, and the listener closed on stop; a debug container in CoreDNS (which

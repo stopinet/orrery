@@ -14,6 +14,8 @@ use orrery_core::time::{ago, format_age_long, now_unix};
 use orrery_core::view::{Tone, class_tone};
 use orrery_core::{Kind, Object, ObjectKey};
 
+mod yaml_edit;
+
 use crate::nav::Page;
 use crate::pages::compare::ComparePanel;
 use crate::pages::graph::GraphPanel;
@@ -71,6 +73,9 @@ pub struct DetailPage {
     yaml: YamlState,
     show_managed: bool,
     editor: Entity<EditorState>,
+    /// The YAML being edited, while it is.
+    edit: Option<yaml_edit::Editing>,
+    _edit_task: Option<Task<()>>,
     /// Keyed by the cluster's served signature (discovery does not bump the
     /// store revision).
     causes: RefCell<Throttled<u64, Option<Arc<CausesData>>>>,
@@ -118,6 +123,8 @@ impl DetailPage {
             yaml: YamlState::Idle,
             show_managed: false,
             editor,
+            edit: None,
+            _edit_task: None,
             causes: RefCell::new(Throttled::new(REBUILD_EVERY)),
             rewatch: Rewatch::default(),
             _subs: subs,
@@ -272,6 +279,10 @@ impl DetailPage {
     }
 
     fn sync_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The editor holds the user's edit meanwhile.
+        if self.edit.is_some() {
+            return;
+        }
         if let YamlState::Loaded(v) = &self.yaml {
             let mut v = v.clone();
             if !self.show_managed {
@@ -1622,6 +1633,9 @@ impl DetailPage {
     }
 
     fn render_yaml_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        if self.edit.is_some() {
+            return self.render_yaml_editing(cx);
+        }
         let toolbar = h_flex()
             .gap(px(8.))
             .child(
@@ -1646,12 +1660,9 @@ impl DetailPage {
                     .on_click(cx.listener(|this, _, window, cx| this.fetch_yaml(window, cx))),
             )
             .child(div().flex_1())
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(c(LABEL))
-                    .child("Read-only · editing arrives after v0.1"),
-            );
+            .when(matches!(self.yaml, YamlState::Loaded(_)), |d| {
+                d.child(self.edit_button(cx))
+            });
         let body: AnyElement = match &self.yaml {
             YamlState::Idle | YamlState::Loading => {
                 empty_state("Loading YAML…", "Fetching the object from the API server.")
@@ -1660,26 +1671,49 @@ impl DetailPage {
             YamlState::Failed(e) => {
                 empty_state("Could not load YAML", e.clone()).into_any_element()
             }
-            YamlState::Loaded(_) => div()
-                .size_full()
-                .border_1()
-                .border_color(c(BORDER))
-                .rounded(px(10.))
-                .overflow_hidden()
-                .bg(c(CODE))
-                .font_family(MONO_FONT)
-                .child(
-                    Editor::new(&self.editor)
-                        .readonly(true)
-                        .bordered(false)
-                        .h_full(),
-                )
-                .into_any_element(),
+            YamlState::Loaded(_) => self.yaml_editor(true),
         };
         v_flex()
             .size_full()
             .gap(px(10.))
             .child(toolbar)
+            .child(div().flex_1().min_h_0().child(body))
+            .into_any_element()
+    }
+
+    fn yaml_editor(&self, readonly: bool) -> AnyElement {
+        div()
+            .size_full()
+            .border_1()
+            .border_color(c(if readonly { BORDER } else { ACCENT }))
+            .rounded(px(10.))
+            .overflow_hidden()
+            .bg(c(CODE))
+            .font_family(MONO_FONT)
+            .child(
+                Editor::new(&self.editor)
+                    .readonly(readonly)
+                    .bordered(false)
+                    .h_full(),
+            )
+            .into_any_element()
+    }
+
+    /// The YAML tab while editing (see [`yaml_edit`]).
+    fn render_yaml_editing(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let body = if self.edit_loading() {
+            empty_state("Loading…", "Fetching the object as it is now.").into_any_element()
+        } else if let Some(diff) = self.edit_diff(cx) {
+            diff
+        } else {
+            let typing = self.edit.as_ref().is_some_and(|e| e.typing());
+            self.yaml_editor(!typing)
+        };
+        v_flex()
+            .size_full()
+            .gap(px(10.))
+            .child(self.edit_toolbar(cx))
+            .when_some(self.edit_error(cx), |d, e| d.child(e))
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
     }
