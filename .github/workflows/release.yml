@@ -21,7 +21,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       author: ${{ steps.meta.outputs.author }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: meta
         name: Read the version and check the tag
         run: |
@@ -45,8 +45,8 @@ jobs:
     name: Rust crate notices
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - name: RUST-NOTICES.txt
         run: |
           cargo install --locked cargo-about@0.9.3 --features cli
@@ -54,7 +54,7 @@ jobs:
           mkdir -p target
           cargo about generate -c packaging/about.toml -m crates/orrery-app/Cargo.toml \
             packaging/about.hbs -o target/RUST-NOTICES.txt
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: notices
           path: target/RUST-NOTICES.txt
@@ -68,14 +68,14 @@ jobs:
       VERSION: ${{ needs.meta.outputs.version }}
       AUTHOR: ${{ needs.meta.outputs.author }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release
       - name: Build
         run: cargo build --release --locked -p orrery-app
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: notices
           path: target
@@ -100,7 +100,7 @@ jobs:
           Copy-Item LICENSE (Join-Path $zip LICENSE.txt)
           Compress-Archive -Path (Join-Path $zip '*') `
             -DestinationPath "dist/Orrery-$env:VERSION-windows-x64.zip"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-windows
           path: dist/*
@@ -114,22 +114,22 @@ jobs:
       VERSION: ${{ needs.meta.outputs.version }}
       AUTHOR: ${{ needs.meta.outputs.author }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release
       - name: Build
         run: |
           cargo build --release --locked -p orrery-app
           [[ "$(lipo -archs target/release/orrery)" == arm64 ]]
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: notices
           path: target
       - name: App and disk image
         run: packaging/macos/make-dmg.sh target/release/orrery "$VERSION" "$AUTHOR" dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-macos
           path: dist/*.dmg
@@ -152,14 +152,14 @@ jobs:
             build-essential pkg-config curl ca-certificates git \
             libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
             libssl-dev libzstd-dev libasound2-dev dpkg-dev
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-ubuntu-22.04
       - name: Build
         run: cargo build --release --locked -p orrery-app
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: notices
           path: target
@@ -177,7 +177,7 @@ jobs:
           cp crates/orrery-app/assets/icons/orrery-logo.svg "$stage/icons/dev.orrery.Orrery.svg"
           cp packaging/linux/icons/256.png "$stage/icons/dev.orrery.Orrery.png"
           tar -czf "dist/$stage.tar.gz" "$stage"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist-linux
           path: dist/*
@@ -192,7 +192,7 @@ jobs:
     env:
       VERSION: ${{ needs.meta.outputs.version }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: dist-*
           path: dist
@@ -216,7 +216,7 @@ jobs:
           fi
       - name: Dry run files
         if: github.ref_type != 'tag'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: orrery-${{ env.VERSION }}-dry-run
           path: dist/*
