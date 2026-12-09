@@ -1152,10 +1152,25 @@ fn debug_containers_give_a_shell_to_a_pod_without_one() {
         "{why}"
     );
 
-    // The dev cluster's image with a shell, loaded into kind (Docker Hub's
-    // pull limits make busybox unreliable here).
+    // The image the sample workloads run: it has a shell and is already on
+    // the node (scripts/dev-cluster.sh picks one kind preloads), so nothing
+    // is pulled from Docker Hub.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let image = rt
+        .block_on(
+            Api::<k8s_openapi::api::apps::v1::Deployment>::namespaced(dev_client(&rt), "payments")
+                .get("cache"),
+        )
+        .unwrap()
+        .spec
+        .and_then(|s| s.template.spec)
+        .map(|p| p.containers[0].image.clone().unwrap())
+        .unwrap();
     let name = m
-        .start_debug(&dns.key, "coredns", "docker.io/library/web:1.2")
+        .start_debug(&dns.key, "coredns", &image)
         .blocking_recv()
         .unwrap()
         .expect("a running debug container");

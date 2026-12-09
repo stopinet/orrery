@@ -50,6 +50,8 @@ jobs:
       - name: RUST-NOTICES.txt
         run: |
           cargo install --locked cargo-about@0.9.3 --features cli
+          # Nothing is built in this job, so target/ does not exist yet.
+          mkdir -p target
           cargo about generate -c packaging/about.toml -m crates/orrery-app/Cargo.toml \
             packaging/about.hbs -o target/RUST-NOTICES.txt
       - uses: actions/upload-artifact@v4
