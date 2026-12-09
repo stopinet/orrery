@@ -155,8 +155,10 @@ view across clusters.
   or of a kind the same file creates is marked as sent after it. Fields another
   manager owns (`kubectl`, a controller) are a *Conflict*, applied only after
   *Take over the fields and check again*. Nothing is sent before *Apply*, and
-  never while an object is refused or in conflict, so a file is not applied in
-  part. *Apply* sends what was checked with the uid and resource version the
+  never while an object is refused or in conflict. Objects that wait for the
+  file's own Namespace or definition cannot be tried before it exists, so they
+  are checked by the cluster only when sent; the first object refused while
+  applying stops the rest, which are listed as not sent. *Apply* sends what was checked with the uid and resource version the
   check saw: an object changed or deleted meanwhile is refused, not changed in a
   way you did not see. Production clusters can be checked while read-only and
   need *Allow changes…* to apply. Secret values show as fingerprints in the
@@ -597,7 +599,8 @@ a save, the same edit again refused as stale, an object created again refused,
 production and Secrets refused), applying a file (Namespace and definition
 first, objects that wait for them, unchanged when applied again, a diff without
 Secret values, a conflict with another field manager taken over only when asked,
-an object changed or deleted after the check refused, an unknown kind and an
+an object changed or deleted after the check refused and stopping the rest, the
+same object twice once its namespace is filled in, an unknown kind and an
 invalid object refused, production checked but not applied), and a shell and port-forwards: what is typed runs at the size asked for and follows
 a resize, the exit code, a production shell refused, a forward answered through
 CoreDNS, a taken local port, the pod's port number used when free, a refused port

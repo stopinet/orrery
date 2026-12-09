@@ -110,8 +110,10 @@ pub fn version(api_version: &str) -> &str {
 }
 
 /// Whether two objects of the file are the same object: the same group,
-/// kind, namespace and name (the version does not matter).
-fn same_object(a: &Value, b: &Value) -> bool {
+/// kind, namespace and name (the version does not matter). Compare again
+/// after [`place`]: a namespace left out and the default one written out
+/// are the same.
+pub fn same_object(a: &Value, b: &Value) -> bool {
     let id = |v: &Value| {
         (
             group(str_at(v, "/apiVersion").unwrap_or_default()).to_string(),
@@ -175,17 +177,27 @@ pub fn creates_namespace(objects: &[Value], ns: &str) -> bool {
 /// Whether `objects` holds the CustomResourceDefinition that serves
 /// `kind` in `api_version`.
 pub fn defines_kind(objects: &[Value], api_version: &str, kind: &str) -> bool {
-    objects.iter().filter(|v| is_crd(v)).any(|crd| {
-        str_at(crd, "/spec/group") == Some(group(api_version))
-            && str_at(crd, "/spec/names/kind") == Some(kind)
-            && crd
-                .pointer("/spec/versions")
-                .and_then(Value::as_array)
-                .is_some_and(|vs| {
-                    vs.iter()
-                        .any(|v| str_at(v, "/name") == Some(version(api_version)))
-                })
-    })
+    defined_scope(objects, api_version, kind).is_some()
+}
+
+/// Whether the kind a CustomResourceDefinition of `objects` serves (see
+/// [`defines_kind`]) is namespaced; `None` when none serves it.
+pub fn defined_scope(objects: &[Value], api_version: &str, kind: &str) -> Option<bool> {
+    objects
+        .iter()
+        .filter(|v| is_crd(v))
+        .find(|crd| {
+            str_at(crd, "/spec/group") == Some(group(api_version))
+                && str_at(crd, "/spec/names/kind") == Some(kind)
+                && crd
+                    .pointer("/spec/versions")
+                    .and_then(Value::as_array)
+                    .is_some_and(|vs| {
+                        vs.iter()
+                            .any(|v| str_at(v, "/name") == Some(version(api_version)))
+                    })
+        })
+        .map(|crd| str_at(crd, "/spec/scope") != Some("Cluster"))
 }
 
 /// Gives a namespaced object `namespace` when the file names none, and
@@ -483,6 +495,17 @@ items:
         assert!(!defines_kind(&objects, "example.com/v2", "Widget"));
         assert!(!defines_kind(&objects, "other.com/v1", "Widget"));
         assert!(!defines_kind(&objects, "example.com/v1", "Gadget"));
+        // Namespaced unless the definition says Cluster.
+        assert_eq!(
+            defined_scope(&objects, "example.com/v1", "Widget"),
+            Some(true)
+        );
+        let mut cluster = objects[0].clone();
+        cluster["spec"]["scope"] = json!("Cluster");
+        assert_eq!(
+            defined_scope(&[cluster], "example.com/v1", "Widget"),
+            Some(false)
+        );
         assert_eq!((group("v1"), version("v1")), ("", "v1"));
         assert_eq!((group("apps/v1"), version("apps/v1")), ("apps", "v1"));
     }

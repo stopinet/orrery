@@ -1995,6 +1995,9 @@ metadata:
             r.as_ref().unwrap_err(),
             orrery_kube::apply::CHANGED_SINCE_CHECK
         );
+        // The first refusal stops the rest.
+        let (_, r) = sent.iter().find(|(l, _)| l.ends_with("/creds")).unwrap();
+        assert!(r.as_ref().unwrap_err().starts_with("Not sent:"), "{r:?}");
         assert_eq!(
             rt.block_on(maps.get("settings")).unwrap().data.unwrap()["mode"],
             "fast"
@@ -2043,6 +2046,18 @@ metadata:
             orrery_kube::apply::CHANGED_SINCE_CHECK
         );
         assert!(rt.block_on(maps.get_opt("settings")).unwrap().is_none());
+
+        // The same object twice once the namespace is filled in.
+        let twice = format!(
+            "apiVersion: v1\nkind: ConfigMap\nmetadata: {{name: twice}}\n---\n\
+             apiVersion: v1\nkind: ConfigMap\nmetadata: {{name: twice, namespace: {ns}}}\n"
+        );
+        let checked = check(&twice, false);
+        assert!(matches!(checked[0].outcome, Outcome::Create(_)));
+        assert_eq!(
+            checked[1].outcome.reason(),
+            Some(format!("ConfigMap {ns}/twice appears twice in the file").as_str())
+        );
 
         // What the cluster does not serve or refuses is refused by the check.
         let unknown = "apiVersion: nowhere.test/v1\nkind: Ghost\nmetadata: {name: g}\n";

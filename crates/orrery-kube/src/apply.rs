@@ -80,10 +80,21 @@ fn params(force: bool, dry_run: bool) -> PatchParams {
 }
 
 /// A refusal from the field managers' bookkeeping: fields another manager
-/// owns would change. (A changed resource version is a 409 Conflict too.)
+/// owns would change. (A changed resource version or uid is a 409 Conflict
+/// too; see [`is_changed`].)
 fn is_field_conflict(err: &kube::Error) -> bool {
+    matches!(err, kube::Error::Api(s) if s.code == 409 && s.reason == "Conflict")
+        && !is_changed(err)
+}
+
+/// A refusal by the guard (see [`apply::guard`]): the object changed, or
+/// was deleted or created again, after it was read.
+fn is_changed(err: &kube::Error) -> bool {
     matches!(err, kube::Error::Api(s)
-        if s.code == 409 && s.reason == "Conflict" && !s.message.contains("has been modified"))
+        if s.code == 409
+            && (s.message.contains("has been modified")
+                || s.message.contains("uid mismatch")
+                || (s.message.contains("UID") && s.message.contains("recondition"))))
 }
 
 /// Whether the API server refused because `namespace` does not exist.
@@ -122,8 +133,13 @@ pub(crate) async fn check(
         let (ar, namespaced) = match kinds.resolve(&client, &api_version, &kind).await {
             Ok(found) => found,
             Err(why) => {
+                let defined = apply::defined_scope(&objects, &api_version, &kind);
+                if let Some(namespaced) = defined {
+                    // Shown with the namespace it will be created in.
+                    apply::place(&mut body, namespaced, namespace);
+                }
                 let outcome = match why {
-                    Unresolved::NotServed if apply::defines_kind(&objects, &api_version, &kind) => {
+                    Unresolved::NotServed if defined.is_some() => {
                         Outcome::Waits(WAITS_FOR_DEFINITION.into())
                     }
                     Unresolved::NotServed => Outcome::Failed(format!(
@@ -141,6 +157,18 @@ pub(crate) async fn check(
         };
         apply::place(&mut body, namespaced, namespace);
         let label = apply::label(&body);
+        // The same object twice once namespaces are filled in.
+        if out
+            .iter()
+            .any(|c: &Checked| apply::same_object(&c.body, &body))
+        {
+            out.push(Checked {
+                outcome: Outcome::Failed(format!("{label} appears twice in the file")),
+                label,
+                body,
+            });
+            continue;
+        }
         let api = api_for(&client, &ar, &body);
         let name = str_at(&body, "/metadata/name").to_string();
         let current = match api.get_opt(&name).await {
@@ -165,6 +193,7 @@ pub(crate) async fn check(
                 let result = serde_json::to_value(result).unwrap_or_default();
                 apply::review(current.as_ref(), &result)
             }
+            Err(e) if is_changed(&e) => Outcome::Failed(CHANGED_DURING_CHECK.into()),
             Err(e) if is_field_conflict(&e) => Outcome::Conflict(conflict_message(&e)),
             Err(e)
                 if namespace_missing(&e, apply::namespace(&body))
@@ -197,19 +226,42 @@ fn conflict_message(err: &kube::Error) -> String {
     }
 }
 
+/// An object that changed between its read and its dry run.
+const CHANGED_DURING_CHECK: &str = "It changed on the cluster during the check; check again";
+
 /// Sends the checked objects that change something, in the checked order.
 /// Each is sent with the uid and resource version its check saw, so one
-/// changed meanwhile is refused; the rest are still sent.
+/// changed meanwhile is refused. The first refusal stops the rest (objects
+/// that waited for the file's own Namespace or definition were not tried
+/// before): they are reported as not sent.
 pub(crate) async fn send(
     client: Client,
     checked: Vec<Checked>,
     namespace: &str,
     force: bool,
 ) -> Vec<(String, Result<(), String>)> {
+    let bodies: Vec<Value> = checked.iter().map(|c| c.body.clone()).collect();
     let mut kinds = Kinds::default();
     let mut out = Vec::new();
+    let mut refused: Option<String> = None;
     for item in checked.into_iter().filter(|c| c.outcome.sends()) {
-        let result = send_one(&client, &mut kinds, item.body, namespace, force).await;
+        if let Some(first) = &refused {
+            out.push((
+                item.label,
+                Err(format!("Not sent: {first} was refused before it")),
+            ));
+            continue;
+        }
+        // Only a kind the file defines is waited for.
+        let defined = apply::defines_kind(
+            &bodies,
+            str_at(&item.body, "/apiVersion"),
+            str_at(&item.body, "/kind"),
+        );
+        let result = send_one(&client, &mut kinds, item.body, namespace, force, defined).await;
+        if result.is_err() {
+            refused = Some(item.label.clone());
+        }
         match &result {
             Ok(()) => tracing::info!(target: "orrery::actions", object = %item.label, "applied"),
             Err(e) => tracing::warn!(
@@ -227,6 +279,7 @@ async fn send_one(
     mut body: Value,
     namespace: &str,
     force: bool,
+    defined: bool,
 ) -> Result<(), String> {
     let (api_version, kind) = (
         str_at(&body, "/apiVersion").to_string(),
@@ -238,7 +291,7 @@ async fn send_one(
     let (ar, namespaced) = loop {
         match kinds.resolve(client, &api_version, &kind).await {
             Ok(found) => break found,
-            Err(Unresolved::NotServed) if started.elapsed() < DEFINITION_WAIT => {
+            Err(Unresolved::NotServed) if defined && started.elapsed() < DEFINITION_WAIT => {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
             Err(Unresolved::NotServed) => {
@@ -261,17 +314,7 @@ async fn send_one(
 /// What a refused apply means for the user.
 fn send_error(err: &kube::Error) -> String {
     match err {
-        kube::Error::Api(s) if s.code == 409 && s.message.contains("has been modified") => {
-            CHANGED_SINCE_CHECK.into()
-        }
-        // The uid guard: deleted, or deleted and created again.
-        kube::Error::Api(s)
-            if s.code == 409
-                && (s.message.contains("uid mismatch")
-                    || (s.message.contains("UID") && s.message.contains("recondition"))) =>
-        {
-            CHANGED_SINCE_CHECK.into()
-        }
+        e if is_changed(e) => CHANGED_SINCE_CHECK.into(),
         other => action_error(other),
     }
 }
@@ -279,3 +322,37 @@ fn send_error(err: &kube::Error) -> String {
 /// An object refused because it changed after the check.
 pub const CHANGED_SINCE_CHECK: &str =
     "It changed on the cluster after the check; it was not sent. Check again";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn api(code: u16, reason: &str, message: &str) -> kube::Error {
+        let mut s = kube::core::Status::failure(message, reason);
+        s.code = code;
+        kube::Error::Api(Box::new(s))
+    }
+
+    #[test]
+    fn a_changed_object_is_not_a_field_conflict() {
+        let fields = api(
+            409,
+            "Conflict",
+            "Apply failed with 1 conflict: conflict with \"kubectl-create\" using v1: .data.mode",
+        );
+        assert!(is_field_conflict(&fields) && !is_changed(&fields));
+        for changed in [
+            "Operation cannot be fulfilled on configmaps \"a\": the object has been modified; please apply your changes to the latest version and try again",
+            "Operation cannot be fulfilled on configmaps \"a\": uid mismatch: the provided object specified uid u-1, and no existing object was found",
+            "Precondition failed: UID in precondition: u-1, UID in object meta: u-2",
+        ] {
+            let e = api(409, "Conflict", changed);
+            assert!(is_changed(&e), "{changed}");
+            assert!(!is_field_conflict(&e), "{changed}");
+            assert_eq!(send_error(&e), CHANGED_SINCE_CHECK);
+        }
+        // Not a 409: neither.
+        let forbidden = api(403, "Forbidden", "configmaps \"a\" is forbidden");
+        assert!(!is_changed(&forbidden) && !is_field_conflict(&forbidden));
+    }
+}

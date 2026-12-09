@@ -34,6 +34,10 @@ const MAX_FILE: u64 = 4 << 20;
 /// on Check, or one meant for it, must not apply).
 const SETTLE: Duration = Duration::from_millis(800);
 
+/// Diff rows shown per object: the review is not a virtual list, and a
+/// large new object (a CustomResourceDefinition) is thousands of lines.
+const MAX_ROWS: usize = 400;
+
 /// What the page holds when it is left, to find again when it is opened.
 #[derive(Clone, Debug, Default)]
 pub struct ApplyDraft {
@@ -57,6 +61,8 @@ pub struct ApplyPage {
     /// Why the last step was refused.
     error: Option<String>,
     _task: Option<Task<()>>,
+    /// Redraws once Apply takes clicks (see [`SETTLE`]).
+    _settle: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
@@ -157,6 +163,7 @@ impl ApplyPage {
             stage: Stage::Typing,
             error: None,
             _task: None,
+            _settle: None,
             _subs: subs,
         }
     }
@@ -302,6 +309,10 @@ impl ApplyPage {
                             items,
                             shown: Instant::now(),
                         });
+                        p._settle = Some(cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(SETTLE).await;
+                            let _ = this.update(cx, |_, cx| cx.notify());
+                        }));
                     }
                     Err(why) => {
                         p.error = Some(why);
@@ -531,10 +542,19 @@ impl ApplyPage {
                             move |_, window, cx| open_unlock(state.clone(), id.clone(), window, cx),
                         ));
                     } else {
-                        let go = if r.cluster.is_production() {
-                            danger_btn("apply-go", format!("Apply {what} to {}", r.cluster))
+                        let label = if r.cluster.is_production() {
+                            format!("Apply {what} to {}", r.cluster)
                         } else {
-                            primary_btn("apply-go", format!("Apply {what}"))
+                            format!("Apply {what}")
+                        };
+                        // Greyed out for a moment after the review appears:
+                        // shown, not silently ignored (see `apply`).
+                        let go = if r.shown.elapsed() < SETTLE {
+                            disabled_btn("apply-go", label)
+                        } else if r.cluster.is_production() {
+                            danger_btn("apply-go", label)
+                        } else {
+                            primary_btn("apply-go", label)
                         };
                         bar =
                             bar.child(go.h(px(30.)).on_click(
@@ -696,7 +716,8 @@ impl ApplyPage {
             if let (Some(view), true) = (&item.view, item.open) {
                 let entity = cx.entity().downgrade();
                 let mut rows = v_flex().bg(c(CODE)).py(px(4.));
-                for row in 0..view.rows().len() {
+                let total = view.rows().len();
+                for row in 0..total.min(MAX_ROWS) {
                     let entity = entity.clone();
                     rows = rows.child(view.render_row(
                         &format!("apply-diff-{ix}"),
@@ -705,6 +726,19 @@ impl ApplyPage {
                             let _ = entity.update(cx, |p, cx| p.expand(ix, old, cx));
                         },
                     ));
+                }
+                if total > MAX_ROWS {
+                    rows = rows.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(4.))
+                            .text_size(px(12.))
+                            .text_color(c(MUTED))
+                            .child(format!(
+                                "{} more rows not shown; the object's YAML tab shows it whole once applied",
+                                total - MAX_ROWS
+                            )),
+                    );
                 }
                 card = card.child(div().border_t_1().border_color(c(BORDER)).child(rows));
             }
