@@ -1,0 +1,54 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "packageRules": [
+    {
+      "description": "One pull request for the GitHub Actions, pinned to commit SHAs with the version as a comment",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "groupName": "GitHub Actions"
+    },
+    {
+      "description": "Non-breaking Rust crate updates together; a 0.x minor (gpui-kit, ...) is breaking and comes alone",
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchUpdateTypes": [
+        "patch",
+        "minor"
+      ],
+      "matchCurrentVersion": "!/^0\\./",
+      "groupName": "Rust crates (non-major)"
+    },
+    {
+      "description": "The Linux packages are built in Ubuntu 22.04 on purpose: its older glibc lets them run on older distributions",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchDepTypes": [
+        "container"
+      ],
+      "matchDepNames": [
+        "ubuntu"
+      ],
+      "enabled": false
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Tools the release workflow installs with cargo install --locked name@version",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/[^/]+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "\\b(?<depName>cargo-[a-z-]+)@(?<currentValue>\\d+\\.\\d+\\.\\d+)\\b"
+      ],
+      "datasourceTemplate": "crate"
+    }
+  ]
+}

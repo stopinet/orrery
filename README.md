@@ -590,8 +590,15 @@ forwards to Services through a ready pod, with a missing port reported):
 cargo test -p orrery-kube --test kind -- --ignored --test-threads=1
 ```
 
-CI (`.github/workflows/ci.yml`, started manually from the Actions tab) builds, lints and tests on Linux, macOS and Windows
-and runs the integration tests against kind on Linux.
+CI (`.github/workflows/ci.yml`, started manually from the Actions tab) lints and tests
+on Linux, macOS and Windows and runs the integration tests against kind on Linux; the
+release workflow's dry run builds the release binaries and installers. A newer run of
+either on the same branch cancels the one still going. The workflows use GitHub's
+preinstalled rustup with the stable toolchain, and their actions are pinned to commit
+SHAs. `renovate.json` keeps those pins, the Rust crates and the release packaging
+tools up to date once the [Renovate app](https://github.com/apps/renovate) is
+installed on the repository; it leaves the Ubuntu 22.04 container of the Linux
+packages alone.
 
 ## Performance
 
