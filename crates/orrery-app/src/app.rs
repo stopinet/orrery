@@ -7,6 +7,7 @@ use gpui_kit::*;
 use std::collections::HashMap;
 
 use crate::nav::Page;
+use crate::pages::apply::ApplyPage;
 use crate::pages::connections::ConnectionsPage;
 use crate::pages::detail::DetailPage;
 use crate::pages::flux::FluxPage;
@@ -86,6 +87,7 @@ impl OrreryApp {
             Page::Health => cx.new(|cx| HealthPage::new(id, state, cx)).into(),
             Page::Flux => cx.new(|cx| FluxPage::new(id, state, cx)).into(),
             Page::Connections => cx.new(|cx| ConnectionsPage::new(state, cx)).into(),
+            Page::Apply => cx.new(|cx| ApplyPage::new(id, state, window, cx)).into(),
             Page::Resources(kind) => {
                 let kind = *kind;
                 cx.new(|cx| ResourcesPage::new(kind, id, state, window, cx))

@@ -97,6 +97,7 @@ fn page_json(page: &Page) -> Value {
         Page::Health => json!({ "page": "health" }),
         Page::Flux => json!({ "page": "flux" }),
         Page::Connections => json!({ "page": "connections" }),
+        Page::Apply => json!({ "page": "apply" }),
         Page::Resources(k) => json!({ "page": "resources", "kind": kind_name(*k) }),
         Page::Detail(key) => json!({
             "page": "detail",
@@ -152,6 +153,7 @@ fn parse_page(p: &Value) -> Option<Page> {
         "health" => Page::Health,
         "flux" => Page::Flux,
         "connections" => Page::Connections,
+        "apply" => Page::Apply,
         "resources" => Page::Resources(kind()?),
         "detail" => Page::Detail(ObjectKey::new(
             ClusterId::new(p["context"].as_str()?),
@@ -189,7 +191,13 @@ mod tests {
             active: 1,
         };
         assert_eq!(parse(&serialize(&layout)), Some(layout));
-        for page in [Page::Clusters, Page::Health, Page::Flux, Page::Connections] {
+        for page in [
+            Page::Clusters,
+            Page::Health,
+            Page::Flux,
+            Page::Connections,
+            Page::Apply,
+        ] {
             let one = Layout {
                 panes: vec![SavedPane {
                     page,

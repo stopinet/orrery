@@ -144,6 +144,23 @@ view across clusters.
   the clear) and Helm releases (Helm's own records) are not edited. An object
   that cannot be shown as YAML that reads back exactly the same is not offered
   for editing either, so an unchanged field is never rewritten.
+- **Apply YAML** (in the sidebar and the palette): paste YAML or open a file of
+  one or more objects (documents split by `---`, and the items of a `List`),
+  pick the cluster and the namespace for objects that name none, and *Check*.
+  Every object is tried in a dry run (server-side apply as the `orrery` field
+  manager; nothing is stored, the cluster's validation, admission and
+  permissions answer) and listed as *Create*, *Change* with the diff against the
+  object on the cluster, *Unchanged*, or *Refused* with the cluster's reason.
+  Namespaces and CustomResourceDefinitions go first; an object in a Namespace
+  or of a kind the same file creates is marked as sent after it. Fields another
+  manager owns (`kubectl`, a controller) are a *Conflict*, applied only after
+  *Take over the fields and check again*. Nothing is sent before *Apply*, and
+  never while an object is refused or in conflict, so a file is not applied in
+  part. *Apply* sends what was checked with the uid and resource version the
+  check saw: an object changed or deleted meanwhile is refused, not changed in a
+  way you did not see. Production clusters can be checked while read-only and
+  need *Allow changes…* to apply. Secret values show as fingerprints in the
+  diff, never in the clear.
 - **Compare across clusters**: a *Compare* tab on detail pages while another cluster
   is connected shows the same object (kind, namespace, name) there, dev against
   prod, as a highlighted line diff of both YAMLs, long unchanged runs collapsed into
@@ -343,7 +360,7 @@ view across clusters.
   confirmation dialog as its button. *Allow changes to production* and *Lock
   production* are commands for every production cluster.
 
-Out of scope for v0.1 (designed for, not built): applying YAML files, Helm repositories (they live in the local Helm config, not
+Out of scope for v0.1 (designed for, not built): Helm repositories (they live in the local Helm config, not
 the cluster), the Tailscale / NetBird / Cloudflare providers, plugins.
 
 ## Install
@@ -533,7 +550,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 Unit tests cover split panes (each pane's own history, opening beside, closing,
 the width kept in bounds, the saved layout read back and what it cannot read), the store, filtering and sorting, status tabs, gauge colour rules,
-quantities, health ranking, the log buffer, the log file (folder per platform, size cap, roll-over, copies running at once, retry after a failure, file modes), the Windows resource file (icon and version layout), the macOS login shell environment (startup noise, time limit), log search (words, exclusions, phrases, highlights) and which pods a page's logs show, fuzzy search, YAML output, YAML editing (what the editor hides and sends back, a renamed or moved object refused, YAML 1.2 values, and thousands of generated strings read back exactly as shown), kubeconfig and
+quantities, health ranking, the log buffer, the log file (folder per platform, size cap, roll-over, copies running at once, retry after a failure, file modes), the Windows resource file (icon and version layout), the macOS login shell environment (startup noise, time limit), log search (words, exclusions, phrases, highlights) and which pods a page's logs show, fuzzy search, YAML output, YAML editing (what the editor hides and sends back, a renamed or moved object refused, YAML 1.2 values, and thousands of generated strings read back exactly as shown), applying files (documents and Lists read, objects without a name or twice refused, Namespaces and definitions first, the default namespace only for namespaced kinds, the checked uid and version sent, Secret values never in the diff), kubeconfig and
 context parsing (multiple files, merge order), object conversion (including the
 generic kinds, Helm releases and CRD printer columns), the JSONPath subset, the custom
 kind registry and navigation, and the resource graphs: the Flux tree and layout,
@@ -577,7 +594,11 @@ a restart refused when the Deployment was paused after the dialog took its copy,
 a production cluster refused until changes are allowed and again once locked,
 YAML edits (a dry run that stores nothing and reports what the cluster refuses,
 a save, the same edit again refused as stale, an object created again refused,
-production and Secrets refused), and a shell and port-forwards: what is typed runs at the size asked for and follows
+production and Secrets refused), applying a file (Namespace and definition
+first, objects that wait for them, unchanged when applied again, a diff without
+Secret values, a conflict with another field manager taken over only when asked,
+an object changed or deleted after the check refused, an unknown kind and an
+invalid object refused, production checked but not applied), and a shell and port-forwards: what is typed runs at the size asked for and follows
 a resize, the exit code, a production shell refused, a forward answered through
 CoreDNS, a taken local port, the pod's port number used when free, a refused port
 reported, and the listener closed on stop; a debug container in CoreDNS (which

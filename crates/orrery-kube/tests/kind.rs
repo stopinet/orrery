@@ -1809,3 +1809,270 @@ fn pause_run_now_and_cordon() {
         std::panic::resume_unwind(e);
     }
 }
+
+#[test]
+#[ignore]
+fn yaml_files_are_checked_then_applied() {
+    use k8s_openapi::api::core::v1::{Namespace, Secret};
+    use k8s_openapi::api::rbac::v1::ClusterRole;
+    use k8s_openapi::apiextensions_apiserver::pkg::apis::apiextensions::v1::CustomResourceDefinition;
+    use kube::api::{Patch, PatchParams};
+    use orrery_core::apply::{self, Outcome};
+
+    let m = manager();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let client = dev_client(&rt);
+    let id = std::process::id();
+    let ns = format!("orrery-apply-{id}");
+    let group = format!("apply{id}.orrery.test");
+    let role = format!("orrery-apply-{id}");
+    let file = format!(
+        "\
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: settings
+data:
+  mode: fast
+---
+apiVersion: {group}/v1
+kind: Widget
+metadata:
+  name: w
+  namespace: {ns}
+spec:
+  size: 3
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: creds
+  namespace: {ns}
+stringData:
+  password: hunter2-{id}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {role}
+  namespace: ignored
+rules: []
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: widgets.{group}
+spec:
+  group: {group}
+  scope: Namespaced
+  names: {{kind: Widget, plural: widgets, singular: widget}}
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        x-kubernetes-preserve-unknown-fields: true
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {ns}
+"
+    );
+    let maps: Api<ConfigMap> = Api::namespaced(client.clone(), &ns);
+    let cleanup = || {
+        let crds: Api<CustomResourceDefinition> = Api::all(client.clone());
+        let _ = rt.block_on(crds.delete(&format!("widgets.{group}"), &DeleteParams::default()));
+        let roles: Api<ClusterRole> = Api::all(client.clone());
+        let _ = rt.block_on(roles.delete(&role, &DeleteParams::default()));
+        let nss: Api<Namespace> = Api::all(client.clone());
+        let _ = rt.block_on(nss.delete(&ns, &DeleteParams::default()));
+    };
+    let check = |text: &str, force: bool| {
+        let objects = apply::parse(text).unwrap();
+        rt.block_on(m.check_apply(&dev(), objects, ns.clone(), force))
+            .unwrap()
+            .unwrap()
+    };
+    let outcomes = |checked: &[apply::Checked]| -> Vec<(String, &'static str)> {
+        checked
+            .iter()
+            .map(|c| (c.label.clone(), c.outcome.label()))
+            .collect()
+    };
+    let send = |checked: Vec<apply::Checked>| {
+        rt.block_on(m.apply_checked(&dev(), checked, ns.clone(), false))
+            .unwrap()
+            .unwrap()
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // Before anything exists: the Namespace and the definition come
+        // first, what needs them waits for them.
+        let checked = check(&file, false);
+        assert_eq!(
+            outcomes(&checked),
+            [
+                (format!("Namespace {ns}"), "Create"),
+                (
+                    format!("CustomResourceDefinition widgets.{group}"),
+                    "Create"
+                ),
+                (format!("ConfigMap {ns}/settings"), "After the file's own"),
+                (format!("Widget {ns}/w"), "After the file's own"),
+                (format!("Secret {ns}/creds"), "After the file's own"),
+                (format!("ClusterRole {role}"), "Create"),
+            ]
+        );
+        // The check stored nothing.
+        let nss: Api<Namespace> = Api::all(client.clone());
+        assert!(rt.block_on(nss.get_opt(&ns)).unwrap().is_none());
+
+        let sent = send(checked);
+        assert_eq!(sent.len(), 6);
+        for (label, result) in &sent {
+            assert!(result.is_ok(), "{label}: {result:?}");
+        }
+        let cm = rt.block_on(maps.get("settings")).unwrap();
+        assert_eq!(cm.data.unwrap()["mode"], "fast");
+        let secrets: Api<Secret> = Api::namespaced(client.clone(), &ns);
+        assert!(rt.block_on(secrets.get_opt("creds")).unwrap().is_some());
+
+        // Applied again: nothing changes.
+        let checked = check(&file, false);
+        assert!(
+            checked
+                .iter()
+                .all(|c| matches!(c.outcome, Outcome::Unchanged)),
+            "{:?}",
+            outcomes(&checked)
+        );
+
+        // A change shows as a diff; a Secret's values never do.
+        let changed = file
+            .replace("mode: fast", "mode: slow")
+            .replace(&format!("hunter2-{id}"), &format!("swordfish-{id}"));
+        let checked = check(&changed, false);
+        let cm = checked
+            .iter()
+            .find(|c| c.label.ends_with("/settings"))
+            .unwrap();
+        let Outcome::Change(d) = &cm.outcome else {
+            panic!("{:?}", cm.outcome)
+        };
+        assert_eq!(d.changes(), 1);
+        let secret = checked
+            .iter()
+            .find(|c| c.label.ends_with("/creds"))
+            .unwrap();
+        let Outcome::Change(d) = &secret.outcome else {
+            panic!("{:?}", secret.outcome)
+        };
+        let text = format!("{:?}{:?}", d.left, d.right);
+        assert!(
+            !text.contains("hunter2") && !text.contains("swordfish"),
+            "{text}"
+        );
+        assert_eq!(
+            rt.block_on(maps.get("settings")).unwrap().data.unwrap()["mode"],
+            "fast"
+        );
+
+        // Changed by someone else after the check: refused, not overwritten.
+        rt.block_on(maps.patch(
+            "settings",
+            &PatchParams::default(),
+            &Patch::Merge(serde_json::json!({"metadata": {"labels": {"touched": "yes"}}})),
+        ))
+        .unwrap();
+        let sent = send(checked.clone());
+        let (_, r) = sent.iter().find(|(l, _)| l.ends_with("/settings")).unwrap();
+        assert_eq!(
+            r.as_ref().unwrap_err(),
+            orrery_kube::apply::CHANGED_SINCE_CHECK
+        );
+        assert_eq!(
+            rt.block_on(maps.get("settings")).unwrap().data.unwrap()["mode"],
+            "fast"
+        );
+
+        // A field another manager owns is a conflict, taken over only when
+        // asked.
+        rt.block_on(maps.patch(
+            "settings",
+            &PatchParams::apply("someone-else").force(),
+            &Patch::Apply(serde_json::json!({
+                "apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "settings"}, "data": {"mode": "theirs"},
+            })),
+        ))
+        .unwrap();
+        let checked = check(&changed, false);
+        let cm = checked
+            .iter()
+            .find(|c| c.label.ends_with("/settings"))
+            .unwrap();
+        let Outcome::Conflict(why) = &cm.outcome else {
+            panic!("{:?}", cm.outcome)
+        };
+        assert!(why.contains("someone-else"), "{why}");
+        let checked = check(&changed, true);
+        let cm = checked
+            .iter()
+            .find(|c| c.label.ends_with("/settings"))
+            .unwrap();
+        assert!(matches!(cm.outcome, Outcome::Change(_)), "{:?}", cm.outcome);
+
+        // Deleted after the check: refused, not created again unseen.
+        rt.block_on(maps.delete("settings", &DeleteParams::default()))
+            .unwrap();
+        let only = checked
+            .into_iter()
+            .filter(|c| c.label.ends_with("/settings"))
+            .collect();
+        let sent = rt
+            .block_on(m.apply_checked(&dev(), only, ns.clone(), true))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            sent[0].1.as_ref().unwrap_err(),
+            orrery_kube::apply::CHANGED_SINCE_CHECK
+        );
+        assert!(rt.block_on(maps.get_opt("settings")).unwrap().is_none());
+
+        // What the cluster does not serve or refuses is refused by the check.
+        let unknown = "apiVersion: nowhere.test/v1\nkind: Ghost\nmetadata: {name: g}\n";
+        let checked = check(unknown, false);
+        assert_eq!(
+            checked[0].outcome.reason(),
+            Some("The cluster does not serve Ghost in nowhere.test/v1")
+        );
+        let invalid = "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: Bad_Name}\n";
+        let checked = check(invalid, false);
+        assert!(
+            matches!(checked[0].outcome, Outcome::Failed(_)),
+            "{:?}",
+            checked[0].outcome
+        );
+
+        // Production: checked, but not applied while read-only.
+        let objects = apply::parse(unknown).unwrap();
+        let checked = rt
+            .block_on(m.check_apply(&prod(), objects, "default".into(), false))
+            .unwrap()
+            .unwrap();
+        let err = rt
+            .block_on(m.apply_checked(&prod(), checked, "default".into(), false))
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("read-only"), "{err}");
+    }));
+    cleanup();
+    if let Err(e) = result {
+        std::panic::resume_unwind(e);
+    }
+}

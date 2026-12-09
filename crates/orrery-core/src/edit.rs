@@ -82,7 +82,7 @@ pub fn parse(text: &str) -> Result<Value, String> {
     Ok(v)
 }
 
-fn to_json(y: Yaml) -> Result<Value, String> {
+pub(crate) fn to_json(y: Yaml) -> Result<Value, String> {
     Ok(match y {
         Yaml::Null => Value::Null,
         Yaml::Boolean(b) => Value::Bool(b),

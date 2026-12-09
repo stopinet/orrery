@@ -5,6 +5,7 @@
 //! write them into the shared [`orrery_core::Store`]. The UI only uses this crate's
 //! non-blocking API and core types; it never touches kube-rs.
 
+pub mod apply;
 pub mod convert;
 pub mod debug;
 pub mod exec;

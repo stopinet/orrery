@@ -12,6 +12,8 @@ pub enum Page {
     Resources(Kind),
     Detail(ObjectKey),
     Connections,
+    /// Apply a YAML file to a cluster.
+    Apply,
 }
 
 impl Page {
@@ -23,6 +25,7 @@ impl Page {
             Page::Resources(k) => k.title().into(),
             Page::Detail(k) => k.name.to_string(),
             Page::Connections => "Connections".into(),
+            Page::Apply => "Apply YAML".into(),
         }
     }
 
@@ -35,6 +38,7 @@ impl Page {
             Page::Resources(k) => SidebarItem::for_kind(*k),
             Page::Detail(k) => SidebarItem::for_kind(k.kind),
             Page::Connections => SidebarItem::Connections,
+            Page::Apply => SidebarItem::Apply,
         }
     }
 }
@@ -48,6 +52,7 @@ pub enum SidebarItem {
     /// A custom resource API group (id from `orrery_core::custom`).
     CustomGroup(u32),
     Connections,
+    Apply,
 }
 
 impl SidebarItem {

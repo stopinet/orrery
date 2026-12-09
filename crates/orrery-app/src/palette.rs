@@ -243,6 +243,11 @@ impl Palette {
             "page",
             Command::Go(Page::Connections),
         ));
+        out.push(CommandItem::new(
+            "Apply YAML…",
+            "page",
+            Command::Go(Page::Apply),
+        ));
         if s.panes.is_split() {
             out.push(CommandItem::new(
                 "Close this pane",

@@ -1,5 +1,6 @@
 //! Pages shown to the right of the sidebar.
 
+pub mod apply;
 pub mod compare;
 pub mod connections;
 pub mod detail;

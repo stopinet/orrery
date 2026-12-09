@@ -909,6 +909,89 @@ impl ClusterManager {
         rx
     }
 
+    /// Why a file cannot be checked against `cluster` right now: the
+    /// performance test cluster, or one that is not connected. A read-only
+    /// production cluster can be checked (a dry run stores nothing); only
+    /// [`Self::apply_checked`] needs changes allowed.
+    pub fn check_blocked(&self, cluster: &ClusterId) -> Option<&'static str> {
+        if self.is_synthetic(cluster) {
+            return Some("The performance test cluster cannot be changed");
+        }
+        match self.session(cluster) {
+            Some(s) if s.info().state.is_usable() => None,
+            _ => Some("The cluster is not connected"),
+        }
+    }
+
+    /// Checks the objects of a file (from [`orrery_core::apply::parse`])
+    /// against `cluster` in dry runs; see [`crate::apply::check`].
+    pub fn check_apply(
+        &self,
+        cluster: &ClusterId,
+        objects: Vec<serde_json::Value>,
+        namespace: String,
+        force: bool,
+    ) -> oneshot::Receiver<Result<Vec<orrery_core::apply::Checked>, String>> {
+        let (tx, rx) = oneshot::channel();
+        let client = match self.check_blocked(cluster) {
+            Some(why) => Err(why.to_string()),
+            None => self
+                .session(cluster)
+                .and_then(|s| s.client())
+                .ok_or_else(|| "The cluster is not connected".to_string()),
+        };
+        let client = match client {
+            Ok(c) => c,
+            Err(why) => {
+                let _ = tx.send(Err(why));
+                return rx;
+            }
+        };
+        self.runtime.spawn(async move {
+            let checked = crate::apply::check(client, objects, &namespace, force).await;
+            let _ = tx.send(Ok(checked));
+        });
+        rx
+    }
+
+    /// Applies the checked objects that change something (see
+    /// [`crate::apply::send`]): each one's result, in order. Refused as a
+    /// whole when [`Self::change_blocked`] says so.
+    #[allow(clippy::type_complexity)]
+    pub fn apply_checked(
+        &self,
+        cluster: &ClusterId,
+        checked: Vec<orrery_core::apply::Checked>,
+        namespace: String,
+        force: bool,
+    ) -> oneshot::Receiver<Result<Vec<(String, Result<(), String>)>, String>> {
+        let (tx, rx) = oneshot::channel();
+        let client = match self.change_blocked(cluster) {
+            Some(why) => Err(why.to_string()),
+            None => self
+                .session(cluster)
+                .and_then(|s| s.client())
+                .ok_or_else(|| "The cluster is not connected".to_string()),
+        };
+        let client = match client {
+            Ok(c) => c,
+            Err(why) => {
+                let _ = tx.send(Err(why));
+                return rx;
+            }
+        };
+        let sends = checked.iter().filter(|c| c.outcome.sends()).count();
+        tracing::info!(
+            target: "orrery::actions",
+            cluster = %cluster, objects = sends, force, "applying a file"
+        );
+        self.runtime.spawn(async move {
+            let sent = crate::apply::send(client, checked, &namespace, force).await;
+            let _ = tx.send(Ok(sent));
+        });
+        rx
+    }
+
     fn is_synthetic(&self, id: &ClusterId) -> bool {
         self.synthetic.as_ref().is_some_and(|s| &s.id == id)
     }
@@ -953,7 +1036,7 @@ const STALE: &str =
 /// A short reason for a refused change: the API server's message where there
 /// is one ("pods \"web\" is forbidden: User ... cannot delete ..."), not the
 /// whole error chain.
-fn action_error(err: &kube::Error) -> String {
+pub(crate) fn action_error(err: &kube::Error) -> String {
     match err {
         // The uid guard: the object was deleted and created again (a patch
         // is refused as changing the uid, a delete fails its precondition).

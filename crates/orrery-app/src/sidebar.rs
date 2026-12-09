@@ -171,6 +171,7 @@ fn item_label(item: SidebarItem) -> &'static str {
         SidebarItem::Flux => "Flux overview",
         SidebarItem::Clusters => "Clusters",
         SidebarItem::Connections => "Connections",
+        SidebarItem::Apply => "Apply YAML",
         SidebarItem::Kind(k) => k.title(),
         SidebarItem::CustomGroup(g) => orrery_core::custom::group_name(g),
     }
@@ -182,6 +183,7 @@ fn item_page(item: SidebarItem, custom: &[(u32, Vec<Kind>)]) -> Option<Page> {
         SidebarItem::Flux => Page::Flux,
         SidebarItem::Clusters => Page::Clusters,
         SidebarItem::Connections => Page::Connections,
+        SidebarItem::Apply => Page::Apply,
         SidebarItem::Kind(k) => Page::Resources(k),
         SidebarItem::CustomGroup(g) => {
             let (_, kinds) = custom.iter().find(|(id, _)| *id == g)?;
@@ -504,36 +506,55 @@ impl Sidebar {
     }
 
     fn render_footer(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let on = self.state.read(cx).page().sidebar_item() == SidebarItem::Connections;
+        let current = self.state.read(cx).page().sidebar_item();
+        let item = |id: &'static str,
+                    target: SidebarItem,
+                    page: Page,
+                    icon: IconName,
+                    cx: &mut Context<Self>| {
+            let on = current == target;
+            h_flex()
+                .id(id)
+                .gap(px(8.))
+                .h(px(26.))
+                .px(px(6.))
+                .rounded(px(6.))
+                .text_size(px(12.5))
+                .cursor_pointer()
+                .bg(if on {
+                    c(ACTIVE_ITEM_BG)
+                } else {
+                    transparent_black()
+                })
+                .text_color(if on { gpui_kit::white() } else { c(MUTED) })
+                .when(!on, |d| d.hover(|s| s.bg(c(0x12171E))))
+                .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                    let beside = e.modifiers().secondary(cx);
+                    let page = page.clone();
+                    this.state.update(cx, |s, cx| s.open(page, beside, cx));
+                }))
+                .child(Icon::new(icon).with_size(px(14.)))
+                .child(div().flex_1().child(item_label(target)))
+        };
         v_flex()
             .p(px(8.))
             .border_t_1()
             .border_color(c(ROW_BORDER))
             .gap(px(1.))
-            .child(
-                h_flex()
-                    .id("item-connections")
-                    .gap(px(8.))
-                    .h(px(26.))
-                    .px(px(6.))
-                    .rounded(px(6.))
-                    .text_size(px(12.5))
-                    .cursor_pointer()
-                    .bg(if on {
-                        c(ACTIVE_ITEM_BG)
-                    } else {
-                        transparent_black()
-                    })
-                    .text_color(if on { gpui_kit::white() } else { c(MUTED) })
-                    .when(!on, |d| d.hover(|s| s.bg(c(0x12171E))))
-                    .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
-                        let beside = e.modifiers().secondary(cx);
-                        this.state
-                            .update(cx, |s, cx| s.open(Page::Connections, beside, cx));
-                    }))
-                    .child(Icon::new(IconName::Share2).with_size(px(14.)))
-                    .child(div().flex_1().child("Connections")),
-            )
+            .child(item(
+                "item-apply",
+                SidebarItem::Apply,
+                Page::Apply,
+                IconName::Plus,
+                cx,
+            ))
+            .child(item(
+                "item-connections",
+                SidebarItem::Connections,
+                Page::Connections,
+                IconName::Share2,
+                cx,
+            ))
     }
 }
 

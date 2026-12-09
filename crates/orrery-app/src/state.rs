@@ -119,6 +119,8 @@ pub struct AppState {
     /// Detail view state per object; a `RefCell` so views can record it while
     /// rendering (it never triggers a re-render).
     memory: RefCell<Memories>,
+    /// The Apply YAML page's text and settings, kept while it is not shown.
+    pub apply_draft: RefCell<crate::pages::apply::ApplyDraft>,
     first_frame: bool,
     all_settled: bool,
     _tasks: Vec<Task<()>>,
@@ -149,6 +151,7 @@ impl AppState {
                 .copied()
                 .unwrap_or_else(std::time::Instant::now),
             memory: RefCell::new(Memories::new(MEMORY_LIMIT)),
+            apply_draft: Default::default(),
             first_frame: false,
             all_settled: false,
             _tasks: Vec::new(),
