@@ -70,6 +70,11 @@ pub(crate) type ClientSource = Arc<dyn Fn() -> Option<Client> + Send + Sync>;
 /// the same moment.
 const ERROR_GRACE: Duration = Duration::from_millis(500);
 
+/// The same wait when nothing came back from the pod, as when a port is
+/// refused: the error can trail the closed stream by more than
+/// [`ERROR_GRACE`] on a busy node, and would otherwise be lost.
+const REFUSAL_GRACE: Duration = Duration::from_secs(5);
+
 impl PortForward {
     /// Listens on 127.0.0.1:`local_port` (any free port for 0) and forwards
     /// each connection to `port` of `target`, a pod or a Service. Fails at
@@ -306,10 +311,13 @@ async fn forward(
             match copied {
                 // A refused port also ends the copy, often first: its error
                 // follows on the error stream.
-                Ok(_) => match tokio::time::timeout(ERROR_GRACE, &mut errors).await {
-                    Ok(Some(message)) => Err(crate::manager::capitalized(&message)),
-                    _ => Ok(()),
-                },
+                Ok((_, from_pod)) => {
+                    let grace = if from_pod == 0 { REFUSAL_GRACE } else { ERROR_GRACE };
+                    match tokio::time::timeout(grace, &mut errors).await {
+                        Ok(Some(message)) => Err(crate::manager::capitalized(&message)),
+                        _ => Ok(()),
+                    }
+                }
                 Err(e) => Err(format!("The connection broke: {e}")),
             }
         }

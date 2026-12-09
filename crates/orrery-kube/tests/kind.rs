@@ -1191,7 +1191,7 @@ fn debug_containers_give_a_shell_to_a_pod_without_one() {
     // Closing the terminal leaves the shell running: the pod lists the
     // container as one to attach to again, and attaching redraws the prompt.
     let name = m
-        .start_debug(&dns.key, "coredns", "docker.io/library/web:1.2")
+        .start_debug(&dns.key, "coredns", &image)
         .blocking_recv()
         .unwrap()
         .expect("another debug container");
