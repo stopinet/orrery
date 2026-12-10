@@ -1,5 +1,7 @@
 //! Orrery: a native, multi-cluster Kubernetes desktop client.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod actions;
 mod app;
 mod assets;

@@ -84,41 +84,42 @@ workloads() {
   apply_manifest kind-orrery-dev "$HERE/manifests/extras.yaml" >/dev/null 2>&1 || true
   kubectl --context kind-orrery-dev wait --for=condition=Established --timeout=60s \
     crd/certificates.cert-manager.io crd/issuers.cert-manager.io \
+    crd/servicemonitors.monitoring.coreos.com \
     crd/gitrepositories.source.toolkit.fluxcd.io >/dev/null
   apply_manifest kind-orrery-dev "$HERE/manifests/extras.yaml"
   # Flux-like objects: mark one HelmRelease as failed through the status subresource.
   sleep 2
   kubectl --context kind-orrery-dev -n data patch helmrelease ledger-db --subresource=status --type=merge -p \
     '{"status":{"conditions":[{"type":"Ready","status":"False","reason":"InstallFailed","message":"Helm install failed: timed out waiting for the condition","lastTransitionTime":"2026-01-01T00:00:00Z"}]}}' \
-    >/dev/null 2>&1 || true
+    >/dev/null
   kubectl --context kind-orrery-dev -n data patch helmrelease redis --subresource=status --type=merge -p \
     '{"status":{"conditions":[{"type":"Ready","status":"True","reason":"InstallSucceeded","message":"Release reconciliation succeeded","lastTransitionTime":"2026-01-01T00:00:00Z"}]}}' \
-    >/dev/null 2>&1 || true
+    >/dev/null
   kubectl --context kind-orrery-dev -n payments patch certificate pay-orrery-local --subresource=status --type=merge -p \
     '{"status":{"notAfter":"2027-03-01T00:00:00Z","conditions":[{"type":"Ready","status":"True","reason":"Ready","message":"Certificate is up to date and has not expired","lastTransitionTime":"2026-01-01T00:00:00Z"}]}}' \
-    >/dev/null 2>&1 || true
+    >/dev/null
   kubectl --context kind-orrery-dev -n payments patch certificate api-orrery-local --subresource=status --type=merge -p \
     '{"status":{"conditions":[{"type":"Ready","status":"False","reason":"Pending","message":"Issuing certificate as Secret does not exist","lastTransitionTime":"2026-01-01T00:00:00Z"}]}}' \
-    >/dev/null 2>&1 || true
+    >/dev/null
   kubectl --context kind-orrery-dev -n flux-system patch gitrepository fleet --subresource=status --type=merge -p \
     '{"status":{"artifact":{"revision":"main@sha1:4f9c2e1d7b"},"conditions":[{"type":"Ready","status":"True","reason":"Succeeded","message":"stored artifact for revision main@sha1:4f9c2e1d7b","lastTransitionTime":"2026-01-01T00:00:00Z"}]}}' \
-    >/dev/null 2>&1 || true
+    >/dev/null
   kubectl --context kind-orrery-dev -n flux-system patch kustomization apps --subresource=status --type=merge -p \
     '{"status":{"lastAppliedRevision":"main@sha1:4f9c2e1d7b","lastAttemptedRevision":"main@sha1:9a03b5c6e2","inventory":{"entries":[{"id":"payments_web_apps_Deployment","v":"v1"},{"id":"payments_web__Service","v":"v1"},{"id":"payments_web_networking.k8s.io_Ingress","v":"v1"},{"id":"payments_payment-api_apps_Deployment","v":"v1"},{"id":"payments_payment-api-config__ConfigMap","v":"v1"},{"id":"payments_payment-api-legacy__ConfigMap","v":"v1"},{"id":"payments_web_policy_PodDisruptionBudget","v":"v1"},{"id":"_orrery-viewer_rbac.authorization.k8s.io_ClusterRole","v":"v1"},{"id":"payments_web_monitoring.coreos.com_ServiceMonitor","v":"v1"},{"id":"payments_web-alerts_monitoring.coreos.com_PrometheusRule","v":"v1"}]},"conditions":[{"type":"Ready","status":"False","reason":"BuildFailed","message":"kustomize build failed: accumulating resources: apps/dev/payment-api: no such file","lastTransitionTime":"2026-01-01T00:00:00Z"},{"type":"Healthy","status":"True","reason":"Succeeded","message":"Health check passed","lastTransitionTime":"2026-01-01T00:00:00Z"}]}}' \
-    >/dev/null 2>&1 || true
+    >/dev/null
   # The bitnami HelmRepository is a kind this cluster does not serve: it must show
   # as not watched rather than loading forever.
   kubectl --context kind-orrery-dev -n flux-system patch kustomization flux-system --subresource=status --type=merge -p \
     '{"status":{"lastAppliedRevision":"main@sha1:4f9c2e1d7b","inventory":{"entries":[{"id":"flux-system_flux-system_kustomize.toolkit.fluxcd.io_Kustomization","v":"v1"},{"id":"flux-system_apps_kustomize.toolkit.fluxcd.io_Kustomization","v":"v1"},{"id":"flux-system_fleet_source.toolkit.fluxcd.io_GitRepository","v":"v1"},{"id":"data_redis_helm.toolkit.fluxcd.io_HelmRelease","v":"v2"},{"id":"data_ledger-db_helm.toolkit.fluxcd.io_HelmRelease","v":"v2"},{"id":"flux-system_bitnami_source.toolkit.fluxcd.io_HelmRepository","v":"v1"},{"id":"_flux-system__Namespace","v":"v1"}]},"conditions":[{"type":"Ready","status":"True","reason":"ReconciliationSucceeded","message":"Applied revision: main@sha1:4f9c2e1d7b","lastTransitionTime":"2026-01-01T00:00:00Z"}]}}' \
-    >/dev/null 2>&1 || true
+    >/dev/null
   kubectl --context kind-orrery-dev -n payments label deployment web --overwrite \
-    kustomize.toolkit.fluxcd.io/name=apps kustomize.toolkit.fluxcd.io/namespace=flux-system >/dev/null 2>&1 || true
+    kustomize.toolkit.fluxcd.io/name=apps kustomize.toolkit.fluxcd.io/namespace=flux-system >/dev/null
   # The redis HelmRelease's graph finds what it installed by helm-controller's labels.
   kubectl --context kind-orrery-dev -n payments label deployment cache --overwrite \
-    helm.toolkit.fluxcd.io/name=redis helm.toolkit.fluxcd.io/namespace=data >/dev/null 2>&1 || true
+    helm.toolkit.fluxcd.io/name=redis helm.toolkit.fluxcd.io/namespace=data >/dev/null
   kubectl --context kind-orrery-dev -n payments patch issuer letsencrypt --subresource=status --type=merge -p \
     '{"status":{"conditions":[{"type":"Ready","status":"True","reason":"ACMEAccountRegistered","message":"The ACME account was registered","lastTransitionTime":"2026-01-01T00:00:00Z"}]}}' \
-    >/dev/null 2>&1 || true
+    >/dev/null
 }
 
 # Dev-only: serve metrics.k8s.io from the host when metrics-server's image cannot
@@ -134,7 +135,7 @@ fake_metrics() {
   for c in "${CLUSTERS[@]}"; do
     local ctx="kind-$c"
     pkill -f "fake-metrics.py $ctx " 2>/dev/null || true
-    nohup python3 "$HERE/fake-metrics.py" "$ctx" "$port" "$dir/cert.pem" "$dir/key.pem" \
+    nohup python3 "$HERE/fake-metrics.py" "$ctx" "$port" "$dir/cert.pem" "$dir/key.pem" "$gw" \
       >"$dir/$c.log" 2>&1 &
     # The aggregator must reach the host directly; kind copies the host's proxy
     # settings into the API server, which would route this call through the proxy.
@@ -220,7 +221,10 @@ up() {
 }
 
 down() {
-  for c in "${CLUSTERS[@]}"; do kind delete cluster --name "$c" || true; done
+  for c in "${CLUSTERS[@]}"; do
+    pkill -f "fake-metrics.py kind-$c " 2>/dev/null || true
+    kind delete cluster --name "$c" || true
+  done
 }
 
 case "${1:-up}" in

@@ -2,6 +2,7 @@
 name = "orrery-app"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
@@ -28,7 +29,7 @@ name = "orrery"
 extended-description = "Desktop client for Kubernetes clusters."
 section = "devel"
 priority = "optional"
-depends = "$auto, libvulkan1 | libegl1, libwayland-client0"
+depends = "$auto, libvulkan1 | libegl1, libwayland-client0, libwayland-egl1"
 recommends = "mesa-vulkan-drivers"
 assets = [
     ["target/release/orrery", "usr/bin/", "755"],
@@ -78,6 +79,7 @@ libxkbcommon = "*"
 libxkbcommon-x11 = "*"
 libxcb = "*"
 libwayland-client = "*"
+libwayland-egl = "*"
 "(vulkan-loader or libglvnd-egl)" = "*"
 
 [package.metadata.generate-rpm.recommends]

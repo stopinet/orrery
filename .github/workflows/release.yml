@@ -23,8 +23,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Smaller binaries; panics still log their file and line.
-  CARGO_PROFILE_RELEASE_STRIP: symbols
 
 jobs:
   meta:
@@ -32,6 +30,7 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.meta.outputs.version }}
       author: ${{ steps.meta.outputs.author }}
@@ -73,6 +72,7 @@ jobs:
     permissions:
       contents: read
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,9 +83,12 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
+      - name: Install cargo-about
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-about@0.9.3
       - name: RUST-NOTICES.txt
         run: |
-          cargo install --locked cargo-about@0.9.3 --features cli
           # Nothing is built in this job, so target/ does not exist yet.
           mkdir -p target
           cargo about generate -c packaging/about.toml -m crates/orrery-app/Cargo.toml \
@@ -102,6 +105,7 @@ jobs:
     permissions:
       contents: read
     runs-on: windows-latest
+    timeout-minutes: 40
     env:
       VERSION: ${{ needs.meta.outputs.version }}
       AUTHOR: ${{ needs.meta.outputs.author }}
@@ -115,6 +119,9 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v0-release
       - name: Build
         run: cargo build --release --locked -p orrery-app
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -156,6 +163,7 @@ jobs:
     permissions:
       contents: read
     runs-on: macos-latest
+    timeout-minutes: 40
     env:
       VERSION: ${{ needs.meta.outputs.version }}
       AUTHOR: ${{ needs.meta.outputs.author }}
@@ -172,6 +180,9 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v0-release
       - name: Build
         run: |
           cargo build --release --locked -p orrery-app
@@ -196,6 +207,7 @@ jobs:
     # Built against Ubuntu 24.04's glibc (2.39), so the packages also run on
     # Ubuntu 24.04, Debian 13 and Fedora 40 or newer.
     runs-on: ubuntu-24.04
+    timeout-minutes: 40
     env:
       VERSION: ${{ needs.meta.outputs.version }}
     steps:
@@ -208,12 +220,14 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v0-release
       - name: Build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
-            libssl-dev libzstd-dev libasound2-dev dpkg-dev
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev dpkg-dev
       - name: Build
         run: cargo build --release --locked -p orrery-app
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -221,7 +235,9 @@ jobs:
           name: notices
           path: target
       - name: Packaging tools
-        run: cargo install --locked cargo-deb@3.8.0 cargo-generate-rpm@0.21.1
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-deb@3.8.0,cargo-generate-rpm@0.21.1
       - name: deb, rpm and tar.gz
         run: |
           mkdir -p dist
@@ -244,6 +260,7 @@ jobs:
     name: Checksums, attestations and release
     needs: [meta, windows, macos, linux]
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write # create or upload assets to the draft GitHub release
       id-token: write # mint OIDC token for build provenance attestations
