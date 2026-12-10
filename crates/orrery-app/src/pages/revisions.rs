@@ -39,6 +39,10 @@ pub struct RevisionsPanel {
     open: Vec<String>,
     /// Template diffs against the previous revision, by revision name.
     diffs: HashMap<String, DiffView>,
+    /// In-flight background syntax-highlighting tasks per revision name.
+    diff_tasks: HashMap<String, Task<()>>,
+    /// Whether the Revisions tab is currently visible.
+    active: bool,
     _fetch: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
@@ -46,7 +50,13 @@ pub struct RevisionsPanel {
 impl RevisionsPanel {
     pub fn new(key: ObjectKey, state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let tick = state.read(cx).tick.clone();
-        let subs = vec![cx.observe(&tick, |_, _: Entity<StoreTick>, cx| cx.notify())];
+        let subs = vec![
+            cx.observe(&tick, |this: &mut Self, _: Entity<StoreTick>, cx| {
+                if this.active {
+                    cx.notify();
+                }
+            }),
+        ];
         Self {
             key,
             state,
@@ -56,8 +66,25 @@ impl RevisionsPanel {
             pace: Pace::new(REFETCH_EVERY),
             open: Vec::new(),
             diffs: HashMap::new(),
+            diff_tasks: HashMap::new(),
+            active: true,
             _fetch: None,
             _subs: subs,
+        }
+    }
+
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        if active {
+            cx.notify();
+        } else {
+            self._fetch = None;
+            self.loading = false;
+            self.diff_tasks.clear();
+            self.pace.cancel();
         }
     }
 
@@ -82,10 +109,17 @@ impl RevisionsPanel {
         self.loading = true;
         let rx = self.state.read(cx).manager.fetch_revisions(&self.key);
         self._fetch = Some(cx.spawn(async move |this, cx| {
-            let result = rx
-                .await
-                .unwrap_or_else(|_| Err("request cancelled".into()))
-                .map(|(owner, items)| Arc::new(rollout::history(&owner, &items)));
+            let fetched = rx.await.unwrap_or_else(|_| Err("request cancelled".into()));
+            let result = match fetched {
+                Ok((owner, items)) => {
+                    let entries = cx
+                        .background_executor()
+                        .spawn(async move { Arc::new(rollout::history(&owner, &items)) })
+                        .await;
+                    Ok(entries)
+                }
+                Err(e) => Err(e),
+            };
             let _ = this.update(cx, |p, cx| {
                 p.loading = false;
                 p.fetched_rv = rv;
@@ -98,6 +132,7 @@ impl RevisionsPanel {
                     }),
                     Err(_) => p.diffs.clear(),
                 }
+                p.diff_tasks.clear();
                 p.revisions = Some(result);
                 cx.notify();
             });
@@ -107,29 +142,65 @@ impl RevisionsPanel {
     fn toggle(&mut self, name: &str) {
         if let Some(i) = self.open.iter().position(|n| n == name) {
             self.open.remove(i);
+            self.diff_tasks.remove(name);
         } else {
             self.open.push(name.to_string());
         }
     }
 
-    /// The template diff of revision `name` against the one before it.
-    fn diff_view(&mut self, name: &str, cx: &App) -> Option<&DiffView> {
+    /// Ensures the template diff of revision `name` is highlighted in the
+    /// background, returning it once ready.
+    fn ensure_diff(&mut self, name: &str, cx: &mut Context<Self>) -> Option<Option<&DiffView>> {
         let entries = self.revisions.as_ref()?.as_ref().ok()?;
-        if !self.diffs.contains_key(name) {
-            let view = DiffView::new(template_diff(entries, name)?, cx);
-            self.diffs.insert(name.to_string(), view);
+        let has_prev = entries
+            .iter()
+            .position(|e| e.revision.name == name)
+            .is_some_and(|i| i + 1 < entries.len());
+        if !has_prev {
+            return None;
         }
-        self.diffs.get(name)
+        if !self.diffs.contains_key(name) && !self.diff_tasks.contains_key(name) {
+            let entries = entries.clone();
+            let rev_name = name.to_string();
+            let theme = DiffView::theme(cx);
+            let task = cx.spawn(async move |this, cx| {
+                let target = rev_name.clone();
+                let view = cx
+                    .background_executor()
+                    .spawn(async move {
+                        template_diff(&entries, &target).map(|d| DiffView::with_theme(d, &theme))
+                    })
+                    .await;
+                let _ = this.update(cx, |p, cx| {
+                    p.diff_tasks.remove(&rev_name);
+                    if let Some(view) = view {
+                        p.diffs.insert(rev_name, view);
+                    }
+                    cx.notify();
+                });
+            });
+            self.diff_tasks.insert(name.to_string(), task);
+        }
+        Some(self.diffs.get(name))
     }
 
     fn render_diff(&mut self, name: &str, cx: &mut Context<Self>) -> Div {
         let entity = cx.entity().downgrade();
         let name = name.to_string();
-        let Some(view) = self.diff_view(&name, cx) else {
-            return div()
-                .text_size(px(12.))
-                .text_color(c(MUTED))
-                .child("The oldest revision kept: nothing to compare it with.");
+        let view = match self.ensure_diff(&name, cx) {
+            None => {
+                return div()
+                    .text_size(px(12.))
+                    .text_color(c(MUTED))
+                    .child("The oldest revision kept: nothing to compare it with.");
+            }
+            Some(None) => {
+                return div()
+                    .text_size(px(12.))
+                    .text_color(c(MUTED))
+                    .child("Highlighting diff…");
+            }
+            Some(Some(view)) => view,
         };
         let rows = view.rows().len();
         let mut list = v_flex();

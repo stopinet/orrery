@@ -12,7 +12,7 @@
 use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdListener};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::FutureExt as _;
 use futures::future::FusedFuture as _;
@@ -76,6 +76,33 @@ const ERROR_GRACE: Duration = Duration::from_millis(500);
 /// refused: the error can trail the closed stream by more than
 /// [`ERROR_GRACE`] on a busy node, and would otherwise be lost.
 const REFUSAL_GRACE: Duration = Duration::from_secs(5);
+
+/// How long a Service's resolved ready pod is reused across new connections
+/// before re-querying Service + EndpointSlices. Invalidated immediately if a
+/// connection fails to open a port-forward stream to that pod.
+const BACKEND_CACHE_TTL: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct BackendCache {
+    entry: Option<(Instant, String, u16)>,
+}
+
+impl BackendCache {
+    fn get(&self, now: Instant) -> Option<(String, u16)> {
+        let (at, pod, port) = self.entry.as_ref()?;
+        (now.saturating_duration_since(*at) < BACKEND_CACHE_TTL).then(|| (pod.clone(), *port))
+    }
+
+    fn set(&mut self, now: Instant, pod: String, port: u16) {
+        self.entry = Some((now, pod, port));
+    }
+
+    fn invalidate(&mut self, pod: &str) {
+        if self.entry.as_ref().is_some_and(|(_, p, _)| p == pod) {
+            self.entry = None;
+        }
+    }
+}
 
 impl PortForward {
     /// Listens on 127.0.0.1:`local_port` (any free port for 0) and forwards
@@ -185,35 +212,68 @@ async fn serve(
         }
     };
     let mut connections = JoinSet::new();
+    let backend_cache = Arc::new(tokio::sync::Mutex::new(BackendCache::default()));
     loop {
         tokio::select! {
             accepted = listener.accept() => match accepted {
                 Ok((socket, _)) => {
                     let client = client();
-                    let (namespace, target, state) =
-                        (namespace.clone(), target.clone(), state.clone());
+                    let (namespace, target, state, backend_cache) = (
+                        namespace.clone(),
+                        target.clone(),
+                        state.clone(),
+                        backend_cache.clone(),
+                    );
                     connections.spawn(async move {
                         let _guard = ConnectionGuard::enter(state.clone());
                         let result = async {
                             let client = client.ok_or("The cluster is not connected")?;
-                            let (pod, pod_port) = match &target {
-                                Target::Pod(pod) => (pod.clone(), port),
+                            let api: Api<Pod> = Api::namespaced(client.clone(), &namespace);
+                            match &target {
+                                Target::Pod(pod) => forward(socket, &api, pod, port).await,
                                 Target::Service(service) => {
-                                    let found =
-                                        backend(client.clone(), &namespace, service, port).await;
-                                    // The pod this connection went to. A
-                                    // failed lookup leaves the last one: other
-                                    // connections may still be using it, and
-                                    // the failure is shown on its own.
-                                    if let Ok((pod, _)) = &found {
-                                        *state.via.lock().unwrap() = Some(pod.clone());
-                                        (state.notify)();
+                                    let (pod, pod_port, from_cache) =
+                                        resolve_service_backend(
+                                            &backend_cache,
+                                            &client,
+                                            &namespace,
+                                            service,
+                                            port,
+                                            &state,
+                                        )
+                                        .await?;
+                                    match open_forward(&api, &pod, pod_port).await {
+                                        Ok(forwarder) => copy_forward(socket, forwarder, pod_port).await,
+                                        Err(_) if from_cache => {
+                                            // The cached pod may have gone away during the TTL:
+                                            // invalidate and resolve a fresh ready backend once.
+                                            backend_cache.lock().await.invalidate(&pod);
+                                            let (pod, pod_port, _) = resolve_service_backend(
+                                                &backend_cache,
+                                                &client,
+                                                &namespace,
+                                                service,
+                                                port,
+                                                &state,
+                                            )
+                                            .await?;
+                                            match open_forward(&api, &pod, pod_port).await {
+                                                Ok(forwarder) => {
+                                                    copy_forward(socket, forwarder, pod_port).await
+                                                }
+                                                Err(e) => {
+                                                    backend_cache.lock().await.invalidate(&pod);
+                                                    Err(e)
+                                                }
+                                            }
+                                        }
+                                        Err(e) => {
+                                            backend_cache.lock().await.invalidate(&pod);
+                                            Err(e)
+                                        }
                                     }
-                                    found?
                                 }
-                            };
-                            let api: Api<Pod> = Api::namespaced(client, &namespace);
-                            forward(socket, &api, &pod, pod_port).await
+                            }
                         }
                         .await;
                         // The latest outcome: a working connection clears an
@@ -253,8 +313,43 @@ impl Drop for ConnectionGuard {
     }
 }
 
+/// Resolves a Service's ready backend pod, serving from `cache` while fresh
+/// and coalescing concurrent lookups under the cache lock.
+async fn resolve_service_backend(
+    cache: &tokio::sync::Mutex<BackendCache>,
+    client: &Client,
+    namespace: &str,
+    service: &str,
+    port: u16,
+    state: &State,
+) -> Result<(String, u16, bool), String> {
+    let mut guard = cache.lock().await;
+    if let Some((pod, pod_port)) = guard.get(Instant::now()) {
+        return Ok((pod, pod_port, true));
+    }
+    let found = backend(client.clone(), namespace, service, port).await;
+    // The pod this connection went to. A failed lookup leaves the last one:
+    // other connections may still be using it, and the failure is shown on its
+    // own.
+    if let Ok((pod, pod_port)) = &found {
+        guard.set(Instant::now(), pod.clone(), *pod_port);
+        let changed = {
+            let mut via = state.via.lock().unwrap();
+            let changed = via.as_deref() != Some(pod.as_str());
+            if changed {
+                *via = Some(pod.clone());
+            }
+            changed
+        };
+        if changed {
+            (state.notify)();
+        }
+    }
+    found.map(|(pod, pod_port)| (pod, pod_port, false))
+}
+
 /// The ready pod, and its port, that `port` of Service `service` sends a new
-/// connection to.
+/// connection to. Queries the Service and its EndpointSlices concurrently.
 async fn backend(
     client: Client,
     namespace: &str,
@@ -262,10 +357,11 @@ async fn backend(
     port: u16,
 ) -> Result<(String, u16), String> {
     let refused = |e: kube::Error| crate::manager::capitalized(&crate::session::error_chain(&e));
-    let svc = Api::<Service>::namespaced(client.clone(), namespace)
-        .get(service)
-        .await
-        .map_err(refused)?;
+    let svc_api = Api::<Service>::namespaced(client.clone(), namespace);
+    let slices_api = Api::<EndpointSlice>::namespaced(client, namespace);
+    let params = ListParams::default().labels(&format!("kubernetes.io/service-name={service}"));
+    let (svc, slices) = tokio::join!(svc_api.get(service), slices_api.list(&params));
+    let svc = svc.map_err(refused)?;
     let service_port = svc
         .spec
         .as_ref()
@@ -276,10 +372,7 @@ async fn backend(
             })
         })
         .ok_or_else(|| format!("Service {service} has no TCP port {port}"))?;
-    let slices = Api::<EndpointSlice>::namespaced(client, namespace)
-        .list(&ListParams::default().labels(&format!("kubernetes.io/service-name={service}")))
-        .await
-        .map_err(refused)?;
+    let slices = slices.map_err(refused)?;
     pick_backend(&slices.items, service_port.name.as_deref())
         .ok_or_else(|| format!("No ready pod serves port {port} of Service {service}"))
 }
@@ -312,16 +405,26 @@ fn pick_backend(slices: &[EndpointSlice], port_name: Option<&str>) -> Option<(St
 
 /// Copies one local connection to and from `port` of `pod` until either side
 /// closes.
-async fn forward(
-    mut socket: TcpStream,
+async fn forward(socket: TcpStream, api: &Api<Pod>, pod: &str, port: u16) -> Result<(), String> {
+    let forwarder = open_forward(api, pod, port).await?;
+    copy_forward(socket, forwarder, port).await
+}
+
+async fn open_forward(
     api: &Api<Pod>,
     pod: &str,
     port: u16,
-) -> Result<(), String> {
-    let mut forwarder = api
-        .portforward(pod, &[port])
+) -> Result<kube::api::Portforwarder, String> {
+    api.portforward(pod, &[port])
         .await
-        .map_err(|e| crate::manager::capitalized(&crate::session::error_chain(&e)))?;
+        .map_err(|e| crate::manager::capitalized(&crate::session::error_chain(&e)))
+}
+
+async fn copy_forward(
+    mut socket: TcpStream,
+    mut forwarder: kube::api::Portforwarder,
+    port: u16,
+) -> Result<(), String> {
     let mut upstream = forwarder
         .take_stream(port)
         .ok_or("The cluster opened no stream for the port")?;
@@ -430,5 +533,23 @@ mod tests {
         // No ready pod at all.
         let none = vec![slice(&[(None, 80)], vec![endpoint("x", Some(false), None)])];
         assert_eq!(pick_backend(&none, None), None);
+    }
+
+    #[test]
+    fn backend_cache_reuses_within_ttl_and_invalidates_matching_pod() {
+        let mut cache = BackendCache::default();
+        let t0 = Instant::now();
+        assert_eq!(cache.get(t0), None);
+        cache.set(t0, "web-1".into(), 8080);
+        assert_eq!(
+            cache.get(t0 + Duration::from_secs(2)),
+            Some(("web-1".into(), 8080))
+        );
+        assert_eq!(cache.get(t0 + BACKEND_CACHE_TTL), None);
+        // Invalidating another pod leaves the current entry alone.
+        cache.invalidate("web-other");
+        assert_eq!(cache.get(t0), Some(("web-1".into(), 8080)));
+        cache.invalidate("web-1");
+        assert_eq!(cache.get(t0), None);
     }
 }

@@ -510,9 +510,19 @@ fn snapshot_draws_wide_characters_alone_and_follows_scrollback() {
     let texts: Vec<_> = shot
         .texts
         .iter()
-        .map(|t| (t.col, t.wide, t.text.as_str()))
+        .map(|t| (t.col, t.wide, t.cells(), t.text.as_str()))
         .collect();
-    assert_eq!(texts, [(0, false, "a"), (1, true, "日"), (3, false, "b")]);
+    assert_eq!(
+        texts,
+        [(0, false, 1, "a"), (1, true, 2, "日"), (3, false, 1, "b")]
+    );
+    // Combining marks share their base cell's width.
+    let mut t2 = term(10, 2);
+    feed(&mut t2, "e\u{0301}x".as_bytes());
+    let shot2 = snapshot(&t2, false, &[], None);
+    assert_eq!(shot2.texts.len(), 1);
+    assert_eq!(shot2.texts[0].cells(), 2);
+    assert_eq!(shot2.texts[0].text, "e\u{0301}x");
     // Unfocused: a hollow cursor, no block background.
     assert_eq!(
         shot.cursor.as_ref().map(|c| c.shape),

@@ -160,9 +160,7 @@ pub fn init(state: Entity<AppState>, cx: &mut App) {
 }
 
 fn save(path: &Path, text: &str) {
-    if let Err(e) = crate::config::write_file(path, text) {
-        tracing::warn!(target: "orrery::layout", "could not save the layout: {e}");
-    }
+    crate::config::write_file_async(path.to_path_buf(), text.to_string(), "the layout");
 }
 
 pub fn serialize(layout: &Layout) -> String {

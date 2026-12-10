@@ -128,9 +128,35 @@ pub struct LogsPanel {
     sorted: bool,
     /// (window start, lines pushed at start, poll time spent) for rate logging.
     rate: (std::time::Instant, u64, Duration),
+    /// Cached replica count for pod targets, keyed by the Pod bucket fingerprint.
+    replica_cache: Option<(u64, usize)>,
+    /// Whether the Logs tab is currently visible.
+    active: bool,
+    /// Live follow streams were stopped while the tab was hidden.
+    streams_paused: bool,
     list: ListState,
-    _poll: Task<()>,
+    _poll: Option<Task<()>>,
     _subs: Vec<Subscription>,
+}
+
+/// Number of pods sharing `pod`'s controller without cloning the cluster's pod list.
+fn replica_count(store: &orrery_core::Store, pod: &Object) -> usize {
+    let Some(owner) = pod.controller() else {
+        return 1;
+    };
+    let mut count = 0usize;
+    let mut saw_self = false;
+    store.for_each(std::slice::from_ref(&pod.key.cluster), Kind::Pod, |p| {
+        if p.key.namespace == pod.key.namespace
+            && p.controller().is_some_and(|c| c.uid == owner.uid)
+        {
+            count += 1;
+            if p.key == pod.key {
+                saw_self = true;
+            }
+        }
+    });
+    if saw_self { count } else { count + 1 }
 }
 
 /// Pods sharing the given pod's controller (the owner's replicas), sorted.
@@ -237,16 +263,6 @@ impl LogsPanel {
         });
         let list = ListState::new(0, ListAlignment::Top, px(400.));
         list.set_follow_mode(FollowMode::Tail);
-        let poll = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(50))
-                    .await;
-                if this.update(cx, |p, cx| p.poll(cx)).is_err() {
-                    break;
-                }
-            }
-        });
         let subs = vec![
             cx.subscribe(&search, |this: &mut Self, s, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
@@ -288,12 +304,69 @@ impl LogsPanel {
             started: std::time::Instant::now(),
             sorted: false,
             rate: (std::time::Instant::now(), 0, Duration::ZERO),
+            replica_cache: None,
+            active: true,
+            streams_paused: false,
             list,
-            _poll: poll,
+            _poll: None,
             _subs: subs,
         };
+        this.start_poll(cx);
         this.restart(cx);
         this
+    }
+
+    fn start_poll(&mut self, cx: &mut Context<Self>) {
+        if self._poll.is_some() {
+            return;
+        }
+        self._poll = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+                if this.update(cx, |p, cx| p.poll(cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Stops live follow streams and the 50 ms poll loop while the Logs tab is
+    /// hidden, keeping the buffer and scroll position intact. Returning while
+    /// tailing restarts the follow stream; returning while scrolled up or
+    /// viewing `previous` logs keeps the buffered snapshot in place.
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        if active {
+            self.start_poll(cx);
+            if self.streams_paused {
+                if self.follow && !self.previous && self.list.is_following_tail() {
+                    if self.target_object(cx).is_some() {
+                        self.streams_paused = false;
+                        self.restart(cx);
+                    }
+                } else {
+                    self.poll(cx);
+                }
+            } else if self.session.is_none() {
+                self.restart(cx);
+            } else {
+                self.poll(cx);
+            }
+        } else {
+            self._poll = None;
+            if self.follow
+                && !self.previous
+                && let Some(session) = self.session.as_mut()
+            {
+                session.stop_all();
+                self.streams_paused = true;
+            }
+        }
     }
 
     fn target_object(&self, cx: &App) -> Option<Arc<Object>> {
@@ -323,11 +396,13 @@ impl LogsPanel {
 
     /// (Re)opens the log streams for the current options.
     fn restart(&mut self, cx: &mut Context<Self>) {
-        self.session = None;
         let Some(wanted) = self.wanted_pods(cx) else {
-            // Not in the store yet (watch syncing): try again on the next poll.
+            // Not in the store yet (watch syncing) or deleted while hidden:
+            // leave any existing buffer/session metadata intact.
             return;
         };
+        self.session = None;
+        self.streams_paused = false;
         // Container names across the pods (app, then native sidecars, then init).
         self.containers = collect_containers(&wanted);
         if !self.containers.iter().any(|c| c.name == self.container) {
@@ -543,10 +618,9 @@ impl LogsPanel {
             self.rebuild(cx);
             return;
         }
-        let pushed = buf.pushed();
+        let (first, pushed) = buf.bounds();
         if !self.filtering() {
             // Drop evicted lines from the front, append new ones at the end.
-            let first = buf.first_seq();
             if first > self.base_seq {
                 let evicted = ((first - self.base_seq) as usize).min(self.shown);
                 if evicted > 0 {
@@ -555,7 +629,7 @@ impl LogsPanel {
                 }
                 self.base_seq = first;
             }
-            let total = (pushed - self.base_seq) as usize;
+            let total = pushed.saturating_sub(self.base_seq) as usize;
             if total > self.shown {
                 self.list.splice(self.shown..self.shown, total - self.shown);
                 self.shown = total;
@@ -563,7 +637,6 @@ impl LogsPanel {
             }
         } else {
             let mut changed = false;
-            let first = buf.first_seq();
             let evicted = self.matches.partition_point(|&seq| seq < first);
             if evicted > 0 {
                 self.matches.drain(..evicted);
@@ -750,16 +823,20 @@ impl LogsPanel {
 
     fn render_toolbar(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let replicas = if self.is_pod() {
-            self.target_object(cx)
-                .map(|p| {
-                    let all = self
-                        .state
-                        .read(cx)
-                        .store
-                        .list(std::slice::from_ref(&p.key.cluster), Kind::Pod);
-                    replica_pods(&all, &p).len()
-                })
-                .unwrap_or(1)
+            let store = &self.state.read(cx).store;
+            let fp =
+                store.fingerprint(std::slice::from_ref(&self.target.cluster), Kind::Pod, false);
+            match self.replica_cache {
+                Some((cached_fp, count)) if cached_fp == fp => count,
+                _ => {
+                    let count = store
+                        .get(&self.target)
+                        .map(|p| replica_count(store, &p))
+                        .unwrap_or(1);
+                    self.replica_cache = Some((fp, count));
+                    count
+                }
+            }
         } else {
             0
         };
@@ -975,7 +1052,7 @@ impl LogsPanel {
                         this.follow = true;
                         this.list.set_follow_mode(FollowMode::Tail);
                         this.list.scroll_to_end();
-                        if !was_streaming && !this.previous {
+                        if (!was_streaming || this.streams_paused) && !this.previous {
                             // Reopen streams in follow mode.
                             this.restart(cx);
                         }
@@ -1140,7 +1217,8 @@ impl Render for LogsPanel {
 #[cfg(test)]
 mod tests {
     use super::{
-        Changes, Streamed, changes, collect_containers, replica_pods, short_pod, sources_for,
+        Changes, Streamed, changes, collect_containers, replica_count, replica_pods, short_pod,
+        sources_for,
     };
     use orrery_core::object::OwnerRef;
     use orrery_core::{Kind, Object, ObjectKey};
@@ -1212,6 +1290,12 @@ mod tests {
             vec!["web-1", "web-2"]
         );
         assert_eq!(replica_pods(&all, &all[3]).len(), 1);
+        let store = orrery_core::Store::new();
+        for p in &all {
+            store.upsert((**p).clone());
+        }
+        assert_eq!(replica_count(&store, &all[1]), 2);
+        assert_eq!(replica_count(&store, &all[3]), 1);
     }
 
     #[test]

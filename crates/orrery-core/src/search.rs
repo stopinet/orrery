@@ -93,15 +93,18 @@ pub fn search_store(
     }
     let mut hits = Vec::new();
     let mut scratch = String::new();
+    let trimmed = query.trim();
     for kind in kinds {
-        store.for_each(clusters, *kind, |o| {
+        // Snapshot the bucket's Arc pointers briefly so fuzzy matching never
+        // holds the global Store read lock against concurrent watch writers.
+        for o in store.list(clusters, *kind) {
             // Helm keeps old revisions as history; they are not search results.
             if o.key.kind == Kind::HelmChartRelease && o.label("status") == Some("superseded") {
-                return;
+                continue;
             }
             // Helm's release Secrets show up as releases instead.
             if o.key.kind == Kind::Secret && o.label("owner") == Some("helm") {
-                return;
+                continue;
             }
             let name = o.display_name();
             let s1 = fuzzy.score(name);
@@ -110,9 +113,9 @@ pub fn search_store(
             scratch.push('/');
             scratch.push_str(name);
             let s2 = fuzzy.score(&scratch).map(|s| s.saturating_sub(4));
-            let Some(score) = s1.max(s2) else { return };
+            let Some(score) = s1.max(s2) else { continue };
             // Exact name matches first; deployments before pods with the same score.
-            let bonus = if name.eq_ignore_ascii_case(query.trim()) {
+            let bonus = if name.eq_ignore_ascii_case(trimmed) {
                 1000
             } else {
                 0
@@ -123,15 +126,15 @@ pub fn search_store(
                 Kind::Pod => 1,
                 _ => 0,
             };
-            let (state, tone) = state_of(o);
+            let (state, tone) = state_of(&o);
             hits.push(SearchHit {
-                object: o.clone(),
+                object: o,
                 score: score + bonus + kind_bonus,
                 match_score: score + bonus,
                 state,
                 tone,
             });
-        });
+        }
     }
     latest_helm_hits(&mut hits);
     hits.sort_by(|a, b| {

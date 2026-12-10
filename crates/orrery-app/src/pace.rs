@@ -51,4 +51,9 @@ impl Pace {
         }
         false
     }
+
+    /// Drops any scheduled wake timer (used when a tab becomes hidden).
+    pub fn cancel(&mut self) {
+        self.wake = None;
+    }
 }

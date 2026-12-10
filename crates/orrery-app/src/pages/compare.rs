@@ -52,6 +52,8 @@ pub struct ComparePanel {
     loading: Option<FetchKey>,
     /// Refetches after either object changed, at most every two seconds.
     pace: Pace,
+    /// Whether the Compare tab is currently visible.
+    active: bool,
     _fetch: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
@@ -60,8 +62,16 @@ impl ComparePanel {
     pub fn new(key: ObjectKey, state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let tick = state.read(cx).tick.clone();
         let subs = vec![
-            cx.observe(&tick, |_, _: Entity<StoreTick>, cx| cx.notify()),
-            cx.observe(&state, |_, _, cx| cx.notify()),
+            cx.observe(&tick, |this: &mut Self, _: Entity<StoreTick>, cx| {
+                if this.active {
+                    cx.notify();
+                }
+            }),
+            cx.observe(&state, |this: &mut Self, _, cx| {
+                if this.active {
+                    cx.notify();
+                }
+            }),
         ];
         let this = Self {
             key,
@@ -70,11 +80,26 @@ impl ComparePanel {
             result: None,
             loading: None,
             pace: Pace::new(REFETCH_EVERY),
+            active: true,
             _fetch: None,
             _subs: subs,
         };
         this.touch(cx);
         this
+    }
+
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        if active {
+            cx.notify();
+        } else {
+            self._fetch = None;
+            self.loading = None;
+            self.pace.cancel();
+        }
     }
 
     /// Watches the kind in the other clusters, so the store knows whether
@@ -115,27 +140,37 @@ impl ComparePanel {
         let kind = self.key.kind;
         let other = key.0.clone();
         let this_cluster = self.key.cluster.clone();
+        let theme = DiffView::theme(cx);
         self._fetch = Some(cx.spawn(async move |this, cx| {
             let cancelled = || Err::<serde_json::Value, String>("request cancelled".into());
             let l = left.await.unwrap_or_else(|_| cancelled());
             let r = right.await.unwrap_or_else(|_| cancelled());
+            let built = match (l, r) {
+                (Ok(l), Ok(r)) => {
+                    let compared = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let comparison = Comparison::new(kind, &l, &r);
+                            let view = DiffView::with_theme(comparison.diff.clone(), &theme);
+                            Compared { comparison, view }
+                        })
+                        .await;
+                    Ok(compared)
+                }
+                (Err(e), _) => Err(format!("{this_cluster}: {e}")),
+                (_, Err(e)) => Err(format!("{other}: {e}")),
+            };
             let _ = this.update(cx, |p, cx| {
-                let result = match (l, r) {
-                    (Ok(l), Ok(r)) => {
-                        let comparison = Comparison::new(kind, &l, &r);
-                        let mut view = DiffView::new(comparison.diff.clone(), cx);
-                        // Most refetches follow a status write and leave the
-                        // text alone: keep the runs the user opened.
-                        if let Some((k, Ok(old))) = &p.result
-                            && k.0 == other
-                        {
-                            view.carry_from(&old.view);
-                        }
-                        Ok(Compared { comparison, view })
+                let result = built.map(|mut compared| {
+                    // Most refetches follow a status write and leave the
+                    // text alone: keep the runs the user opened.
+                    if let Some((k, Ok(old))) = &p.result
+                        && k.0 == other
+                    {
+                        compared.view.carry_from(&old.view);
                     }
-                    (Err(e), _) => Err(format!("{this_cluster}: {e}")),
-                    (_, Err(e)) => Err(format!("{other}: {e}")),
-                };
+                    compared
+                });
                 p.result = Some((key, result));
                 p.loading = None;
                 cx.notify();

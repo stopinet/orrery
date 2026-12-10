@@ -1,5 +1,8 @@
 //! Health across the selected clusters (matches `Health.dc.html`).
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -17,15 +20,15 @@ use crate::pages::hub::fmt_count;
 use crate::sidebar::state_color;
 use crate::state::{AppState, StoreTick};
 use crate::theme::*;
+use crate::throttle::Throttled;
 use crate::widgets::*;
 
 pub struct HealthPage {
     state: Entity<AppState>,
     /// The pane it is in (by id): its clusters are that pane's.
     pane: u64,
-    report: HealthReport,
+    report: Throttled<Vec<ClusterId>, Arc<HealthReport>>,
     by_namespace: bool,
-    fingerprint: u64,
     rewatch: crate::rewatch::Rewatch,
     _subs: Vec<Subscription>,
 }
@@ -38,21 +41,20 @@ impl HealthPage {
         let subs = vec![
             cx.observe(&state, |this: &mut Self, _, cx| {
                 this.touch(cx);
-                this.refresh(cx);
+                cx.notify();
             }),
             cx.observe(&tick, |this: &mut Self, tick: Entity<StoreTick>, cx| {
                 if this.rewatch.due(tick.read(cx).ticks, 0) {
                     this.touch(cx);
                 }
-                this.refresh(cx);
+                cx.notify();
             }),
         ];
         let mut this = Self {
             state,
             pane,
-            report: HealthReport::default(),
+            report: Throttled::new(Duration::from_millis(500)),
             by_namespace: false,
-            fingerprint: 0,
             rewatch: Default::default(),
             _subs: subs,
         };
@@ -61,7 +63,6 @@ impl HealthPage {
         if this.rewatch.due(ticks, 0) {
             this.touch(cx);
         }
-        this.refresh(cx);
         this
     }
 
@@ -69,22 +70,38 @@ impl HealthPage {
         self.state.read(cx).watch_in(self.pane, &KINDS);
     }
 
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        let s = self.state.read(cx);
-        let scope = s.scope_in(self.pane);
-        let store = s.store.clone();
-        let mut fp = store.fingerprint(&scope, Kind::Pod, true);
+    /// Computes the health report on a background thread when the scope or any
+    /// relevant bucket fingerprint changes, reusing the last finished report
+    /// while the next one builds. Returns `None` while the first build runs.
+    fn current_report(
+        &mut self,
+        scope: &[ClusterId],
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<HealthReport>> {
+        let store = self.state.read(cx).store.clone();
+        let mut fp = store.fingerprint(scope, Kind::Pod, true);
         for k in [Kind::Node, Kind::Event].into_iter().chain(Kind::FLUX) {
             fp = fp
                 .wrapping_mul(31)
-                .wrapping_add(store.fingerprint(&scope, k, false));
+                .wrapping_add(store.fingerprint(scope, k, false));
         }
-        if fp == self.fingerprint {
-            return;
-        }
-        self.fingerprint = fp;
-        self.report = report_from_store(&store, &scope, orrery_core::time::now_unix());
-        cx.notify();
+        let scope_vec = scope.to_vec();
+        let build_scope = scope_vec.clone();
+        self.report
+            .get(
+                &scope_vec,
+                fp,
+                cx,
+                |p| &mut p.report,
+                move || {
+                    Arc::new(report_from_store(
+                        &store,
+                        &build_scope,
+                        orrery_core::time::now_unix(),
+                    ))
+                },
+            )
+            .map(|(_, report)| report)
     }
 
     /// `history`: the cluster's summed node readings, for the sparklines.
@@ -484,7 +501,12 @@ impl Render for HealthPage {
                     .collect::<Vec<_>>(),
             )
         };
-        let r = &self.report;
+        let Some(report) = self.current_report(&scope, cx) else {
+            // The initial background report is still running (blank rather than
+            // flashing a false-healthy empty state for a few milliseconds).
+            return div().size_full().into_any_element();
+        };
+        let r = report.as_ref();
         let mut parts = vec![format!(
             "{} {}",
             scope.len(),
@@ -704,5 +726,6 @@ impl Render for HealthPage {
                     )
                     .child(attention),
             )
+            .into_any_element()
     }
 }

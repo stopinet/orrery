@@ -5,8 +5,9 @@
 
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::Arc;
 
-use gpui_kit::component::highlighter::SyntaxHighlighter;
+use gpui_kit::component::highlighter::{HighlightTheme, SyntaxHighlighter};
 use gpui_kit::component::{ActiveTheme as _, Rope, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -14,6 +15,10 @@ use orrery_core::compare::TextDiff;
 use orrery_core::diff::{Edit, Row, rows};
 
 use crate::theme::*;
+
+/// Syntax-highlighting theme handle captured on the UI thread so tree-sitter
+/// YAML highlighting can run on a background thread.
+pub type DiffTheme = Arc<HighlightTheme>;
 
 /// Unchanged lines kept around each change.
 const CONTEXT: usize = 3;
@@ -31,9 +36,16 @@ pub struct DiffView {
 }
 
 impl DiffView {
-    pub fn new(diff: TextDiff, cx: &App) -> Self {
-        let left = highlight(&diff.left, cx);
-        let right = highlight(&diff.right, cx);
+    /// Captures the active syntax-highlighting theme on the UI thread.
+    pub fn theme(cx: &App) -> DiffTheme {
+        cx.theme().highlight_theme.clone()
+    }
+
+    /// Parses and highlights both sides of `diff` using a pre-captured theme.
+    /// Safe to run on a background thread.
+    pub fn with_theme(diff: TextDiff, theme: &DiffTheme) -> Self {
+        let left = highlight(&diff.left, theme);
+        let right = highlight(&diff.right, theme);
         let mut this = Self {
             diff,
             left,
@@ -141,18 +153,17 @@ impl DiffView {
 
 /// Highlight styles per line, relative to the line, from one parse of the
 /// whole text (the YAML tab's grammar and theme).
-fn highlight(lines: &[String], cx: &App) -> Vec<Styles> {
+fn highlight(lines: &[String], theme: &DiffTheme) -> Vec<Styles> {
     let text = lines.join("\n");
     let rope = Rope::from(text.as_str());
     let mut h = SyntaxHighlighter::new("yaml");
     h.update(None, &rope, None);
-    let theme = cx.theme().highlight_theme.clone();
     let mut out = Vec::with_capacity(lines.len());
     let mut start = 0;
     for line in lines {
         let range = start..start + line.len();
         let styles = h
-            .styles(&range, &*theme)
+            .styles(&range, &**theme)
             .into_iter()
             .filter(|(r, _)| r.start >= range.start && r.end <= range.end && r.start < r.end)
             .map(|(r, s)| (r.start - start..r.end - start, s))

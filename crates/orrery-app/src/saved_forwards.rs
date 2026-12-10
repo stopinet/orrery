@@ -222,9 +222,7 @@ fn write(saved: &SavedForwards) {
         return;
     };
     let text = serialize(saved.restore, &saved.forwards);
-    if let Err(e) = crate::config::write_file(path, &text) {
-        tracing::warn!(target: "orrery::forward", "could not save the forwards: {e}");
-    }
+    crate::config::write_file_async(path.clone(), text, "the forwards");
 }
 
 fn serialize(restore: bool, forwards: &[Saved]) -> String {

@@ -280,28 +280,42 @@ impl ApplyPage {
                 .check_apply(&cluster, objects, namespace.clone(), force);
         self.error = None;
         self.stage = Stage::Checking;
+        let theme = DiffView::theme(cx);
         self._task = Some(cx.spawn_in(window, async move |this, cx| {
             let checked = rx.await.unwrap_or_else(|_| Err("request cancelled".into()));
+            let built = match checked {
+                Ok(checked) => {
+                    let items = cx
+                        .background_executor()
+                        .spawn(async move {
+                            checked
+                                .into_iter()
+                                .map(|checked| {
+                                    let view = checked
+                                        .outcome
+                                        .diff()
+                                        .map(|d| DiffView::with_theme(d.clone(), &theme));
+                                    // Changes open, whole new objects closed.
+                                    let open = matches!(checked.outcome, Outcome::Change(_));
+                                    Item {
+                                        checked,
+                                        view,
+                                        open,
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                        .await;
+                    Ok(items)
+                }
+                Err(why) => Err(why),
+            };
             let _ = this.update(cx, |p, cx| {
                 if !matches!(p.stage, Stage::Checking) {
                     return;
                 }
-                match checked {
-                    Ok(checked) => {
-                        let items = checked
-                            .into_iter()
-                            .map(|checked| {
-                                let view =
-                                    checked.outcome.diff().map(|d| DiffView::new(d.clone(), cx));
-                                // Changes open, whole new objects closed.
-                                let open = matches!(checked.outcome, Outcome::Change(_));
-                                Item {
-                                    checked,
-                                    view,
-                                    open,
-                                }
-                            })
-                            .collect();
+                match built {
+                    Ok(items) => {
                         p.stage = Stage::Checked(Review {
                             cluster,
                             namespace,

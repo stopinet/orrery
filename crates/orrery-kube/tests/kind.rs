@@ -976,7 +976,7 @@ fn permissions_are_asked_of_the_cluster_before_a_change() {
 
 /// Reads shell events until `done` holds for everything written so far.
 fn shell_until(
-    events: &mut tokio::sync::mpsc::UnboundedReceiver<orrery_kube::ShellEvent>,
+    events: &mut orrery_kube::ShellEvents,
     output: &mut String,
     what: &str,
     done: impl Fn(&str, Option<&Option<String>>) -> bool,

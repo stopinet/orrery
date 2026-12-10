@@ -41,8 +41,22 @@ pub enum ShellEvent {
     Ended(Option<String>),
 }
 
+/// Bounded buffer of output chunks (~4 MiB at 16 KiB/chunk) so fast stdout
+/// applies backpressure instead of growing memory without bound.
+const SHELL_EVENT_CAPACITY: usize = 256;
+
 /// Where a shell's output and end arrive.
-pub type ShellEvents = mpsc::UnboundedReceiver<ShellEvent>;
+pub type ShellEvents = mpsc::Receiver<ShellEvent>;
+
+/// Aborts a spawned child task when dropped (e.g. if the parent exec task is
+/// aborted on [`ShellSession`] drop).
+struct AbortTask<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortTask<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// A running shell. Dropping it closes the stream.
 pub struct ShellSession {
@@ -56,7 +70,7 @@ impl ShellSession {
     pub(crate) fn start(client: Client, handle: &Handle, req: ShellRequest) -> (Self, ShellEvents) {
         let (input, input_rx) = mpsc::unbounded_channel();
         let (resize, resize_rx) = mpsc::unbounded_channel();
-        let (events, events_rx) = mpsc::unbounded_channel();
+        let (events, events_rx) = mpsc::channel(SHELL_EVENT_CAPACITY);
         let api: Api<Pod> = Api::namespaced(client, &req.namespace);
         let task = handle.spawn(async move {
             let end = run(api, &req, input_rx, resize_rx, &events).await;
@@ -64,7 +78,7 @@ impl ShellSession {
                 target: "orrery::exec",
                 pod = %req.pod, container = %req.container, end = ?end, "shell ended"
             );
-            let _ = events.send(ShellEvent::Ended(end));
+            let _ = events.send(ShellEvent::Ended(end)).await;
         });
         let session = Self {
             input,
@@ -78,8 +92,8 @@ impl ShellSession {
     pub(crate) fn failed(why: String) -> (Self, ShellEvents) {
         let (input, _) = mpsc::unbounded_channel();
         let (resize, _) = mpsc::unbounded_channel();
-        let (events, events_rx) = mpsc::unbounded_channel();
-        let _ = events.send(ShellEvent::Ended(Some(why)));
+        let (events, events_rx) = mpsc::channel(1);
+        let _ = events.try_send(ShellEvent::Ended(Some(why)));
         let session = Self {
             input,
             resize,
@@ -114,7 +128,7 @@ async fn run(
     req: &ShellRequest,
     mut input: mpsc::UnboundedReceiver<Vec<u8>>,
     mut resize: mpsc::UnboundedReceiver<(u16, u16)>,
-    events: &mpsc::UnboundedSender<ShellEvent>,
+    events: &mpsc::Sender<ShellEvent>,
 ) -> Option<String> {
     tracing::info!(
         target: "orrery::exec",
@@ -152,13 +166,14 @@ async fn run(
     }
     // Typed bytes are written apart from the reading: a large paste into a
     // shell that echoes it would otherwise wait on a full output pipe that
-    // nobody reads.
-    let mut writer = tokio::spawn(async move {
+    // nobody reads. Wrapped in AbortTask so aborting `run` on ShellSession
+    // drop cannot leak the writer task.
+    let mut writer = AbortTask(tokio::spawn(async move {
         while let Some(bytes) = input.recv().await {
             stdin.write_all(&bytes).await?;
         }
         Ok::<(), std::io::Error>(())
-    });
+    }));
     let mut writing = true;
     // Why the stream broke, when it did (not a plain end of output).
     let mut broke = None;
@@ -168,8 +183,7 @@ async fn run(
             read = stdout.read(&mut buf) => match read {
                 Ok(0) => break,
                 Ok(n) => {
-                    if events.send(ShellEvent::Output(buf[..n].to_vec())).is_err() {
-                        writer.abort();
+                    if events.send(ShellEvent::Output(buf[..n].to_vec())).await.is_err() {
                         return None;
                     }
                 }
@@ -178,7 +192,7 @@ async fn run(
                     break;
                 }
             },
-            written = &mut writer, if writing => {
+            written = &mut writer.0, if writing => {
                 writing = false;
                 if let Ok(Err(e)) = written {
                     broke = Some(format!("The connection broke: {e}"));
@@ -192,7 +206,7 @@ async fn run(
             }
         }
     }
-    writer.abort();
+    drop(writer);
     // The status says how the shell ended: a non-zero exit, or why the
     // container would not run it. Without one, the stream was cut.
     let status = match status {
@@ -289,5 +303,27 @@ mod tests {
             "Container not running"
         );
         assert_eq!(ended(&failure("", None)), "The shell ended with an error");
+    }
+
+    #[tokio::test]
+    async fn abort_task_cancels_child_when_dropped() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let child = AbortTask(tokio::spawn(async move {
+            let _hold = tx;
+            std::future::pending::<()>().await;
+        }));
+        drop(child);
+        // Dropping `AbortTask` aborts the task, dropping `_hold` so `rx` closes.
+        assert!(rx.await.is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_session_delivers_ended_over_bounded_channel() {
+        let (_session, mut events) = ShellSession::failed("denied".into());
+        assert_eq!(
+            events.recv().await,
+            Some(ShellEvent::Ended(Some("denied".into())))
+        );
+        assert_eq!(events.recv().await, None);
     }
 }

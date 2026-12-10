@@ -16,6 +16,7 @@
 //! composed is drawn at the cursor until it is done. Keys that are not text
 //! (Enter, arrows, Ctrl and Meta combinations) are turned into bytes here.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
@@ -35,7 +36,7 @@ use crate::theme::{CONTROL_BG, CONTROL_BORDER, MUTED, c};
 use crate::widgets::btn;
 
 use self::input::{Os, key_bytes, mouse_report, paste_bytes, platform_types};
-use self::render::size_of_cell;
+use self::render::{ShapeKey, size_of_cell};
 use self::search::{
     Anchor, Search, anchor, follow, literal, most_scrolled, next_match, place_of, place_text,
 };
@@ -136,6 +137,10 @@ pub struct TerminalView {
     marked: Option<String>,
     /// Wheel movement not yet a whole line.
     scroll_rest: Pixels,
+    /// Per-frame cache of shaped terminal lines so unchanged rows skip text
+    /// shaping; invalidated whenever cell metrics or display scale change.
+    shaped_cache: HashMap<ShapeKey, Arc<ShapedLine>>,
+    shaped_metrics: (Size<Pixels>, u32),
     _reader: Option<Task<()>>,
 }
 
@@ -169,6 +174,8 @@ impl TerminalView {
             marked: None,
             search: None,
             scroll_rest: px(0.),
+            shaped_cache: HashMap::new(),
+            shaped_metrics: (size_of_cell(px(8.)), 1.0_f32.to_bits()),
             _reader: None,
         }
     }
