@@ -22,8 +22,16 @@ jobs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
-      - id: release
+      - name: Create draft release if a release PR was merged
+        id: release
         uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5.0.2
+        with:
+          skip-github-pull-request: true
+      - name: Open or update release PR
+        if: steps.release.outputs.release_created != 'true'
+        uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5.0.2
+        with:
+          skip-github-release: true
 
   build-and-attach:
     name: Build installers and attach to draft release
