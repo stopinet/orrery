@@ -591,20 +591,16 @@ pub fn convert(cluster: &ClusterId, kind: Kind, o: &DynamicObject) -> Object {
                 g.details.push(("Description".into(), desc));
             }
         }
-        Kind::Custom(_) => custom(o, &mut g),
+        Kind::Custom(_) => custom(kind, o, &mut g),
         _ => {}
     }
     generic(cluster, kind, &o.metadata, g)
 }
 
 /// Custom resources: printer columns from the CRD, status from a Ready condition.
-fn custom(o: &DynamicObject, g: &mut GenericInfo) {
+fn custom(kind: Kind, o: &DynamicObject, g: &mut GenericInfo) {
     let d = &o.data;
-    let kind = o.types.as_ref().and_then(|t| {
-        let group = t.api_version.rsplit_once('/').map(|(g, _)| g).unwrap_or("");
-        orrery_core::custom::lookup(group, &t.kind)
-    });
-    let columns = kind.map(printer_columns).unwrap_or(&[]);
+    let columns = printer_columns(kind);
     let mut meta_json: Option<Value> = None;
     g.fields = columns
         .iter()
@@ -868,5 +864,27 @@ mod tests {
         let x = helm_release(&cid(), &meta, Some(&chart));
         assert_eq!(fields(&x)[1], FieldValue::Mono("nginx-18.2.4".into()));
         assert_eq!(fields(&x)[2], FieldValue::Text("1.27.3".into()));
+    }
+
+    #[test]
+    fn custom_printer_columns_work_without_types_metadata() {
+        let kind = orrery_core::custom::register("paged.orrery.dev", "Widget", "widgets", true);
+        orrery_core::custom::set_columns(
+            kind,
+            vec![orrery_core::custom::PrinterColumn {
+                name: "Phase".into(),
+                json_path: ".status.phase".into(),
+                type_: "string".into(),
+            }],
+        );
+        // Paged ObjectList items omit `apiVersion` / `kind` (`types: None`).
+        let mut o: DynamicObject = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "w1", "namespace": "default"},
+            "status": {"phase": "Active"}
+        }))
+        .unwrap();
+        o.types = None;
+        let converted = convert(&cid(), kind, &o);
+        assert_eq!(fields(&converted), vec![FieldValue::Text("Active".into())]);
     }
 }

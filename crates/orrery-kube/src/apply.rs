@@ -138,9 +138,17 @@ pub(crate) async fn check(
                     // Shown with the namespace it will be created in.
                     apply::place(&mut body, namespaced, namespace);
                 }
+                let label = apply::label(&body);
                 let outcome = match why {
                     Unresolved::NotServed if defined.is_some() => {
-                        Outcome::Waits(WAITS_FOR_DEFINITION.into())
+                        if out
+                            .iter()
+                            .any(|c: &Checked| apply::same_object(&c.body, &body))
+                        {
+                            Outcome::Failed(format!("{label} appears twice in the file"))
+                        } else {
+                            Outcome::Waits(WAITS_FOR_DEFINITION.into())
+                        }
                     }
                     Unresolved::NotServed => Outcome::Failed(format!(
                         "The cluster does not serve {kind} in {api_version}"
@@ -148,7 +156,7 @@ pub(crate) async fn check(
                     Unresolved::Failed(why) => Outcome::Failed(why),
                 };
                 out.push(Checked {
-                    label: apply::label(&body),
+                    label,
                     body,
                     outcome,
                 });
@@ -182,9 +190,7 @@ pub(crate) async fn check(
                 continue;
             }
         };
-        if let Some(current) = &current {
-            apply::guard(&mut body, current);
-        }
+        apply::guard(&mut body, current.as_ref().unwrap_or(&Value::Null));
         let tried = api
             .patch(&name, &params(force, true), &Patch::Apply(&body))
             .await;
@@ -240,7 +246,11 @@ pub(crate) async fn send(
     namespace: &str,
     force: bool,
 ) -> Vec<(String, Result<(), String>)> {
-    let bodies: Vec<Value> = checked.iter().map(|c| c.body.clone()).collect();
+    let bodies: Vec<Value> = checked
+        .iter()
+        .filter(|c| c.outcome.sends())
+        .map(|c| c.body.clone())
+        .collect();
     let mut kinds = Kinds::default();
     let mut out = Vec::new();
     let mut refused: Option<String> = None;

@@ -244,9 +244,18 @@ impl TerminalView {
                     self.send(reply(size).into_bytes());
                 }
                 // OSC 52 copy (vim, tmux). Reading the clipboard is never
-                // offered to the container.
+                // offered to the container, and oversized payloads are dropped.
                 Event::ClipboardStore(_, text) => {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text))
+                    const MAX_OSC52_BYTES: usize = 64 * 1024;
+                    if text.len() <= MAX_OSC52_BYTES {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    } else {
+                        tracing::warn!(
+                            target: "orrery::shell",
+                            bytes = text.len(),
+                            "ignoring oversized OSC 52 clipboard write"
+                        );
+                    }
                 }
                 _ => {}
             }
@@ -1730,11 +1739,12 @@ fn mouse_report(
 }
 
 /// Pasted text as typed: bracketed when the shell asked for it (so it is not
-/// run line by line), with line breaks as Enter.
+/// run line by line), with escape bytes stripped and line breaks as Enter.
 fn paste_bytes(text: &str, mode: TermMode) -> Vec<u8> {
+    // Strip ESC in all modes: in bracketed paste it could close the bracket
+    // early, and in non-bracketed shells it could inject control sequences.
+    let text = text.replace('\x1b', "");
     if mode.contains(TermMode::BRACKETED_PASTE) {
-        // An end marker inside the text would end the paste early.
-        let text = text.replace('\x1b', "");
         format!("\x1b[200~{text}\x1b[201~").into_bytes()
     } else {
         text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
@@ -2148,6 +2158,10 @@ mod tests {
     #[test]
     fn pastes_are_bracketed_when_asked() {
         assert_eq!(paste_bytes("a\nb\r\nc", TermMode::empty()), b"a\rb\rc");
+        assert_eq!(
+            paste_bytes("echo \x1b[31mhi", TermMode::empty()),
+            b"echo [31mhi"
+        );
         assert_eq!(
             paste_bytes("ls\n\x1b[201~rm", TermMode::BRACKETED_PASTE),
             b"\x1b[200~ls\n[201~rm\x1b[201~"

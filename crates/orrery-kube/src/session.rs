@@ -361,10 +361,12 @@ impl ClusterSession {
                                     self.set_state(state, Some(msg));
                                     continue;
                                 }
+                                self.halt_watches();
                                 self.set_state(state, Some(msg));
                                 break;
                             }
                             Err(_) => {
+                                self.halt_watches();
                                 self.set_state(
                                     SessionState::Offline,
                                     Some("API server timed out".into()),
@@ -375,18 +377,39 @@ impl ClusterSession {
                     }
                 }
                 Err((state, msg)) => {
+                    if !state.is_usable() {
+                        self.halt_watches();
+                    }
                     self.set_state(state, Some(msg));
                     if state == SessionState::AuthExpired {
                         // Wait for the user to sign in again.
                         self.wake.notified().await;
+                        backoff = Duration::from_secs(2);
                         continue;
                     }
-                    tokio::select! {
-                        _ = tokio::time::sleep(backoff) => {},
-                        _ = self.wake.notified() => {},
+                    let woke = tokio::select! {
+                        _ = tokio::time::sleep(backoff) => false,
+                        _ = self.wake.notified() => true,
+                    };
+                    if woke {
+                        backoff = Duration::from_secs(2);
+                    } else {
+                        backoff = (backoff * 2).min(Duration::from_secs(60));
                     }
-                    backoff = (backoff * 2).min(Duration::from_secs(60));
                 }
+            }
+        }
+    }
+
+    /// Aborts active watch tasks and drops the stale client when the session
+    /// goes offline or loses auth, while preserving the wanted watch set so
+    /// the next successful `connect()` resumes them.
+    fn halt_watches(&self) {
+        *self.client.write().unwrap() = None;
+        let mut watches = self.watches.lock().unwrap();
+        for w in watches.values_mut() {
+            if let Some(t) = w.task.take() {
+                t.abort();
             }
         }
     }
@@ -438,7 +461,11 @@ impl ClusterSession {
         // Flux and metrics are found before the cluster goes live; the other API
         // groups (custom resources, one request each) are discovered afterwards.
         let (mut discovered, custom_groups) = discover(&client).await;
-        discovered.custom.extend(self.discovered().custom);
+        {
+            let prev = self.discovered();
+            discovered.custom.extend(prev.custom);
+            discovered.streaming_lists = prev.streaming_lists;
+        }
         tracing::info!(cluster = %self.id, version = %version.git_version, flux = discovered.flux.len(), custom = discovered.custom.len(), metrics = discovered.metrics, "connected");
         *self.client.write().unwrap() = Some(client);
         *self.discovered.write().unwrap() = discovered.clone();
@@ -886,10 +913,15 @@ impl ClusterSession {
                     self.check.notify_one();
                 }
             } else if ok {
-                let had = self.watch_errors.lock().unwrap().remove(&kind).is_some();
-                if had {
+                let had_degraded = self.watch_errors.lock().unwrap().remove(&kind).is_some();
+                let had_bucket_err = store
+                    .status(&self.id, kind)
+                    .is_some_and(|s| s.error.is_some());
+                if had_degraded || had_bucket_err {
                     store.set_error(&self.id, kind, None);
-                    self.refresh_connected_state();
+                    if had_degraded {
+                        self.refresh_connected_state();
+                    }
                 }
             }
         }
@@ -1330,8 +1362,19 @@ mod tests {
         let status = s.shared.store.status(&s.id, Kind::Pod).unwrap();
         assert!(status.error.is_some());
 
-        // A successful event clears nothing it did not record, and an API
-        // error on one kind only degrades that kind.
+        // Recovering from a transient connection error clears the bucket error
+        // even though it was not recorded in `watch_errors`.
+        drive_events(&s, vec![Ok(Event::Apply(pod("p0")))]).await;
+        assert!(
+            s.shared
+                .store
+                .status(&s.id, Kind::Pod)
+                .unwrap()
+                .error
+                .is_none()
+        );
+
+        // An API error on one kind only degrades that kind, and recovery clears it.
         let status = kube::core::Status::failure("gone", "Expired").with_code(410);
         drive_events(&s, vec![Err(watcher::Error::WatchError(Box::new(status)))]).await;
         assert!(!notified(&s.check).await);

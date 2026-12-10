@@ -26,6 +26,9 @@ const POLL: Duration = Duration::from_millis(500);
 pub struct DebugRequest {
     pub namespace: String,
     pub pod: String,
+    /// Expected pod UID, if known from the store, so a recreated pod is not
+    /// silently mutated.
+    pub expected_uid: Option<String>,
     /// The container whose processes the debug container sees.
     pub target: String,
     pub image: String,
@@ -35,6 +38,12 @@ pub struct DebugRequest {
 /// could not start (a sentence that says it is about a debug container).
 pub(crate) async fn start(api: Api<Pod>, req: &DebugRequest) -> Result<String, String> {
     let pod = api.get(&req.pod).await.map_err(|e| api_error(&e))?;
+    if let Some(expected) = &req.expected_uid
+        && pod.metadata.uid.as_deref() != Some(expected.as_str())
+    {
+        return Err("The pod was replaced before the debug container could be added".into());
+    }
+    let uid = req.expected_uid.as_deref().or(pod.metadata.uid.as_deref());
     let name = debug_name(
         &pod,
         std::time::SystemTime::now()
@@ -46,7 +55,7 @@ pub(crate) async fn start(api: Api<Pod>, req: &DebugRequest) -> Result<String, S
         namespace = %req.namespace, pod = %req.pod, target = %req.target,
         image = %req.image, container = %name, "adding debug container"
     );
-    let patch = json!({
+    let mut patch = json!({
         "spec": {
             "ephemeralContainers": [{
                 "name": name,
@@ -63,6 +72,9 @@ pub(crate) async fn start(api: Api<Pod>, req: &DebugRequest) -> Result<String, S
             }]
         }
     });
+    if let Some(uid) = uid {
+        patch["metadata"] = json!({ "uid": uid });
+    }
     let params = PatchParams {
         field_manager: Some(orrery_core::actions::FIELD_MANAGER.into()),
         ..Default::default()

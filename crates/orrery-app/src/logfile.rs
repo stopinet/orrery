@@ -289,6 +289,14 @@ impl<'a> MakeWriter<'a> for RollingFile {
     }
 }
 
+impl Drop for RollingFile {
+    fn drop(&mut self) {
+        // Explicitly release the lock on drop so a concurrently forked child
+        // (before exec closes O_CLOEXEC fds) cannot keep the slot held.
+        let _ = self._lock.unlock();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

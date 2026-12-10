@@ -508,29 +508,44 @@ impl LogsPanel {
                 cx.notify();
             }
         } else {
-            if pushed <= self.scanned_to {
-                return;
+            let mut changed = false;
+            let first = buf.first_seq();
+            let evicted = self.matches.partition_point(|&seq| seq < first);
+            if evicted > 0 {
+                self.matches.drain(..evicted);
+                let remove = evicted.min(self.shown);
+                if remove > 0 {
+                    self.list.splice(0..remove, 0);
+                    self.shown -= remove;
+                }
+                changed = true;
             }
-            let query = self.query.clone();
-            let hidden: Vec<bool> = self
-                .session
-                .as_ref()
-                .map(|s| {
-                    s.sources
-                        .iter()
-                        .map(|src| self.hidden.contains(&src.pod))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let new = buf.scan_since(self.scanned_to, |l| {
-                !hidden.get(l.source as usize).copied().unwrap_or(false) && query.matches(&l.text)
-            });
-            self.scanned_to = pushed;
-            if !new.is_empty() {
-                let n = new.len();
-                self.matches.extend(new);
-                self.list.splice(self.shown..self.shown, n);
-                self.shown += n;
+            if pushed > self.scanned_to {
+                let query = self.query.clone();
+                let hidden: Vec<bool> = self
+                    .session
+                    .as_ref()
+                    .map(|s| {
+                        s.sources
+                            .iter()
+                            .map(|src| self.hidden.contains(&src.pod))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let new = buf.scan_since(self.scanned_to, |l| {
+                    !hidden.get(l.source as usize).copied().unwrap_or(false)
+                        && query.matches(&l.text)
+                });
+                self.scanned_to = pushed;
+                if !new.is_empty() {
+                    let n = new.len();
+                    self.matches.extend(new);
+                    self.list.splice(self.shown..self.shown, n);
+                    self.shown += n;
+                    changed = true;
+                }
+            }
+            if changed {
                 cx.notify();
             }
         }
