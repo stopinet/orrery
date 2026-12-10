@@ -107,6 +107,16 @@ fn main() {
             cx.on_action(|_: &Quit, cx| cx.quit());
 
             let manager = orrery_kube::ClusterManager::start();
+            {
+                let manager = manager.clone();
+                cx.on_app_quit(move |_| {
+                    let rx = manager.shutdown();
+                    async move {
+                        let _ = rx.await;
+                    }
+                })
+                .detach();
+            }
             let state = cx.new(|cx| state::AppState::new(manager, cx));
             layout::init(state.clone(), cx);
             saved_forwards::init(state.clone(), cx);

@@ -411,10 +411,10 @@ impl Render for ShellPanel {
             (None, Some(why)) => empty_state(
                 "Could not open a shell",
                 match why.as_deref() {
-                    Some(orrery_kube::exec::NO_SHELL) => format!(
+                    Some(orrery_kube::NO_SHELL) => format!(
                         "{}. Debug container… adds one with a shell and tools that sees \
                          this container's processes.",
-                        orrery_kube::exec::NO_SHELL
+                        orrery_kube::NO_SHELL
                     ),
                     Some(why) => why.to_string(),
                     None => "The shell exited at once.".into(),
@@ -483,7 +483,7 @@ impl DebugForm {
     ) -> Self {
         let image = cx.new(|cx| {
             let mut input = InputState::new(window, cx);
-            input.set_value(orrery_kube::debug::DEFAULT_IMAGE, window, cx);
+            input.set_value(orrery_kube::DEFAULT_DEBUG_IMAGE, window, cx);
             input
         });
         let sub = cx.subscribe_in(

@@ -5,21 +5,22 @@
 //! write them into the shared [`orrery_core::Store`]. The UI only uses this crate's
 //! non-blocking API and core types; it never touches kube-rs.
 
-pub mod apply;
-pub mod convert;
-pub mod debug;
-pub mod exec;
-pub mod forward;
-pub mod generic;
-pub mod helm;
-pub mod kubeconfig;
-pub mod logs;
-pub mod manager;
-pub mod session;
-pub mod synthetic;
+pub(crate) mod apply;
+pub(crate) mod convert;
+pub(crate) mod debug;
+pub(crate) mod exec;
+pub(crate) mod forward;
+pub(crate) mod generic;
+pub(crate) mod helm;
+pub(crate) mod kubeconfig;
+pub(crate) mod logs;
+pub(crate) mod manager;
+pub(crate) mod session;
+pub(crate) mod synthetic;
 
-pub use debug::DebugRequest;
-pub use exec::{ShellEvent, ShellEvents, ShellRequest, ShellSession};
+pub use apply::CHANGED_SINCE_CHECK;
+pub use debug::{DEFAULT_IMAGE as DEFAULT_DEBUG_IMAGE, DebugRequest};
+pub use exec::{NO_SHELL, ShellEvent, ShellEvents, ShellRequest, ShellSession};
 pub use forward::ForwardInfo;
 pub use logs::{LogRequest, LogSession, LogSource};
 pub use manager::{CHANGED_MEANWHILE, ClusterManager};

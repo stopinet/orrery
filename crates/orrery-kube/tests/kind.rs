@@ -16,8 +16,35 @@ use std::time::{Duration, Instant};
 use k8s_openapi::api::core::v1::ConfigMap;
 use kube::api::{Api, DeleteParams, ObjectMeta, PostParams};
 use orrery_core::{ClusterId, Kind, ObjectKey, SessionState};
-use orrery_kube::kubeconfig;
 use orrery_kube::{ClusterManager, LogRequest, LogSource};
+
+fn load_kubeconfig() -> kube::config::Kubeconfig {
+    let paths: Vec<std::path::PathBuf> = match std::env::var("KUBECONFIG") {
+        Ok(v) if !v.trim().is_empty() => {
+            let sep = if cfg!(windows) { ';' } else { ':' };
+            v.split(sep)
+                .filter(|p| !p.is_empty())
+                .map(std::path::PathBuf::from)
+                .collect()
+        }
+        _ => std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|h| vec![std::path::PathBuf::from(h).join(".kube").join("config")])
+            .unwrap_or_default(),
+    };
+    let mut merged: Option<kube::config::Kubeconfig> = None;
+    for path in paths {
+        if !path.exists() {
+            continue;
+        }
+        let cfg = kube::config::Kubeconfig::read_from(&path).expect("read kubeconfig file");
+        merged = Some(match merged {
+            None => cfg,
+            Some(m) => m.merge(cfg).expect("merge kubeconfig"),
+        });
+    }
+    merged.expect("no kubeconfig file found")
+}
 
 fn dev() -> ClusterId {
     ClusterId::new(std::env::var("ORRERY_DEV_CONTEXT").unwrap_or_else(|_| "kind-orrery-dev".into()))
@@ -145,12 +172,12 @@ fn watch_event_reaches_store_quickly() {
         .build()
         .unwrap();
     let client = rt.block_on(async {
-        let kc = kubeconfig::load();
+        let kc = load_kubeconfig();
         let opts = kube::config::KubeConfigOptions {
             context: Some(dev().to_string()),
             ..Default::default()
         };
-        let cfg = kube::Config::from_custom_kubeconfig(kc.merged, &opts)
+        let cfg = kube::Config::from_custom_kubeconfig(kc, &opts)
             .await
             .unwrap();
         kube::Client::try_from(cfg).unwrap()
@@ -326,14 +353,22 @@ fn deployment_revisions_come_from_its_replica_sets() {
 #[ignore]
 fn broken_contexts_report_offline_and_auth_expired() {
     // Reuse the dev cluster's server with a bad token, plus an unroutable server.
-    let kc = kubeconfig::load();
-    let server = kc
+    let kc = load_kubeconfig();
+    let cluster_name = kc
         .contexts
         .iter()
         .find(|c| c.name == dev().as_str())
-        .expect("dev context")
-        .server
-        .clone();
+        .and_then(|c| c.context.as_ref())
+        .map(|c| c.cluster.as_str())
+        .expect("dev context");
+    let server = kc
+        .clusters
+        .iter()
+        .find(|c| c.name == cluster_name)
+        .and_then(|c| c.cluster.as_ref())
+        .and_then(|c| c.server.as_deref())
+        .expect("dev cluster server")
+        .to_string();
     let yaml = format!(
         r#"
 apiVersion: v1
@@ -353,8 +388,7 @@ users:
   user: {{token: definitely-not-valid}}
 "#
     );
-    let set = kubeconfig::from_yaml(&yaml, Path::new("inline")).unwrap();
-    let m = ClusterManager::start_with(set);
+    let m = ClusterManager::start_from_yaml(&yaml, Path::new("inline")).unwrap();
     let state = |name: &str| {
         m.clusters()
             .into_iter()
@@ -575,12 +609,12 @@ fn initial_load_timing() {
 
 fn dev_client(rt: &tokio::runtime::Runtime) -> kube::Client {
     rt.block_on(async {
-        let kc = kubeconfig::load();
+        let kc = load_kubeconfig();
         let opts = kube::config::KubeConfigOptions {
             context: Some(dev().to_string()),
             ..Default::default()
         };
-        let cfg = kube::Config::from_custom_kubeconfig(kc.merged, &opts)
+        let cfg = kube::Config::from_custom_kubeconfig(kc, &opts)
             .await
             .unwrap();
         kube::Client::try_from(cfg).unwrap()
@@ -816,7 +850,7 @@ fn permissions_are_asked_of_the_cluster_before_a_change() {
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // The dev context as is, and as that account (impersonated).
-        let mut kc = kubeconfig::load().merged;
+        let mut kc = load_kubeconfig();
         let ctx = kc
             .contexts
             .iter()
@@ -847,9 +881,11 @@ fn permissions_are_asked_of_the_cluster_before_a_change() {
         kc.contexts = vec![ctx, viewer_ctx];
         kc.current_context = None;
         // JSON is YAML.
-        let set = kubeconfig::from_yaml(&serde_json::to_string(&kc).unwrap(), Path::new("inline"))
-            .unwrap();
-        let m = ClusterManager::start_with(set);
+        let m = ClusterManager::start_from_yaml(
+            &serde_json::to_string(&kc).unwrap(),
+            Path::new("inline"),
+        )
+        .unwrap();
         let viewer = ClusterId::new("viewer");
         for id in [dev(), viewer.clone()] {
             wait_for(&format!("{id} to be live"), Duration::from_secs(30), || {
@@ -1129,7 +1165,7 @@ fn debug_containers_give_a_shell_to_a_pod_without_one() {
     let (_none, mut events) = m.open_shell(&dns.key, "coredns", 80, 24);
     let mut out = String::new();
     let end = shell_until(&mut events, &mut out, "the refusal", |_, e| e.is_some());
-    assert_eq!(end, Some(Some(orrery_kube::exec::NO_SHELL.into())));
+    assert_eq!(end, Some(Some(orrery_kube::NO_SHELL.into())));
 
     // Production needs allowing first.
     let prod_pod = ObjectKey::new(prod(), Kind::Pod, Some("payments"), "anything");
@@ -1991,10 +2027,7 @@ metadata:
         .unwrap();
         let sent = send(checked.clone());
         let (_, r) = sent.iter().find(|(l, _)| l.ends_with("/settings")).unwrap();
-        assert_eq!(
-            r.as_ref().unwrap_err(),
-            orrery_kube::apply::CHANGED_SINCE_CHECK
-        );
+        assert_eq!(r.as_ref().unwrap_err(), orrery_kube::CHANGED_SINCE_CHECK);
         // The first refusal stops the rest.
         let (_, r) = sent.iter().find(|(l, _)| l.ends_with("/creds")).unwrap();
         assert!(r.as_ref().unwrap_err().starts_with("Not sent:"), "{r:?}");
@@ -2043,7 +2076,7 @@ metadata:
             .unwrap();
         assert_eq!(
             sent[0].1.as_ref().unwrap_err(),
-            orrery_kube::apply::CHANGED_SINCE_CHECK
+            orrery_kube::CHANGED_SINCE_CHECK
         );
         assert!(rt.block_on(maps.get_opt("settings")).unwrap().is_none());
 
