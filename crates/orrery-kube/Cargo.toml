@@ -2,6 +2,7 @@
 name = "orrery-kube"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 description = "Orrery cluster layer: ClusterManager, sessions, watches, metrics and logs on kube-rs"
 
@@ -10,8 +11,8 @@ orrery-core.workspace = true
 orrery-connect.workspace = true
 kube.workspace = true
 k8s-openapi.workspace = true
-# net: port-forward listeners; io-util: copying shell and forwarded bytes.
-tokio = { workspace = true, features = ["net", "io-util"] }
+# Runtime, channels, timers, port-forward listeners, and shell/forward I/O.
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 futures.workspace = true
 flate2.workspace = true
 serde.workspace = true
