@@ -4,9 +4,10 @@
 //! back through the shared `Store`, the cluster-info watch channel or oneshot
 //! receivers (all runtime-agnostic, so the GPUI executor can await them).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use kube::api::Api;
@@ -18,15 +19,35 @@ use tokio::sync::{oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::forward::PortForward;
-use crate::kubeconfig::{self, KubeconfigSet};
+use crate::kubeconfig::{self, KubeconfigSet, PathFingerprint};
 use crate::logs::{LogRequest, LogSession};
 use crate::session::{ClusterSession, IDLE_WATCH_TIMEOUT, Shared, builtin_resource};
+
+/// How often the background task checks kubeconfig files for changes.
+const KUBECONFIG_POLL_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Summary returned after reloading kubeconfig contexts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReloadSummary {
+    pub added: usize,
+    pub removed: usize,
+    pub updated: usize,
+    pub total: usize,
+    pub errors: Vec<String>,
+}
+
+type ProviderFactory =
+    Arc<dyn Fn(&kubeconfig::ContextEntry) -> Arc<dyn ConnectionProvider> + Send + Sync>;
 
 pub struct ClusterManager {
     runtime: Option<Runtime>,
     shared: Arc<Shared>,
-    sessions: Vec<Arc<ClusterSession>>,
-    kubeconfig: KubeconfigSet,
+    sessions: Arc<RwLock<Vec<Arc<ClusterSession>>>>,
+    kubeconfig: RwLock<KubeconfigSet>,
+    extra_paths: RwLock<Vec<PathBuf>>,
+    last_fingerprint: Mutex<Option<PathFingerprint>>,
+    reload_lock: tokio::sync::Mutex<()>,
+    make_provider: ProviderFactory,
     /// Performance harness cluster (`ORRERY_SYNTHETIC_PODS`).
     synthetic: Option<ClusterInfo>,
     /// Production clusters the user allowed changes to, until Orrery quits
@@ -37,15 +58,31 @@ pub struct ClusterManager {
     /// Running port-forwards, until stopped or Orrery quits.
     forwards: Mutex<Vec<PortForward>>,
     next_forward: AtomicU64,
-    /// Long-lived helper tasks (idle-watch reaper, synthetic metrics poller) aborted on shutdown.
+    /// Long-lived helper tasks (idle-watch reaper, kubeconfig watcher, synthetic metrics poller) aborted on shutdown.
     background: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl ClusterManager {
     /// Loads kubeconfig (fast, local) and starts connecting every context in the
-    /// background.
+    /// background, watching the kubeconfig files for changes.
     pub fn start() -> Arc<Self> {
-        Self::start_with(kubeconfig::load())
+        Self::start_with_extra(Vec::new())
+    }
+
+    /// Loads kubeconfig from the environment plus `extra_paths` and starts
+    /// connecting every context in the background, watching for file changes.
+    pub fn start_with_extra(extra_paths: Vec<PathBuf>) -> Arc<Self> {
+        let paths = kubeconfig::resolve_paths(&extra_paths);
+        let fp = kubeconfig::fingerprint_paths(&paths);
+        let set = kubeconfig::load_paths(&paths);
+        let manager = Self::start_with_providers_and_extra(
+            set,
+            extra_paths,
+            Some(fp),
+            Arc::new(|_| Arc::new(Direct::new())),
+        );
+        manager.spawn_kubeconfig_watcher();
+        manager
     }
 
     /// Parses an inline kubeconfig YAML document and starts connecting its contexts.
@@ -55,12 +92,30 @@ impl ClusterManager {
     }
 
     pub(crate) fn start_with(set: KubeconfigSet) -> Arc<Self> {
-        Self::start_with_providers(set, |_| Arc::new(Direct::new()))
+        Self::start_with_providers_and_extra(
+            set,
+            Vec::new(),
+            None,
+            Arc::new(|_| Arc::new(Direct::new())),
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn start_with_providers(
         set: KubeconfigSet,
-        mut make_provider: impl FnMut(&kubeconfig::ContextEntry) -> Arc<dyn ConnectionProvider>,
+        make_provider: impl Fn(&kubeconfig::ContextEntry) -> Arc<dyn ConnectionProvider>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Arc<Self> {
+        Self::start_with_providers_and_extra(set, Vec::new(), None, Arc::new(make_provider))
+    }
+
+    fn start_with_providers_and_extra(
+        set: KubeconfigSet,
+        extra_paths: Vec<PathBuf>,
+        last_fingerprint: Option<PathFingerprint>,
+        make_provider: ProviderFactory,
     ) -> Arc<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -100,13 +155,18 @@ impl ClusterManager {
         for s in &sessions {
             s.start();
         }
+        let sessions = Arc::new(RwLock::new(sessions));
         // Idle-watch reaper.
         let mut background = Vec::new();
-        let reap: Vec<_> = sessions.iter().map(Arc::downgrade).collect();
+        let reap = Arc::downgrade(&sessions);
         background.push(runtime.spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
-                for s in reap.iter().filter_map(|w| w.upgrade()) {
+                let Some(sessions) = reap.upgrade() else {
+                    break;
+                };
+                let snapshot = sessions.read().unwrap().clone();
+                for s in snapshot {
                     s.reap_idle(IDLE_WATCH_TIMEOUT);
                 }
             }
@@ -127,7 +187,11 @@ impl ClusterManager {
             runtime: Some(runtime),
             shared,
             sessions,
-            kubeconfig: set,
+            kubeconfig: RwLock::new(set),
+            extra_paths: RwLock::new(extra_paths),
+            last_fingerprint: Mutex::new(last_fingerprint),
+            reload_lock: tokio::sync::Mutex::new(()),
+            make_provider,
             synthetic,
             writable: Mutex::new(BTreeSet::new()),
             access: Default::default(),
@@ -135,6 +199,211 @@ impl ClusterManager {
             next_forward: AtomicU64::new(1),
             background: Mutex::new(background),
         })
+    }
+
+    fn spawn_kubeconfig_watcher(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        let task = self.rt().spawn(async move {
+            loop {
+                tokio::time::sleep(KUBECONFIG_POLL_INTERVAL).await;
+                let Some(manager) = weak.upgrade() else {
+                    break;
+                };
+                let extra = manager.extra_paths.read().unwrap().clone();
+                let checked = tokio::task::spawn_blocking(move || {
+                    let paths = kubeconfig::resolve_paths(&extra);
+                    kubeconfig::fingerprint_paths(&paths)
+                })
+                .await;
+                let Ok(fp) = checked else {
+                    continue;
+                };
+                let changed = {
+                    let guard = manager.last_fingerprint.lock().unwrap();
+                    guard.as_ref() != Some(&fp)
+                };
+                if changed {
+                    let summary = manager.reload_from_disk().await;
+                    if summary.added > 0 || summary.removed > 0 || summary.updated > 0 {
+                        tracing::info!(
+                            target: "orrery::kubeconfig",
+                            added = summary.added,
+                            removed = summary.removed,
+                            updated = summary.updated,
+                            total = summary.total,
+                            "reloaded kubeconfig after file change"
+                        );
+                    }
+                }
+            }
+        });
+        self.background.lock().unwrap().push(task);
+    }
+
+    /// Reloads kubeconfig files on the tokio runtime and reconciles running
+    /// cluster sessions (adding new contexts, stopping removed ones, and
+    /// reconnecting modified ones while keeping unchanged sessions alive).
+    pub fn reload_kubeconfig(self: &Arc<Self>) -> oneshot::Receiver<ReloadSummary> {
+        let (tx, rx) = oneshot::channel();
+        let manager = Arc::clone(self);
+        self.rt().spawn(async move {
+            let summary = manager.reload_from_disk().await;
+            let _ = tx.send(summary);
+        });
+        rx
+    }
+
+    /// Replaces the list of user-added extra kubeconfig files and immediately
+    /// reloads contexts on the tokio runtime.
+    pub fn set_extra_kubeconfigs(
+        self: &Arc<Self>,
+        paths: Vec<PathBuf>,
+    ) -> oneshot::Receiver<ReloadSummary> {
+        *self.extra_paths.write().unwrap() = paths;
+        self.reload_kubeconfig()
+    }
+
+    /// Serializes reading `extra_paths`, loading from disk, updating
+    /// `last_fingerprint`, and applying the diff under `reload_lock` so
+    /// concurrent manual reloads and watcher ticks cannot overwrite newer state.
+    async fn reload_from_disk(&self) -> ReloadSummary {
+        let _guard = self.reload_lock.lock().await;
+        let extra = self.extra_paths.read().unwrap().clone();
+        let loaded = tokio::task::spawn_blocking(move || {
+            let paths = kubeconfig::resolve_paths(&extra);
+            let set = kubeconfig::load_paths(&paths);
+            let fp = kubeconfig::fingerprint_paths(&paths);
+            (set, fp)
+        })
+        .await;
+        match loaded {
+            Ok((set, fp)) => {
+                *self.last_fingerprint.lock().unwrap() = Some(fp);
+                self.apply_kubeconfig_locked(set).await
+            }
+            Err(e) => ReloadSummary {
+                errors: vec![format!("reload cancelled: {e}")],
+                total: self.clusters().len(),
+                ..Default::default()
+            },
+        }
+    }
+
+    /// Applies a newly loaded [`KubeconfigSet`] to the running sessions.
+    #[cfg(test)]
+    pub(crate) async fn apply_kubeconfig(&self, set: KubeconfigSet) -> ReloadSummary {
+        let _guard = self.reload_lock.lock().await;
+        self.apply_kubeconfig_locked(set).await
+    }
+
+    async fn apply_kubeconfig_locked(&self, set: KubeconfigSet) -> ReloadSummary {
+        let errors: Vec<String> = set
+            .errors
+            .iter()
+            .map(|(p, e)| format!("{}: {e}", p.display()))
+            .collect();
+        // Guard against transient mid-write parse failures wiping every active
+        // cluster session (e.g. a non-atomic editor save on ~/.kube/config).
+        let current_len = self.sessions.read().unwrap().len();
+        if !errors.is_empty() && set.contexts.is_empty() && current_len > 0 {
+            self.kubeconfig.write().unwrap().errors = set.errors;
+            self.shared.notify_info();
+            return ReloadSummary {
+                total: current_len + usize::from(self.synthetic.is_some()),
+                errors,
+                ..Default::default()
+            };
+        }
+
+        let mut names: Vec<&str> = set.contexts.iter().map(|c| c.name.as_str()).collect();
+        if self.synthetic.is_some() {
+            names.push(crate::synthetic::NAME);
+        }
+        orrery_core::cluster::assign_colors(&names);
+
+        let handle = self.rt().handle().clone();
+        let mut added = 0usize;
+        let mut updated = 0usize;
+        let mut to_start: Vec<Arc<ClusterSession>> = Vec::new();
+        let (removed, reset_ids, to_stop) = {
+            let mut sessions = self.sessions.write().unwrap();
+            let mut old_by_name: HashMap<String, Arc<ClusterSession>> = sessions
+                .drain(..)
+                .map(|s| (s.entry.name.clone(), s))
+                .collect();
+            let mut next = Vec::with_capacity(set.contexts.len());
+            let mut replaced = Vec::new();
+            for entry in &set.contexts {
+                if let Some(existing) = old_by_name.remove(&entry.name) {
+                    if existing.entry == *entry
+                        && kubeconfig::context_config_equal(
+                            existing.kubeconfig(),
+                            &set.merged,
+                            entry,
+                        )
+                    {
+                        next.push(existing);
+                        continue;
+                    }
+                    updated += 1;
+                    replaced.push(existing);
+                } else {
+                    added += 1;
+                }
+                let provider = (self.make_provider)(entry);
+                let fresh = ClusterSession::new(
+                    entry.clone(),
+                    set.merged.clone(),
+                    provider,
+                    self.shared.clone(),
+                    handle.clone(),
+                );
+                to_start.push(fresh.clone());
+                next.push(fresh);
+            }
+            let removed_sessions: Vec<Arc<ClusterSession>> = old_by_name.into_values().collect();
+            let removed = removed_sessions.len();
+            let mut stop_all = replaced;
+            stop_all.extend(removed_sessions);
+            // Both replaced and removed contexts must purge cached objects,
+            // RBAC answers, production unlock state, and active port forwards.
+            let reset_ids: Vec<ClusterId> = stop_all.iter().map(|s| s.id.clone()).collect();
+            *sessions = next;
+            (removed, reset_ids, stop_all)
+        };
+
+        *self.kubeconfig.write().unwrap() = set;
+
+        for id in &reset_ids {
+            self.shared.store.clear_cluster(id);
+            self.writable.lock().unwrap().remove(id);
+            self.access.lock().unwrap().clear_cluster(id);
+            self.forwards
+                .lock()
+                .unwrap()
+                .retain(|f| f.info().target.cluster != *id);
+        }
+
+        if !to_stop.is_empty() {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                futures::future::join_all(to_stop.iter().map(|s| s.stop())),
+            )
+            .await;
+        }
+        for s in to_start {
+            s.start();
+        }
+        self.shared.notify_info();
+
+        let total = self.sessions.read().unwrap().len() + usize::from(self.synthetic.is_some());
+        ReloadSummary {
+            added,
+            removed,
+            updated,
+            total,
+            errors,
+        }
     }
 
     pub(super) fn rt(&self) -> &Runtime {
@@ -151,17 +420,25 @@ impl ClusterManager {
     }
 
     pub fn clusters(&self) -> Vec<ClusterInfo> {
-        let mut out: Vec<ClusterInfo> = self.sessions.iter().map(|s| s.info()).collect();
+        let mut out: Vec<ClusterInfo> = self
+            .sessions
+            .read()
+            .unwrap()
+            .iter()
+            .map(|s| s.info())
+            .collect();
         out.extend(self.synthetic.clone());
         out
     }
 
     pub fn current_context(&self) -> Option<String> {
-        self.kubeconfig.current_context.clone()
+        self.kubeconfig.read().unwrap().current_context.clone()
     }
 
     pub fn sources(&self) -> Vec<String> {
         self.kubeconfig
+            .read()
+            .unwrap()
             .sources
             .iter()
             .map(|p| p.display().to_string())
@@ -170,14 +447,21 @@ impl ClusterManager {
 
     pub fn kubeconfig_errors(&self) -> Vec<String> {
         self.kubeconfig
+            .read()
+            .unwrap()
             .errors
             .iter()
             .map(|(p, e)| format!("{}: {e}", p.display()))
             .collect()
     }
 
-    fn session(&self, id: &ClusterId) -> Option<&Arc<ClusterSession>> {
-        self.sessions.iter().find(|s| &s.id == id)
+    fn session(&self, id: &ClusterId) -> Option<Arc<ClusterSession>> {
+        self.sessions
+            .read()
+            .unwrap()
+            .iter()
+            .find(|s| &s.id == id)
+            .cloned()
     }
 
     /// Clears forwards and aborts background helper tasks, returning the bounded
@@ -187,7 +471,7 @@ impl ClusterManager {
         for task in self.background.lock().unwrap().drain(..) {
             task.abort();
         }
-        let sessions = self.sessions.clone();
+        let sessions = self.sessions.read().unwrap().clone();
         async move {
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
@@ -273,7 +557,7 @@ impl ClusterManager {
             let _ = tx.send(result);
             return rx;
         }
-        let Some(session) = self.session(&key.cluster).cloned() else {
+        let Some(session) = self.session(&key.cluster) else {
             let _ = tx.send(Err("unknown cluster".into()));
             return rx;
         };
@@ -306,7 +590,7 @@ impl ClusterManager {
             let _ = tx.send(crate::synthetic::revisions_json(&self.shared.store, key));
             return rx;
         }
-        let Some(session) = self.session(&key.cluster).cloned() else {
+        let Some(session) = self.session(&key.cluster) else {
             let _ = tx.send(Err("unknown cluster".into()));
             return rx;
         };

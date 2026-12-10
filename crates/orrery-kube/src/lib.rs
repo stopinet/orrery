@@ -23,4 +23,4 @@ pub use debug::{DEFAULT_IMAGE as DEFAULT_DEBUG_IMAGE, DebugRequest};
 pub use exec::{NO_SHELL, ShellEvent, ShellEvents, ShellRequest, ShellSession};
 pub use forward::ForwardInfo;
 pub use logs::{LogRequest, LogSession, LogSource};
-pub use manager::{CHANGED_MEANWHILE, ClusterManager};
+pub use manager::{CHANGED_MEANWHILE, ClusterManager, ReloadSummary};
