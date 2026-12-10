@@ -203,17 +203,19 @@ const FINGERPRINT: &str = "fingerprint:";
 pub fn fingerprint_secret(v: &mut Value) {
     static KEY: OnceLock<std::collections::hash_map::RandomState> = OnceLock::new();
     let key = KEY.get_or_init(Default::default);
-    for field in ["data", "stringData"] {
-        if let Some(map) = v.get_mut(field).and_then(Value::as_object_mut) {
-            for val in map.values_mut() {
-                // `data` is base64 and `stringData` plain; either way the same
-                // text means the same value within one field.
-                let text = val.as_str().unwrap_or_default();
-                let print = format!("{FINGERPRINT}{field}:{:016x}", key.hash_one(text));
-                *val = Value::String(print);
-            }
-        }
-    }
+    let fingerprint = |field: &str, val: &Value| -> String {
+        // `data` is base64 and `stringData` plain; either way the same text
+        // means the same value within one field. Tag strings vs non-strings so
+        // malformed non-string values cannot collide with string values.
+        let hash = match val {
+            Value::String(s) => key.hash_one((0u8, s.as_str())),
+            other => key.hash_one((1u8, other.to_string())),
+        };
+        format!("{FINGERPRINT}{field}:{hash:016x}")
+    };
+    crate::yaml::map_secret_values(v, |field, val| {
+        *val = Value::String(fingerprint(field, val));
+    });
     if let Some(meta) = v.get_mut("metadata").and_then(Value::as_object_mut) {
         remove_entry(
             meta,
@@ -617,5 +619,31 @@ mod tests {
         fingerprint_secret(&mut b);
         let c = Comparison::new(Kind::Secret, &a, &b);
         assert!(c.identical(), "{:?}", c.secret_keys);
+    }
+
+    #[test]
+    fn fingerprints_non_object_and_non_string_secret_values() {
+        let mut a = json!({"kind": "Secret", "data": "raw-a", "stringData": [1, 2]});
+        let mut b = json!({"kind": "Secret", "data": "raw-b", "stringData": [1, 3]});
+        let mut a_copy = a.clone();
+        fingerprint_secret(&mut a);
+        fingerprint_secret(&mut b);
+        fingerprint_secret(&mut a_copy);
+
+        assert!(!a.to_string().contains("raw-a"));
+        assert!(!b.to_string().contains("raw-b"));
+        assert_eq!(a["data"], a_copy["data"]);
+        assert_ne!(a["data"], b["data"]);
+        assert_ne!(a["stringData"], b["stringData"]);
+
+        let mut null_data = json!({"kind": "Secret", "data": null});
+        fingerprint_secret(&mut null_data);
+        assert!(null_data["data"].is_null());
+
+        let mut num = json!({"kind": "Secret", "data": {"k": 123}});
+        let mut txt = json!({"kind": "Secret", "data": {"k": "123"}});
+        fingerprint_secret(&mut num);
+        fingerprint_secret(&mut txt);
+        assert_ne!(num["data"]["k"], txt["data"]["k"]);
     }
 }

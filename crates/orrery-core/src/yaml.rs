@@ -13,15 +13,38 @@ pub fn strip_managed_fields(v: &mut Value) {
     }
 }
 
-/// Replaces Secret values so they are never displayed.
-pub fn redact_secret(v: &mut Value) {
-    for field in ["data", "stringData"] {
-        if let Some(map) = v.get_mut(field).and_then(Value::as_object_mut) {
+/// Placeholder shown in place of redacted Secret values.
+pub(crate) const REDACTED: &str = "••••••••";
+
+/// Top-level fields of a Kubernetes Secret that hold secret material.
+pub(crate) const SECRET_FIELDS: [&str; 2] = ["data", "stringData"];
+
+/// Applies `f` to every secret value inside a single `data` or `stringData`
+/// entry (each value of a map, or a malformed non-null non-object value).
+pub(crate) fn map_secret_field(entry: &mut Value, mut f: impl FnMut(&mut Value)) {
+    match entry {
+        Value::Object(map) => {
             for val in map.values_mut() {
-                *val = Value::String("••••••••".into());
+                f(val);
             }
         }
+        Value::Null => {}
+        other => f(other),
     }
+}
+
+/// Applies `f` to every secret value under a Secret's `data` and `stringData`.
+pub(crate) fn map_secret_values(v: &mut Value, mut f: impl FnMut(&str, &mut Value)) {
+    for field in SECRET_FIELDS {
+        if let Some(entry) = v.get_mut(field) {
+            map_secret_field(entry, |val| f(field, val));
+        }
+    }
+}
+
+/// Replaces Secret values so they are never displayed.
+pub fn redact_secret(v: &mut Value) {
+    map_secret_values(v, |_, val| *val = Value::String(REDACTED.into()));
     if let Some(ann) = v
         .get_mut("metadata")
         .and_then(|m| m.get_mut("annotations"))
@@ -31,7 +54,7 @@ pub fn redact_secret(v: &mut Value) {
         if ann.contains_key("kubectl.kubernetes.io/last-applied-configuration") {
             ann.insert(
                 "kubectl.kubernetes.io/last-applied-configuration".into(),
-                Value::String("••••••••".into()),
+                Value::String(REDACTED.into()),
             );
         }
     }
@@ -300,6 +323,34 @@ status:
     fn redacts_secrets() {
         let mut v = json!({"kind": "Secret", "data": {"password": "aHVudGVyMg=="}});
         redact_secret(&mut v);
-        assert_eq!(v["data"]["password"], "••••••••");
+        assert_eq!(v["data"]["password"], REDACTED);
+    }
+
+    #[test]
+    fn redacts_non_object_secret_fields_and_keeps_null() {
+        let mut v = json!({
+            "kind": "Secret",
+            "data": "raw-secret-string",
+            "stringData": ["secret-a", "secret-b"],
+            "metadata": {
+                "annotations": {
+                    "kubectl.kubernetes.io/last-applied-configuration": "{\"data\":\"raw\"}"
+                }
+            }
+        });
+        redact_secret(&mut v);
+        assert_eq!(v["data"], REDACTED);
+        assert_eq!(v["stringData"], REDACTED);
+        assert_eq!(
+            v["metadata"]["annotations"]["kubectl.kubernetes.io/last-applied-configuration"],
+            REDACTED
+        );
+        assert!(!v.to_string().contains("raw"));
+        assert!(!v.to_string().contains("secret-a"));
+
+        let mut null_fields = json!({"kind": "Secret", "data": null, "stringData": 12345});
+        redact_secret(&mut null_fields);
+        assert!(null_fields["data"].is_null());
+        assert_eq!(null_fields["stringData"], REDACTED);
     }
 }

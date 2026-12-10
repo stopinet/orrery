@@ -64,6 +64,11 @@ pub fn ago(ts: Option<i64>, now: i64) -> String {
 /// An RFC 3339 timestamp as Kubernetes writes them (`2026-03-01T12:30:00Z`,
 /// optionally with fractional seconds or an offset) to unix seconds.
 pub fn parse_rfc3339(t: &str) -> Option<i64> {
+    parse_rfc3339_nanos(t).map(|(secs, _)| secs)
+}
+
+/// Like [`parse_rfc3339`], also returning the sub-second nanoseconds (`0..1e9`).
+pub(crate) fn parse_rfc3339_nanos(t: &str) -> Option<(i64, u32)> {
     // Bytes throughout: slicing the `str` could split a multi-byte character.
     let b = t.as_bytes();
     let num = |r: std::ops::Range<usize>| -> Option<i64> {
@@ -88,8 +93,17 @@ pub fn parse_rfc3339(t: &str) -> Option<i64> {
         return None;
     }
     let mut rest = &b[19..];
+    let mut nanos: u32 = 0;
     if let Some(frac) = rest.strip_prefix(b".") {
         let digits = frac.iter().take_while(|c| c.is_ascii_digit()).count();
+        if digits == 0 {
+            return None;
+        }
+        let mut scale = 100_000_000u32;
+        for &c in &frac[..digits.min(9)] {
+            nanos += u32::from(c - b'0') * scale;
+            scale /= 10;
+        }
         rest = &frac[digits..];
     }
     let offset = match rest {
@@ -117,11 +131,10 @@ pub fn parse_rfc3339(t: &str) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
-    Some(days * 86400 + h * 3600 + mi * 60 + sec - offset)
+    Some((days * 86400 + h * 3600 + mi * 60 + sec - offset, nanos))
 }
 
-/// Unix seconds as an RFC 3339 UTC timestamp (`2026-03-01T12:30:00Z`).
-pub fn format_rfc3339(unix: i64) -> String {
+fn unix_to_utc_parts(unix: i64) -> (i64, i64, i64, i64, i64, i64) {
     let (days, secs) = (unix.div_euclid(86400), unix.rem_euclid(86400));
     // Civil date from days (Howard Hinnant's algorithm).
     let z = days + 719468;
@@ -133,12 +146,20 @@ pub fn format_rfc3339(unix: i64) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
-        secs / 3600,
-        secs % 3600 / 60,
-        secs % 60
-    )
+    (y, m, d, secs / 3600, secs % 3600 / 60, secs % 60)
+}
+
+/// Unix seconds as an RFC 3339 UTC timestamp (`2026-03-01T12:30:00Z`).
+pub fn format_rfc3339(unix: i64) -> String {
+    let (y, m, d, h, mi, s) = unix_to_utc_parts(unix);
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+}
+
+/// Unix seconds and nanoseconds as a fixed-width RFC 3339 UTC timestamp
+/// (`2026-03-01T12:30:00.000000000Z`).
+pub(crate) fn format_rfc3339_nanos(unix: i64, nanos: u32) -> String {
+    let (y, m, d, h, mi, s) = unix_to_utc_parts(unix);
+    format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{nanos:09}Z")
 }
 
 #[cfg(test)]
@@ -200,5 +221,23 @@ mod tests {
         // The edges that are valid.
         assert_eq!(parse_rfc3339("1970-01-01T23:59:60Z"), Some(86400));
         assert_eq!(parse_rfc3339("1970-01-01T00:00:00-23:59"), Some(86340));
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00.Z"), None);
+    }
+
+    #[test]
+    fn rfc3339_nanoseconds_parse_with_padding_and_truncation() {
+        assert_eq!(parse_rfc3339_nanos("1970-01-01T00:00:05Z"), Some((5, 0)));
+        assert_eq!(
+            parse_rfc3339_nanos("1970-01-01T00:00:05.1Z"),
+            Some((5, 100_000_000))
+        );
+        assert_eq!(
+            parse_rfc3339_nanos("1970-01-01T00:00:05.15-05:00"),
+            Some((5 + 5 * 3600, 150_000_000))
+        );
+        assert_eq!(
+            parse_rfc3339_nanos("1970-01-01T00:00:05.123456789999Z"),
+            Some((5, 123_456_789))
+        );
     }
 }
