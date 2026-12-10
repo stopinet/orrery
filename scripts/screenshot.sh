@@ -13,11 +13,14 @@ fi
 BIN=${ORRERY_BIN:-target/debug/orrery}
 DISPLAY=$DISPLAY_NUM "$BIN" >"${ORRERY_LOG:-${OUT%.png}.log}" 2>&1 &
 PID=$!
+cleanup() {
+  kill "$PID" 2>/dev/null || true
+  wait "$PID" 2>/dev/null || true
+}
+trap cleanup EXIT
 sleep "$WAIT"
 for keys in "$@"; do
   DISPLAY=$DISPLAY_NUM xdotool $keys || true
   sleep 1.5
 done
 DISPLAY=$DISPLAY_NUM import -window root "$OUT"
-kill "$PID" 2>/dev/null || true
-wait "$PID" 2>/dev/null || true

@@ -8,7 +8,7 @@ in a kind cluster as the backend of the `v1beta1.metrics.k8s.io` APIService (see
 pods' requests/limits with deterministic variation, plus a few hand-picked cases
 (a pod near its memory limit, pods above their memory request).
 
-Usage: fake-metrics.py <kube-context> <port> <cert.pem> <key.pem>
+Usage: fake-metrics.py <kube-context> <port> <cert.pem> <key.pem> [bind-host]
 """
 import hashlib
 import json
@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 CONTEXT, PORT, CERT, KEY = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+BIND = sys.argv[5] if len(sys.argv) > 5 else "127.0.0.1"
 GV = "metrics.k8s.io/v1beta1"
 
 _cache = {"t": 0.0, "pods": [], "nodes": []}
@@ -175,11 +176,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    server = ThreadingHTTPServer((BIND, PORT), Handler)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(CERT, KEY)
     server.socket = ctx.wrap_socket(server.socket, server_side=True)
-    print(f"fake metrics for {CONTEXT} on :{PORT}", flush=True)
+    print(f"fake metrics for {CONTEXT} on {BIND}:{PORT}", flush=True)
     server.serve_forever()
 
 

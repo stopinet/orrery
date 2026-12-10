@@ -8,8 +8,8 @@ Thanks for your interest in contributing to Orrery!
 2. On Linux (Debian/Ubuntu), install the native dependencies:
    ```bash
    sudo apt-get install -y \
-     libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
-     libssl-dev libzstd-dev libasound2-dev libvulkan1
+     build-essential pkg-config \
+     libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libvulkan1
    ```
 3. Run the app locally:
    ```bash

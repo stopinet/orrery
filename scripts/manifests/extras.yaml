@@ -33,7 +33,8 @@ spec:
       - name: cache
         image: busybox:1.37
         imagePullPolicy: IfNotPresent
-        command: [sh, -c, 'while true; do date > /data/last; sleep 30; done']
+        stdin: true
+        command: [sh, -c, 'i=0; while true; do i=$((i+1)); echo "$i" > /data/last; read -t 30 _; done']
         resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 32Mi}}
         volumeMounts: [{name: data, mountPath: /data}]
       volumes:
