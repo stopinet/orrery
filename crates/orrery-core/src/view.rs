@@ -596,8 +596,10 @@ fn sort_key(o: &Object, col: ColumnId, ctx: &CellContext<'_>) -> SortKey {
         C::Status => SortKey::Str(o.status_text()),
         C::Restarts => num(o.pod().map(|p| p.restarts as i64).unwrap_or(0)),
         C::Ready => match &o.data {
-            ObjectData::Pod(p) => num(p.ready as i64 * 1000 + p.total as i64),
-            ObjectData::Workload(w) => num(w.ready as i64 * 1000 + w.desired as i64),
+            ObjectData::Pod(p) => num(((p.ready as i64) << 32) | p.total as i64),
+            ObjectData::Workload(w) => {
+                num(((w.ready.min(i32::MAX as u32) as i64) << 32) | w.desired as i64)
+            }
             _ => num(0),
         },
         C::Cpu => num(match &o.data {
@@ -712,18 +714,31 @@ impl TextFilter {
                     })
             }
             FilterTerm::Field { key, value, negate } => {
-                let actual: Option<String> = match key.as_str() {
-                    "status" => Some(o.status_text()),
-                    "ns" | "namespace" => Some(o.namespace().to_string()),
-                    "cluster" => Some(o.key.cluster.to_string()),
-                    "node" => o.pod().and_then(|p| p.node.clone()),
-                    "name" => Some(o.display_name().to_string()),
-                    label => o.label(label).map(str::to_string),
+                let eq = match key.as_str() {
+                    "status" => eq_ci(&o.status_text(), value),
+                    "ns" | "namespace" => eq_ci(o.namespace(), value),
+                    "cluster" => eq_ci(o.key.cluster.as_str(), value),
+                    "node" => o
+                        .pod()
+                        .and_then(|p| p.node.as_deref())
+                        .is_some_and(|n| eq_ci(n, value)),
+                    "name" => eq_ci(o.display_name(), value),
+                    label => o
+                        .labels
+                        .iter()
+                        .any(|(k, v)| eq_ci(k, label) && eq_ci(v, value)),
                 };
-                let eq = actual.is_some_and(|a| a.to_lowercase() == *value);
                 eq != *negate
             }
         })
+    }
+}
+
+fn eq_ci(actual: &str, needle_lower: &str) -> bool {
+    if actual.is_ascii() && needle_lower.is_ascii() {
+        actual.eq_ignore_ascii_case(needle_lower)
+    } else {
+        actual.to_lowercase() == needle_lower
     }
 }
 
@@ -1192,5 +1207,41 @@ mod tests {
             vec!["sh.helm.release.v1.db.v1", "sh.helm.release.v1.web.v10"]
         );
         assert_eq!(v.rows[1].display_name(), "web");
+    }
+
+    #[test]
+    fn text_filter_matches_uppercase_label_keys() {
+        let mut o = pod("c", "ns", "web", "Running");
+        o.labels = vec![("appName".into(), "BillingApi".into())];
+        assert!(TextFilter::parse("appName=billingapi").matches(&o));
+        assert!(TextFilter::parse("appname=BillingApi").matches(&o));
+        assert!(!TextFilter::parse("appName!=billingapi").matches(&o));
+        assert!(TextFilter::parse("appName!=other").matches(&o));
+    }
+
+    #[test]
+    fn ready_column_sort_handles_large_replica_counts() {
+        use crate::object::WorkloadInfo;
+        let dep = |name: &str, ready: u32, desired: u32| {
+            let mut o = pod("c", "ns", name, "Running");
+            o.key.kind = Kind::Deployment;
+            o.data = ObjectData::Workload(WorkloadInfo {
+                ready,
+                desired,
+                ..Default::default()
+            });
+            Arc::new(o)
+        };
+        let (u, n) = (HashMap::new(), HashMap::new());
+        let ctx = ctx_empty(&u, &n);
+        let mut q = TableQuery::new(Kind::Deployment, vec![]);
+        q.sort = Some((ColumnId::Ready, false));
+        let v = run_query(vec![dep("one", 1, 1), dep("big", 0, 2000)], &q, &ctx);
+        let names: Vec<_> = v.rows.iter().map(|r| r.name().to_string()).collect();
+        assert_eq!(names, vec!["big", "one"]);
+        q.sort = Some((ColumnId::Ready, true));
+        let v = run_query(vec![dep("big", 0, 2000), dep("one", 1, 1)], &q, &ctx);
+        let names: Vec<_> = v.rows.iter().map(|r| r.name().to_string()).collect();
+        assert_eq!(names, vec!["one", "big"]);
     }
 }

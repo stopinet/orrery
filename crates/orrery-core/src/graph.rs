@@ -576,8 +576,12 @@ pub fn group_id(parent_id: &str, kind: &str, group: &str) -> String {
     }
 }
 
-fn id_of(kind: &str, ns: Option<&str>, name: &str) -> String {
-    format!("{kind}/{}/{name}", ns.unwrap_or(""))
+fn id_of(group: &str, kind: &str, ns: Option<&str>, name: &str) -> String {
+    if group.is_empty() {
+        format!("{kind}/{}/{name}", ns.unwrap_or(""))
+    } else {
+        format!("{kind}.{group}/{}/{name}", ns.unwrap_or(""))
+    }
 }
 
 fn rank(class: Option<StatusClass>, state: &NodeState) -> u8 {
@@ -608,7 +612,7 @@ impl Builder<'_> {
         let (group, kind) = o.key.kind.group_kind();
         let problem = o.status_class() == StatusClass::Problem;
         let mut n = Node::new(
-            id_of(kind, o.key.namespace.as_deref(), o.name()),
+            id_of(group, kind, o.key.namespace.as_deref(), o.name()),
             kind.to_string(),
             group.to_string(),
             o.display_name().to_string(),
@@ -767,7 +771,7 @@ impl Builder<'_> {
                     let state = NodeState::absent(state);
                     let missing = matches!(state, NodeState::Missing);
                     let mut n = Node::new(
-                        id_of(&e.kind, e.namespace.as_deref(), &e.name),
+                        id_of(&e.group, &e.kind, e.namespace.as_deref(), &e.name),
                         e.kind,
                         e.group,
                         e.name,
@@ -924,13 +928,13 @@ impl Builder<'_> {
                         )),
                         None => NodeState::NotWatched,
                     };
-                    let group = kind.map_or("", |k| k.group_kind().0);
+                    let group = kind.map_or(r.group.as_str(), |k| k.group_kind().0);
                     let owner_ns = match kind {
                         Some(k) if !k.meta().namespaced => None,
                         _ => ns,
                     };
                     let mut n = Node::new(
-                        id_of(&r.kind, owner_ns, &r.name),
+                        id_of(group, &r.kind, owner_ns, &r.name),
                         r.kind.clone(),
                         group.to_string(),
                         r.name.clone(),
@@ -1028,7 +1032,7 @@ impl Builder<'_> {
                 ));
                 let (group, kind_name) = kind.group_kind();
                 let mut n = Node::new(
-                    id_of(kind_name, ns, name),
+                    id_of(group, kind_name, ns, name),
                     kind_name.to_string(),
                     group.to_string(),
                     name.to_string(),
@@ -1342,7 +1346,7 @@ pub fn build_with(store: &Store, index: &Index, root: &ObjectKey, opts: &Options
                     None => NodeState::NotWatched,
                 };
                 let mut n = Node::new(
-                    id_of(&src.kind, Some(&ns), &src.name),
+                    id_of("source.toolkit.fluxcd.io", &src.kind, Some(&ns), &src.name),
                     src.kind.clone(),
                     "source.toolkit.fluxcd.io".into(),
                     src.name.clone(),
@@ -1530,31 +1534,46 @@ fn detail(n: &Node) -> String {
 /// cluster's events.
 pub fn latest_warnings(store: &Store, keys: &[ObjectKey]) -> Vec<Option<Arc<Object>>> {
     let mut best: Vec<Option<Arc<Object>>> = vec![None; keys.len()];
-    let Some(cluster) = keys.first().map(|k| k.cluster.clone()) else {
+    if keys.is_empty() {
         return best;
-    };
-    let wanted: HashMap<(&str, &str, Option<&str>), usize> = keys
-        .iter()
-        .enumerate()
-        .map(|(i, k)| ((k.kind.kind_name(), &*k.name, k.namespace.as_deref()), i))
-        .collect();
-    store.for_each(std::slice::from_ref(&cluster), Kind::Event, |o| {
+    }
+    let mut clusters: Vec<ClusterId> = Vec::new();
+    let mut wanted: HashMap<(&ClusterId, &str, &str, Option<&str>), Vec<usize>> = HashMap::new();
+    for (i, k) in keys.iter().enumerate() {
+        if !clusters.contains(&k.cluster) {
+            clusters.push(k.cluster.clone());
+        }
+        wanted
+            .entry((
+                &k.cluster,
+                k.kind.kind_name(),
+                &*k.name,
+                k.namespace.as_deref(),
+            ))
+            .or_default()
+            .push(i);
+    }
+    store.for_each(&clusters, Kind::Event, |o| {
         let Some(e) = o.event() else { return };
         if !e.warning {
             return;
         }
         let at = (
+            &o.key.cluster,
             e.involved_kind.as_str(),
             e.involved_name.as_str(),
             e.involved_namespace.as_deref(),
         );
-        if let Some(&i) = wanted.get(&at)
-            && best[i]
-                .as_ref()
-                .and_then(|b| b.event())
-                .is_none_or(|b| e.last_seen > b.last_seen)
-        {
-            best[i] = Some(o.clone());
+        if let Some(indices) = wanted.get(&at) {
+            for &i in indices {
+                if best[i]
+                    .as_ref()
+                    .and_then(|b| b.event())
+                    .is_none_or(|b| e.last_seen > b.last_seen)
+                {
+                    best[i] = Some(o.clone());
+                }
+            }
         }
     });
     best
@@ -2078,7 +2097,7 @@ pub(crate) mod tests {
         store.upsert(trained.clone());
         let g = build(&store, &trained.key, &opts(&HashSet::new(), &|_| true)).unwrap();
         assert!(matches!(g.nodes[0].state, NodeState::NotWatched));
-        assert_eq!(g.nodes[0].group, "");
+        assert_eq!(g.nodes[0].group, "batch.volcano.sh");
     }
 
     #[test]
@@ -2572,7 +2591,12 @@ pub(crate) mod tests {
         store.replace_all(&c, Kind::Kustomization, vec![k.clone()]);
         store.replace_all(&c, Kind::ConfigMap, vec![]);
         web(&store, &c);
-        let root_id = id_of("Kustomization", Some("flux-system"), "apps");
+        let root_id = id_of(
+            "kustomize.toolkit.fluxcd.io",
+            "Kustomization",
+            Some("flux-system"),
+            "apps",
+        );
         let closed = build(&store, &k.key, &opts(&HashSet::new(), &|_| true)).unwrap();
         let group = closed.nodes.iter().find(|n| n.name == "4 more").unwrap();
         assert_eq!(group.id, group_id(&root_id, "ConfigMap", ""));
@@ -3016,5 +3040,44 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(got, [Some("new".into()), Some("b-warn".into()), None]);
         assert!(latest_warnings(&store, &[]).is_empty());
+
+        // Duplicate keys and keys from a second cluster both resolve accurately.
+        let c2 = ClusterId::new("b");
+        store.replace_all(
+            &c2,
+            Kind::Event,
+            vec![obj(
+                &c2,
+                Kind::Event,
+                "ns",
+                "c2-warn",
+                ObjectData::Event(EventInfo {
+                    warning: true,
+                    reason: "c2-warn".into(),
+                    involved_kind: "Pod".into(),
+                    involved_name: "a".into(),
+                    involved_namespace: Some("ns".into()),
+                    last_seen: Some(7),
+                    ..Default::default()
+                }),
+            )],
+        );
+        let key2 = ObjectKey::new(c2, Kind::Pod, Some("ns"), "a");
+        let got: Vec<Option<String>> = latest_warnings(&store, &[key("a"), key("a"), key2])
+            .into_iter()
+            .map(|o| o.and_then(|o| o.event().map(|e| e.reason.clone())))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                Some("new".into()),
+                Some("new".into()),
+                Some("c2-warn".into())
+            ]
+        );
+        assert_ne!(
+            id_of("batch", "Job", Some("ns"), "run"),
+            id_of("batch.volcano.sh", "Job", Some("ns"), "run")
+        );
     }
 }

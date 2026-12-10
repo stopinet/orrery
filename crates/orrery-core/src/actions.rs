@@ -427,6 +427,9 @@ impl Action {
                 let Some(Arg::Replicas(n)) = arg else {
                     return None;
                 };
+                if *n > MAX_REPLICAS {
+                    return None;
+                }
                 Request::MergePatch(json!({
                     "metadata": { "uid": uid },
                     "spec": { "replicas": n }
@@ -625,10 +628,13 @@ pub fn denial(
 ) -> String {
     let what = match (verb, subresource) {
         (_, Some("exec")) => format!("open shells in {resource}"),
+        (_, Some("attach")) => format!("attach to containers in {resource}"),
+        (_, Some("ephemeralcontainers")) => format!("add debug containers to {resource}"),
         (_, Some("portforward")) => format!("forward ports of {resource}"),
         ("delete", _) => format!("delete {resource}"),
         ("create", _) => format!("create {resource}"),
         ("get", _) => format!("read {resource}"),
+        ("list", _) => format!("list {resource}"),
         _ => format!("change {resource}"),
     };
     match namespace {
@@ -1362,6 +1368,42 @@ mod tests {
         assert_eq!(
             job_from_cron(&json!({"metadata": {"name": "b", "uid": "u"}})),
             None
+        );
+    }
+
+    #[test]
+    fn scale_enforces_max_replicas_and_denial_messages() {
+        let mut dep = crate::object::testutil::pod("c", "ns", "web", "Running");
+        dep.key.kind = Kind::Deployment;
+        assert!(
+            Action::Scale
+                .request(
+                    &dep,
+                    "2026-01-01T00:00:00Z",
+                    Some(&Arg::Replicas(MAX_REPLICAS))
+                )
+                .is_some()
+        );
+        assert!(
+            Action::Scale
+                .request(
+                    &dep,
+                    "2026-01-01T00:00:00Z",
+                    Some(&Arg::Replicas(MAX_REPLICAS + 1))
+                )
+                .is_none()
+        );
+        assert_eq!(
+            denial("patch", "pods", Some("ephemeralcontainers"), Some("web")),
+            "Your account may not add debug containers to pods in web"
+        );
+        assert_eq!(
+            denial("create", "pods", Some("attach"), Some("web")),
+            "Your account may not attach to containers in pods in web"
+        );
+        assert_eq!(
+            denial("list", "endpointslices", None, Some("web")),
+            "Your account may not list endpointslices in web"
         );
     }
 }

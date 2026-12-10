@@ -3,17 +3,128 @@
 /// Parses a CPU quantity into millicores (`"250m"` -> 250, `"1.5"` -> 1500,
 /// `"2500000n"` -> 3 rounded up).
 pub fn parse_cpu_milli(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(milli) = parse_decimal_milli(s) {
+        return Some(milli);
+    }
     let v = parse_quantity(s)?;
-    Some((v * 1000.0).ceil().max(0.0) as u64)
+    let milli = (v * 1000.0).ceil();
+    if !milli.is_finite() || milli < 0.0 {
+        return None;
+    }
+    Some(milli as u64)
+}
+
+/// Exact decimal parsing to millicores (ceiling), avoiding IEEE-754 drift such
+/// as `9.0 * 1e-3 * 1000.0 == 9.000000000000002` rounding up to `10`.
+fn parse_decimal_milli(s: &str) -> Option<u64> {
+    // Reject binary suffixes here so `parse_quantity` handles them.
+    for suf in ["Ki", "Mi", "Gi", "Ti", "Pi", "Ei"] {
+        if s.ends_with(suf) {
+            return None;
+        }
+    }
+    // Separate optional scientific exponent (`1e3`, `1E-3`) vs decimal suffix
+    // (`n`, `u`, `m`, `k`, `M`, `G`, `T`, `P`, `E`). A trailing `E` with no
+    // exponent is the exa suffix.
+    let (mantissa, suffix_exp, sci_exp) = if let Some((base, exp_str)) = s.split_once(['e', 'E'])
+        && !exp_str.is_empty()
+    {
+        let exp: i32 = exp_str.parse().ok()?;
+        (base, 3i32, exp)
+    } else {
+        const DEC_MILLI: [(&str, i32); 9] = [
+            ("n", -6),
+            ("u", -3),
+            ("m", 0),
+            ("k", 6),
+            ("M", 9),
+            ("G", 12),
+            ("T", 15),
+            ("P", 18),
+            ("E", 21),
+        ];
+        let mut found = (s, 3i32);
+        for (suf, exp) in DEC_MILLI {
+            if let Some(n) = s.strip_suffix(suf) {
+                found = (n, exp);
+                break;
+            }
+        }
+        (found.0, found.1, 0i32)
+    };
+    let mantissa = mantissa.strip_prefix('+').unwrap_or(mantissa);
+    if mantissa.is_empty() || mantissa.starts_with('-') {
+        return None;
+    }
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (mantissa, ""),
+    };
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut digits: u128 = 0;
+    let mut extra_exp: i32 = 0;
+    let mut has_remainder = false;
+    for b in int_part.bytes().chain(frac_part.bytes()) {
+        let d = (b - b'0') as u128;
+        if let Some(next) = digits.checked_mul(10).and_then(|v| v.checked_add(d)) {
+            digits = next;
+        } else {
+            // Saturated u128; track scale and non-zero dropped digits for ceil.
+            extra_exp = extra_exp.checked_add(1)?;
+            if d != 0 {
+                has_remainder = true;
+            }
+        }
+    }
+    if digits == 0 && !has_remainder {
+        return Some(0);
+    }
+    let frac_len = i32::try_from(frac_part.len()).ok()?;
+    let total_exp = suffix_exp
+        .checked_add(sci_exp)?
+        .checked_add(extra_exp)?
+        .checked_sub(frac_len)?;
+    if total_exp >= 0 {
+        let pow = u32::try_from(total_exp).ok()?;
+        let factor = 10u128.checked_pow(pow)?;
+        let val = digits.checked_mul(factor)?;
+        if has_remainder {
+            return Some(u64::MAX);
+        }
+        Some(u64::try_from(val).unwrap_or(u64::MAX))
+    } else {
+        let shift = (-total_exp) as u32;
+        if shift > 38 {
+            return Some(1);
+        }
+        let denom = 10u128.pow(shift);
+        let q = digits / denom;
+        let r = digits % denom;
+        let ceil = if r != 0 || has_remainder { q + 1 } else { q };
+        Some(u64::try_from(ceil).unwrap_or(u64::MAX))
+    }
 }
 
 /// Parses a memory quantity into bytes (`"128Mi"`, `"1G"`, `"1e3"`).
 pub fn parse_mem_bytes(s: &str) -> Option<u64> {
     let v = parse_quantity(s)?;
-    Some(v.round().max(0.0) as u64)
+    let bytes = v.round();
+    if !bytes.is_finite() || bytes < 0.0 {
+        return None;
+    }
+    Some(bytes as u64)
 }
 
-/// Parses a quantity into its base unit as a float.
+/// Parses a non-negative finite quantity into its base unit as a float.
 pub fn parse_quantity(s: &str) -> Option<f64> {
     let s = s.trim();
     if s.is_empty() {
@@ -21,7 +132,14 @@ pub fn parse_quantity(s: &str) -> Option<f64> {
     }
     let (num, mult) = split_suffix(s)?;
     let n: f64 = num.parse().ok()?;
-    Some(n * mult)
+    if !n.is_finite() || n < 0.0 {
+        return None;
+    }
+    let v = n * mult;
+    if !v.is_finite() || v < 0.0 {
+        return None;
+    }
+    Some(v)
 }
 
 fn split_suffix(s: &str) -> Option<(&str, f64)> {
@@ -99,12 +217,24 @@ mod tests {
     #[test]
     fn cpu() {
         assert_eq!(parse_cpu_milli("250m"), Some(250));
+        assert_eq!(parse_cpu_milli("9m"), Some(9));
+        assert_eq!(parse_cpu_milli("13m"), Some(13));
+        assert_eq!(parse_cpu_milli("0.14"), Some(140));
+        assert_eq!(parse_cpu_milli("1000u"), Some(1));
         assert_eq!(parse_cpu_milli("1"), Some(1000));
         assert_eq!(parse_cpu_milli("1.5"), Some(1500));
         assert_eq!(parse_cpu_milli("2500000n"), Some(3));
         assert_eq!(parse_cpu_milli("100u"), Some(1));
+        assert_eq!(parse_cpu_milli("0m"), Some(0));
+        assert_eq!(parse_cpu_milli("1e-3"), Some(1));
         assert_eq!(parse_cpu_milli(""), None);
         assert_eq!(parse_cpu_milli("abc"), None);
+        assert_eq!(parse_cpu_milli("inf"), None);
+        assert_eq!(parse_cpu_milli("NaN"), None);
+        assert_eq!(parse_cpu_milli("-500m"), None);
+        assert_eq!(parse_mem_bytes("inf"), None);
+        assert_eq!(parse_mem_bytes("NaN"), None);
+        assert_eq!(parse_mem_bytes("-10Mi"), None);
     }
 
     #[test]

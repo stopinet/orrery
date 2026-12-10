@@ -14,7 +14,7 @@ use crate::generic::FieldSpec;
 use crate::kind::{Kind, KindMeta, Section};
 
 /// A CRD `additionalPrinterColumns` entry (priority 0 only).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PrinterColumn {
     pub name: String,
     pub json_path: String,
@@ -28,6 +28,9 @@ struct Entry {
     group: u32,
     columns: &'static [PrinterColumn],
     fields: &'static [FieldSpec],
+    /// Reuses previously leaked slices so clusters serving different column sets
+    /// for the same `(group, kind)` cannot leak memory unboundedly.
+    column_cache: HashMap<Vec<PrinterColumn>, (&'static [PrinterColumn], &'static [FieldSpec])>,
 }
 
 #[derive(Default)]
@@ -103,6 +106,7 @@ pub fn register(group: &str, kind: &str, plural: &str, namespaced: bool) -> Kind
         group: gid,
         columns: &[],
         fields: &[],
+        column_cache: HashMap::new(),
     });
     reg.by_name.insert(key, id);
     reg.revision += 1;
@@ -165,18 +169,26 @@ pub fn set_columns(kind: Kind, columns: Vec<PrinterColumn>) -> bool {
     if e.columns == columns.as_slice() {
         return false;
     }
-    let n = columns.len().max(1) as f32;
-    let width = (FIELD_BUDGET / n).clamp(80., 220.);
-    let fields: Vec<FieldSpec> = columns
-        .iter()
-        .map(|c| FieldSpec {
-            title: leak(c.name.clone()),
-            width,
-            numeric: matches!(c.type_.as_str(), "integer" | "number" | "date"),
-        })
-        .collect();
-    e.fields = Box::leak(fields.into_boxed_slice());
-    e.columns = Box::leak(columns.into_boxed_slice());
+    let (leaked_cols, leaked_fields) = if let Some(&cached) = e.column_cache.get(&columns) {
+        cached
+    } else {
+        let n = columns.len().max(1) as f32;
+        let width = (FIELD_BUDGET / n).clamp(80., 220.);
+        let fields: Vec<FieldSpec> = columns
+            .iter()
+            .map(|c| FieldSpec {
+                title: leak(c.name.clone()),
+                width,
+                numeric: matches!(c.type_.as_str(), "integer" | "number" | "date"),
+            })
+            .collect();
+        let leaked_fields: &'static [FieldSpec] = Box::leak(fields.into_boxed_slice());
+        let leaked_cols: &'static [PrinterColumn] = Box::leak(columns.clone().into_boxed_slice());
+        e.column_cache.insert(columns, (leaked_cols, leaked_fields));
+        (leaked_cols, leaked_fields)
+    };
+    e.fields = leaked_fields;
+    e.columns = leaked_cols;
     reg.revision += 1;
     true
 }
@@ -270,7 +282,20 @@ mod tests {
             },
         ];
         assert!(set_columns(k, cols.clone()));
-        assert!(!set_columns(k, cols));
+        assert!(!set_columns(k, cols.clone()));
+        let first_ptr = printer_columns(k).as_ptr();
+        let alt = vec![PrinterColumn {
+            name: "Phase".into(),
+            json_path: ".status.phase".into(),
+            type_: "string".into(),
+        }];
+        assert!(set_columns(k, alt));
+        assert!(set_columns(k, cols));
+        assert_eq!(
+            printer_columns(k).as_ptr(),
+            first_ptr,
+            "flip-flopping column sets reuses cached slices instead of leaking"
+        );
         let spec = crate::generic::spec(k).unwrap();
         assert_eq!(spec.fields.len(), 2);
         assert_eq!(spec.fields[1].title, "Replicas");

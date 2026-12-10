@@ -277,10 +277,12 @@ pub fn build_report(input: &HealthInput<'_>) -> HealthReport {
 
     // ---- needs attention ----
     report.issues = issues(input, &report);
-    report.flux_failing = report
-        .issues
+    report.flux_failing = input
+        .flux
         .iter()
-        .filter(|i| i.kind == IssueKind::FluxFailed)
+        .filter(
+            |f| matches!(&f.data, ObjectData::Flux(fi) if fi.ready == Some(false) && !fi.suspended),
+        )
         .count();
     report
 }
@@ -326,7 +328,14 @@ fn issues(input: &HealthInput<'_>, report: &HealthReport) -> Vec<Issue> {
             g.pods.push(p.clone());
         }
     }
-    for ((kind, name, ns), g) in groups {
+    for ((kind, name, ns), mut g) in groups {
+        g.pods.sort_by(|a, b| {
+            a.key
+                .cluster
+                .cmp(&b.key.cluster)
+                .then_with(|| a.namespace().cmp(b.namespace()))
+                .then_with(|| a.name().cmp(b.name()))
+        });
         let n = g.pods.len();
         let clusters = g.clusters.iter().cloned().collect::<Vec<_>>().join(", ");
         let first = &g.pods[0];
@@ -420,7 +429,8 @@ fn issues(input: &HealthInput<'_>, report: &HealthReport) -> Vec<Issue> {
                 .push(f.clone());
         }
     }
-    for ((cluster, ns, kind), objs) in flux_groups {
+    for ((cluster, ns, kind), mut objs) in flux_groups {
+        objs.sort_by(|a, b| a.name().cmp(b.name()));
         let names = objs
             .iter()
             .map(|o| o.name().to_string())
@@ -485,6 +495,7 @@ fn issues(input: &HealthInput<'_>, report: &HealthReport) -> Vec<Issue> {
         if let Some(r) = pi.requests.mem_bytes.filter(|r| *r > 0)
             && u.mem_bytes > r
         {
+            let ratio = u.mem_bytes as f64 / r as f64;
             let e = over_request
                 .entry((
                     workload_name(p),
@@ -493,7 +504,10 @@ fn issues(input: &HealthInput<'_>, report: &HealthReport) -> Vec<Issue> {
                 ))
                 .or_insert((0, 0.0, p.key.clone()));
             e.0 += 1;
-            e.1 = e.1.max(u.mem_bytes as f64 / r as f64);
+            if ratio > e.1 || (ratio == e.1 && p.key < e.2) {
+                e.1 = ratio;
+                e.2 = p.key.clone();
+            }
         }
         if let Some(r) = pi.requests.cpu_milli.filter(|r| *r >= 100)
             && (u.cpu_milli as f64) < r as f64 * 0.1
@@ -574,8 +588,10 @@ pub fn report_from_store(store: &Store, clusters: &[ClusterId], now: i64) -> Hea
     let pods = store.list(clusters, Kind::Pod);
     let nodes = store.list(clusters, Kind::Node);
     let events = store.list(clusters, Kind::Event);
-    let mut flux = store.list(clusters, Kind::HelmRelease);
-    flux.extend(store.list(clusters, Kind::Kustomization));
+    let mut flux = Vec::new();
+    for kind in Kind::FLUX {
+        flux.extend(store.list(clusters, kind));
+    }
     let pod_usage = store.pod_usage_map(clusters);
     let cluster_usage: HashMap<ClusterId, Usage> = clusters
         .iter()
@@ -774,5 +790,52 @@ mod tests {
         p.labels
             .push(("app.kubernetes.io/name".into(), "frontend".into()));
         assert_eq!(workload_name(&p), "frontend");
+    }
+
+    #[test]
+    fn flux_failing_counts_objects_and_includes_sources() {
+        use crate::object::FluxInfo;
+        let store = Store::new();
+        let c = ClusterId::new("a");
+        let failed = |kind: Kind, name: &str| Object {
+            key: ObjectKey::new(c.clone(), kind, Some("flux-system"), name),
+            uid: name.into(),
+            resource_version: "1".into(),
+            created: Some(0),
+            labels: vec![],
+            owners: vec![],
+            data: ObjectData::Flux(FluxInfo {
+                ready: Some(false),
+                suspended: false,
+                ..Default::default()
+            }),
+        };
+        store.replace_all(
+            &c,
+            Kind::Kustomization,
+            vec![
+                failed(Kind::Kustomization, "b"),
+                failed(Kind::Kustomization, "a"),
+            ],
+        );
+        store.replace_all(
+            &c,
+            Kind::GitRepository,
+            vec![failed(Kind::GitRepository, "repo")],
+        );
+        let report = report_from_store(&store, std::slice::from_ref(&c), 0);
+        assert_eq!(report.flux_failing, 3);
+        let ks = report
+            .issues
+            .iter()
+            .find(|i| i.why == "Kustomization failed")
+            .unwrap();
+        assert_eq!(ks.what, "a, b");
+        assert!(
+            report
+                .issues
+                .iter()
+                .any(|i| i.why == "GitRepository failed")
+        );
     }
 }
