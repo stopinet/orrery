@@ -72,8 +72,8 @@ assets = [
 ]
 
 [package.metadata.generate-rpm.requires]
-# The release builds on Ubuntu 22.04, so glibc 2.35 or newer.
-glibc = ">= 2.35"
+# The release builds on Ubuntu 24.04, so glibc 2.39 or newer.
+glibc = ">= 2.39"
 libxkbcommon = "*"
 libxkbcommon-x11 = "*"
 libxcb = "*"

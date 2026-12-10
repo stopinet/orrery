@@ -31,7 +31,7 @@ jobs:
     name: Version
     permissions:
       contents: read
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.meta.outputs.version }}
       author: ${{ steps.meta.outputs.author }}
@@ -72,7 +72,7 @@ jobs:
     name: Rust crate notices
     permissions:
       contents: read
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -101,7 +101,7 @@ jobs:
     needs: [meta, notices]
     permissions:
       contents: read
-    runs-on: windows-2022
+    runs-on: windows-latest
     env:
       VERSION: ${{ needs.meta.outputs.version }}
       AUTHOR: ${{ needs.meta.outputs.author }}
@@ -153,10 +153,13 @@ jobs:
     needs: [meta, notices]
     permissions:
       contents: read
-    runs-on: macos-15
+    runs-on: macos-latest
     env:
       VERSION: ${{ needs.meta.outputs.version }}
       AUTHOR: ${{ needs.meta.outputs.author }}
+      # Match Info.plist LSMinimumSystemVersion so C dependencies built on
+      # newer macOS runners don't default to the host OS version.
+      MACOSX_DEPLOYMENT_TARGET: "15.0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -188,30 +191,27 @@ jobs:
     needs: [meta, notices]
     permissions:
       contents: read
+    # Built against Ubuntu 24.04's glibc (2.39), so the packages also run on
+    # Ubuntu 24.04, Debian 13 and Fedora 40 or newer.
     runs-on: ubuntu-24.04
-    # Built against Ubuntu 22.04's glibc (2.35), so the packages also run on
-    # Ubuntu 22.04, Debian 12 and Fedora 36 or newer.
-    container: ubuntu:22.04@sha256:b000e69a50ff940390233025e7a337fb8469b509e2334fa4d018ac30f3e18cdb
     env:
       VERSION: ${{ needs.meta.outputs.version }}
     steps:
-      - name: Build dependencies
-        run: |
-          apt-get update
-          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential pkg-config curl ca-certificates git \
-            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
-            libssl-dev libzstd-dev libasound2-dev dpkg-dev
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Rust toolchain
-        # The container has no rustup: the official installer.
+        # rustup comes with GitHub's runners.
         shell: bash
         run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
+            libssl-dev libzstd-dev libasound2-dev dpkg-dev
       - name: Build
         run: cargo build --release --locked -p orrery-app
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -241,7 +241,7 @@ jobs:
   publish:
     name: Checksums, attestations and release
     needs: [meta, windows, macos, linux]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     permissions:
       contents: write # create or upload assets to the draft GitHub release
       id-token: write # mint OIDC token for build provenance attestations
