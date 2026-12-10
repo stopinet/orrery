@@ -1,6 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
   "release-type": "simple",
+  "initial-version": "0.1.0",
   "bump-minor-pre-major": true,
   "bump-patch-for-minor-pre-major": true,
   "draft": true,
@@ -16,22 +17,22 @@
         {
           "type": "toml",
           "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name=='orrery-app')].version"
+          "jsonpath": "$.package[?(@.name.value=='orrery-app')].version"
         },
         {
           "type": "toml",
           "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name=='orrery-connect')].version"
+          "jsonpath": "$.package[?(@.name.value=='orrery-connect')].version"
         },
         {
           "type": "toml",
           "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name=='orrery-core')].version"
+          "jsonpath": "$.package[?(@.name.value=='orrery-core')].version"
         },
         {
           "type": "toml",
           "path": "Cargo.lock",
-          "jsonpath": "$.package[?(@.name=='orrery-kube')].version"
+          "jsonpath": "$.package[?(@.name.value=='orrery-kube')].version"
         }
       ]
     }
