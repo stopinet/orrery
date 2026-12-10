@@ -111,6 +111,16 @@ impl LogSession {
         }
     }
 
+    /// Stops all active stream tasks while keeping buffered lines and source
+    /// metadata intact (e.g. while the Logs tab is hidden).
+    pub fn stop_all(&mut self) {
+        for slot in &mut self.tasks {
+            if let Some(t) = slot.take() {
+                t.abort();
+            }
+        }
+    }
+
     /// Whether source `ix` is still streaming (a stream that ended on its own,
     /// e.g. without follow, counts as stopped).
     pub fn is_running(&self, ix: usize) -> bool {

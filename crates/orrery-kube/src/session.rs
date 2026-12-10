@@ -83,12 +83,25 @@ pub struct ClusterSession {
     metrics_wake: Notify,
     shared: Arc<Shared>,
     handle: Handle,
-    /// Decoded chart metadata per Helm release Secret `(namespace, name)`;
-    /// `None` while fetching or when the payload could not be read.
+    /// Decoded chart metadata per Helm release Secret `(namespace, name)`.
     helm_charts: HelmCharts,
 }
 
-type HelmCharts = Arc<Mutex<HashMap<(String, String), Option<crate::helm::ChartMeta>>>>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum HelmChartEntry {
+    /// Fetch in progress; stores how many prior attempts already failed.
+    Fetching(u8),
+    Loaded(crate::helm::ChartMeta),
+    /// Transient fetch failure: retry after `retry_after` (up to `MAX_HELM_RETRIES`).
+    Failed {
+        retry_after: Instant,
+        attempts: u8,
+    },
+    /// Permanent non-retryable state (RBAC 403 or unreadable payload).
+    Unavailable,
+}
+
+type HelmCharts = Arc<Mutex<HashMap<(String, String), HelmChartEntry>>>;
 
 /// Aborts a task when dropped (ties a helper task to the watch that started it).
 struct AbortOnDrop(JoinHandle<()>);
@@ -431,6 +444,8 @@ impl ClusterSession {
                 t.abort();
             }
         }
+        drop(watches);
+        self.helm_charts.lock().unwrap().clear();
     }
 
     async fn connect(self: &Arc<Self>) -> Result<(), (SessionState, String)> {
@@ -684,6 +699,9 @@ impl ClusterSession {
         for kind in stopped {
             tracing::debug!(cluster = %self.id, ?kind, "stopping idle watch");
             self.watch_errors.lock().unwrap().remove(&kind);
+            if kind == Kind::HelmChartRelease {
+                self.helm_charts.lock().unwrap().clear();
+            }
             self.shared.store.clear_bucket(&self.id, kind);
         }
     }

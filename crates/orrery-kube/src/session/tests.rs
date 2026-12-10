@@ -1,8 +1,9 @@
-use super::watch::publish_helm_row;
+use super::watch::{prune_helm_cache, publish_helm_row, resolve_helm_chart, take_due_helm_retries};
 use super::*;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::runtime::watcher::Event;
 use orrery_core::ObjectKey;
+use std::sync::atomic::AtomicUsize;
 
 fn session() -> Arc<ClusterSession> {
     let shared = Arc::new(Shared {
@@ -194,4 +195,104 @@ async fn helm_chart_survives_a_late_watch_row() {
     row.key = gone.clone();
     publish_helm_row(&store, &gone, row, Duration::from_millis(1)).await;
     assert!(store.get(&gone).is_none());
+}
+
+#[test]
+fn helm_chart_cache_retries_transient_failures_and_evicts_stale() {
+    let now = Instant::now();
+    let mut cache = HashMap::new();
+    let key = ("ns".to_string(), "rel-v1".to_string());
+
+    // First lookup schedules fetch and marks Fetching.
+    assert_eq!(
+        resolve_helm_chart(&mut cache, &key, false, now),
+        (None, true)
+    );
+    assert_eq!(
+        resolve_helm_chart(&mut cache, &key, false, now),
+        (None, false)
+    );
+
+    // Transient failure suppresses retries until retry_after passes, and
+    // timer-driven retries pick up due entries (capped by attempts).
+    let retry_after = now + Duration::from_secs(30);
+    cache.insert(
+        key.clone(),
+        HelmChartEntry::Failed {
+            retry_after,
+            attempts: 1,
+        },
+    );
+    assert_eq!(
+        resolve_helm_chart(&mut cache, &key, false, now + Duration::from_secs(10)),
+        (None, false)
+    );
+    assert!(take_due_helm_retries(&mut cache, now + Duration::from_secs(10)).is_empty());
+    assert_eq!(
+        take_due_helm_retries(&mut cache, retry_after),
+        vec![key.clone()]
+    );
+    assert_eq!(cache.get(&key), Some(&HelmChartEntry::Fetching(1)));
+
+    // Exhausted retries are not re-queued by the timer.
+    cache.insert(
+        key.clone(),
+        HelmChartEntry::Failed {
+            retry_after,
+            attempts: 3,
+        },
+    );
+    assert!(take_due_helm_retries(&mut cache, retry_after).is_empty());
+
+    // Loaded metadata is served without refetching.
+    let meta = crate::helm::ChartMeta {
+        name: "web".into(),
+        version: "1.0.0".into(),
+        app_version: None,
+    };
+    cache.insert(key.clone(), HelmChartEntry::Loaded(meta.clone()));
+    assert_eq!(
+        resolve_helm_chart(&mut cache, &key, false, now),
+        (Some(meta.clone()), false)
+    );
+
+    // Superseded revisions are evicted instead of kept forever.
+    assert_eq!(
+        resolve_helm_chart(&mut cache, &key, true, now),
+        (None, false)
+    );
+    assert!(!cache.contains_key(&key));
+
+    // Cache pruning waits until synced, preserves Fetching and live entries,
+    // drops deleted entries, and raises the high-water threshold.
+    let store = Store::new();
+    let c = ClusterId::new("test");
+    let row = crate::generic::helm_release(&c, &helm_meta(), Some(&meta));
+    let live_key = (row.namespace().to_string(), row.name().to_string());
+    let dead_key = (
+        "payments".to_string(),
+        "sh.helm.release.v1.old.v1".to_string(),
+    );
+    let fetching_key = (
+        "payments".to_string(),
+        "sh.helm.release.v1.new.v1".to_string(),
+    );
+    store.upsert(row.clone()); // unsynced bucket -> prune is a no-op
+    let charts: HelmCharts = Arc::new(Mutex::new(HashMap::from([
+        (live_key.clone(), HelmChartEntry::Loaded(meta.clone())),
+        (dead_key.clone(), HelmChartEntry::Loaded(meta)),
+        (fetching_key.clone(), HelmChartEntry::Fetching(0)),
+    ])));
+    let threshold = AtomicUsize::new(1);
+    prune_helm_cache(&charts, &store, &c, &live_key, &threshold, 1);
+    assert!(charts.lock().unwrap().contains_key(&dead_key));
+
+    // Once synced, stale entry is removed while live and Fetching stay.
+    store.replace_all(&c, Kind::HelmChartRelease, vec![row]);
+    prune_helm_cache(&charts, &store, &c, &live_key, &threshold, 1);
+    let guard = charts.lock().unwrap();
+    assert!(guard.contains_key(&live_key));
+    assert!(guard.contains_key(&fetching_key));
+    assert!(!guard.contains_key(&dead_key));
+    assert_eq!(threshold.load(Ordering::Relaxed), 4);
 }

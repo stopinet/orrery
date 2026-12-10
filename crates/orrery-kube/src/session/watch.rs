@@ -1,9 +1,9 @@
 //! Watch stream drivers, metrics polling, Helm chart metadata, and CRD printer columns.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Debug;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::{Stream, StreamExt};
@@ -24,8 +24,8 @@ use serde::de::DeserializeOwned;
 use tokio::task::JoinHandle;
 
 use super::{
-    AbortOnDrop, ClusterSession, Discovered, HelmCharts, METRICS_INTERVAL, WatchHandle,
-    builtin_resource, is_builtin_group, watcher_err,
+    AbortOnDrop, ClusterSession, Discovered, HelmChartEntry, HelmCharts, METRICS_INTERVAL,
+    WatchHandle, builtin_resource, is_builtin_group, watcher_err,
 };
 use crate::convert;
 
@@ -127,35 +127,43 @@ impl ClusterSession {
                     Api::<PartialObjectMeta<Secret>>::all(client),
                     cfg.labels("owner=helm"),
                 );
+                let delete_charts = charts.clone();
+                let delete_cid = self.id.clone();
                 let convert = move |o: &PartialObjectMeta<Secret>| {
                     let m = &o.metadata;
                     let key = (
                         m.namespace.clone().unwrap_or_default(),
                         m.name.clone().unwrap_or_default(),
                     );
-                    let mut cache = charts.lock().unwrap();
-                    let chart = match cache.get(&key) {
-                        Some(c) => c.clone(),
-                        None => {
-                            // Superseded revisions are history; only current ones
-                            // are worth a request.
-                            let superseded = m
-                                .labels
-                                .as_ref()
-                                .and_then(|l| l.get("status"))
-                                .is_some_and(|s| s == "superseded");
-                            if !superseded {
-                                cache.insert(key.clone(), None);
-                                let _ = tx.send(key);
-                            }
-                            None
+                    let superseded = m
+                        .labels
+                        .as_ref()
+                        .and_then(|l| l.get("status"))
+                        .is_some_and(|s| s == "superseded");
+                    let chart = {
+                        let mut cache = charts.lock().unwrap();
+                        let (chart, fetch) =
+                            resolve_helm_chart(&mut cache, &key, superseded, Instant::now());
+                        if fetch {
+                            let _ = tx.send(key);
                         }
+                        chart
                     };
                     crate::generic::helm_release(&cid, m, chart.as_ref())
                 };
+                let on_delete = move |o: &PartialObjectMeta<Secret>| {
+                    let m = &o.metadata;
+                    let ns = m.namespace.as_deref();
+                    let name = m.name.as_deref().unwrap_or_default();
+                    delete_charts
+                        .lock()
+                        .unwrap()
+                        .remove(&(ns.unwrap_or_default().to_string(), name.to_string()));
+                    ObjectKey::new(delete_cid.clone(), Kind::HelmChartRelease, ns, name)
+                };
                 Some(self.handle.spawn(async move {
                     let _fetcher = AbortOnDrop(fetcher);
-                    this.drive(kind, watch, convert).await
+                    this.drive_with(kind, watch, convert, Some(on_delete)).await
                 }))
             }
             flux if flux.is_flux() => {
@@ -215,6 +223,25 @@ impl ClusterSession {
         S: Stream<Item = Result<Event<T>, watcher::Error>> + Send + 'static,
         F: Fn(&T) -> Object + Send + 'static,
     {
+        self.drive_with(kind, stream, convert, None::<fn(&T) -> ObjectKey>)
+            .await
+    }
+
+    /// Like [`drive`], with an optional `on_delete` extractor so deleted
+    /// objects skip side effects (such as scheduling Helm chart fetches) and
+    /// clean up per-watch caches.
+    pub(super) async fn drive_with<T, S, F, D>(
+        self: Arc<Self>,
+        kind: Kind,
+        stream: S,
+        convert: F,
+        on_delete: Option<D>,
+    ) where
+        T: Send + 'static,
+        S: Stream<Item = Result<Event<T>, watcher::Error>> + Send + 'static,
+        F: Fn(&T) -> Object + Send + 'static,
+        D: Fn(&T) -> ObjectKey + Send + 'static,
+    {
         let store = self.shared.store.clone();
         // Keys of the objects in the current initial load. Rows are shown as
         // they arrive; objects the load did not include are removed at the end.
@@ -252,7 +279,10 @@ impl ClusterSession {
                         ok = true;
                     }
                     Ok(Event::Delete(o)) => {
-                        let key = convert(&o).key;
+                        let key = match &on_delete {
+                            Some(extract) => extract(&o),
+                            None => convert(&o).key,
+                        };
                         upserts.retain(|u: &Object| u.key != key);
                         removals.push(key);
                         ok = true;
@@ -389,9 +419,120 @@ where
 
 /// How often (every 250 ms) the Helm fetcher re-checks a row it updated.
 const HELM_ROW_ATTEMPTS: usize = 20;
+/// Cooldown before retrying a Helm Secret whose fetch failed transiently.
+const HELM_RETRY_TTL: Duration = Duration::from_secs(30);
+/// Maximum automatic retries for transient Helm Secret fetch errors.
+const MAX_HELM_RETRIES: u8 = 3;
+/// Upper bound on cached Helm chart metadata entries before pruning stale ones.
+const MAX_HELM_CACHE: usize = 2048;
+
+/// Looks up or updates the Helm chart cache for `key`, returning the cached
+/// chart metadata (if loaded) and whether the fetcher should request it now.
+pub(super) fn resolve_helm_chart(
+    cache: &mut HashMap<(String, String), HelmChartEntry>,
+    key: &(String, String),
+    superseded: bool,
+    now: Instant,
+) -> (Option<crate::helm::ChartMeta>, bool) {
+    if superseded {
+        // Superseded revisions are history: never fetch and evict stale entries.
+        cache.remove(key);
+        return (None, false);
+    }
+    match cache.get(key) {
+        Some(HelmChartEntry::Loaded(meta)) => (Some(meta.clone()), false),
+        Some(HelmChartEntry::Fetching(_) | HelmChartEntry::Unavailable) => (None, false),
+        Some(HelmChartEntry::Failed { retry_after, .. }) if now < *retry_after => (None, false),
+        Some(HelmChartEntry::Failed { attempts, .. }) => {
+            let next = *attempts;
+            cache.insert(key.clone(), HelmChartEntry::Fetching(next));
+            (None, true)
+        }
+        None => {
+            cache.insert(key.clone(), HelmChartEntry::Fetching(0));
+            (None, true)
+        }
+    }
+}
+
+/// Collects transiently failed Helm Secrets whose retry cooldown has elapsed
+/// and transitions them back to `Fetching`.
+pub(super) fn take_due_helm_retries(
+    cache: &mut HashMap<(String, String), HelmChartEntry>,
+    now: Instant,
+) -> Vec<(String, String)> {
+    let mut due = Vec::new();
+    for (k, v) in cache.iter_mut() {
+        if let HelmChartEntry::Failed {
+            retry_after,
+            attempts,
+        } = *v
+            && attempts < MAX_HELM_RETRIES
+            && now >= retry_after
+        {
+            *v = HelmChartEntry::Fetching(attempts);
+            due.push(k.clone());
+        }
+    }
+    due
+}
+
+/// Drops settled cache entries whose Helm release Secrets are no longer in
+/// `store` (skipped while the watch is still doing its initial sync, and never
+/// evicting `Fetching` entries or `keep`). Raises `next_prune_at` when many
+/// live releases exist so steady-state fetches stay O(1).
+pub(super) fn prune_helm_cache(
+    charts: &HelmCharts,
+    store: &Store,
+    cluster: &ClusterId,
+    keep: &(String, String),
+    next_prune_at: &AtomicUsize,
+    min_cap: usize,
+) {
+    if !store
+        .status(cluster, Kind::HelmChartRelease)
+        .is_some_and(|s| s.synced)
+    {
+        return;
+    }
+    let threshold = next_prune_at.load(Ordering::Relaxed);
+    let candidates: Vec<(String, String)> = {
+        let cache = charts.lock().unwrap();
+        if cache.len() <= threshold {
+            return;
+        }
+        cache
+            .iter()
+            .filter(|(k, v)| *k != keep && !matches!(v, HelmChartEntry::Fetching(_)))
+            .map(|(k, _)| k.clone())
+            .collect()
+    };
+    let stale: Vec<(String, String)> = candidates
+        .into_iter()
+        .filter(|(ns, name)| {
+            let key = ObjectKey::new(cluster.clone(), Kind::HelmChartRelease, Some(ns), name);
+            store.get(&key).is_none()
+        })
+        .collect();
+    let mut cache = charts.lock().unwrap();
+    for k in stale {
+        if let Some(entry) = cache.get(&k)
+            && !matches!(entry, HelmChartEntry::Fetching(_))
+        {
+            cache.remove(&k);
+        }
+    }
+    // If the cluster genuinely has more live releases than `min_cap`, double
+    // the threshold so subsequent fetches don't rescan the cache on every item.
+    next_prune_at.store(
+        cache.len().saturating_mul(2).max(min_cap),
+        Ordering::Relaxed,
+    );
+}
 
 /// Reads the release payload of Helm Secrets as they are requested, keeps only the
-/// chart metadata and re-publishes the row with it.
+/// chart metadata and re-publishes the row with it. Periodically retries
+/// transient failures even when no new watch event arrives for the Secret.
 pub(super) async fn fetch_helm_charts(
     client: Client,
     cluster: ClusterId,
@@ -399,38 +540,118 @@ pub(super) async fn fetch_helm_charts(
     store: Arc<Store>,
     rx: tokio::sync::mpsc::UnboundedReceiver<(String, String)>,
 ) {
-    let requests =
-        futures::stream::unfold(rx, |mut rx| async { rx.recv().await.map(|key| (key, rx)) });
+    let mut retry_tick = tokio::time::interval(HELM_RETRY_TTL);
+    retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    retry_tick.tick().await;
+    let retry_charts = charts.clone();
+    let next_prune_at = Arc::new(AtomicUsize::new(MAX_HELM_CACHE));
+    let requests = futures::stream::unfold(
+        (rx, retry_tick, VecDeque::<(String, String)>::new()),
+        move |(mut rx, mut tick, mut queued)| {
+            let retry_charts = retry_charts.clone();
+            async move {
+                loop {
+                    if let Some(key) = queued.pop_front() {
+                        return Some((key, (rx, tick, queued)));
+                    }
+                    tokio::select! {
+                        item = rx.recv() => return item.map(|key| (key, (rx, tick, queued))),
+                        _ = tick.tick() => {
+                            let due = take_due_helm_retries(
+                                &mut retry_charts.lock().unwrap(),
+                                Instant::now(),
+                            );
+                            queued.extend(due);
+                        }
+                    }
+                }
+            }
+        },
+    );
     requests
         .for_each_concurrent(4, |(ns, name)| {
             let client = client.clone();
             let cluster = cluster.clone();
             let charts = charts.clone();
             let store = store.clone();
+            let next_prune_at = next_prune_at.clone();
             async move {
                 let api: Api<Secret> = Api::namespaced(client, &ns);
                 let secret = match api.get(&name).await {
                     Ok(s) => s,
                     Err(e) => {
-                        // Usually RBAC (list allowed, get denied): the row stays
-                        // without a chart.
+                        let key = (ns.clone(), name.clone());
+                        let mut cache = charts.lock().unwrap();
+                        let prev_attempts = match cache.get(&key) {
+                            Some(
+                                HelmChartEntry::Fetching(a)
+                                | HelmChartEntry::Failed { attempts: a, .. },
+                            ) => *a,
+                            _ => 0,
+                        };
+                        match &e {
+                            // Deleted meanwhile: remove so a recreated Secret can be fetched.
+                            kube::Error::Api(s) if s.code == 404 => {
+                                cache.remove(&key);
+                            }
+                            // RBAC denial (list allowed, get denied): do not keep hammering.
+                            kube::Error::Api(s) if s.code == 403 => {
+                                cache.insert(key, HelmChartEntry::Unavailable);
+                            }
+                            // Transient network/server error: retry after a cooldown.
+                            _ => {
+                                cache.insert(
+                                    key,
+                                    HelmChartEntry::Failed {
+                                        retry_after: Instant::now() + HELM_RETRY_TTL,
+                                        attempts: prev_attempts.saturating_add(1),
+                                    },
+                                );
+                            }
+                        }
                         tracing::debug!(%cluster, %ns, %name, "helm release not readable: {e}");
                         return;
                     }
                 };
-                let chart = secret
+                // Offload base64 + up-to-64 MiB gzip decompression + JSON parse
+                // from the 2-thread Tokio runtime onto the blocking pool.
+                let raw = secret
                     .data
                     .as_ref()
                     .and_then(|d| d.get("release"))
-                    .and_then(|b| crate::helm::decode_release(&b.0));
-                let Some(chart) = chart else { return };
+                    .map(|b| b.0.clone());
+                let chart = match raw {
+                    Some(bytes) => {
+                        tokio::task::spawn_blocking(move || crate::helm::decode_release(&bytes))
+                            .await
+                            .ok()
+                            .flatten()
+                    }
+                    None => None,
+                };
+                let Some(chart) = chart else {
+                    charts
+                        .lock()
+                        .unwrap()
+                        .insert((ns, name), HelmChartEntry::Unavailable);
+                    return;
+                };
+                let cache_key = (ns.clone(), name.clone());
                 charts
                     .lock()
                     .unwrap()
-                    .insert((ns.clone(), name.clone()), Some(chart.clone()));
+                    .insert(cache_key.clone(), HelmChartEntry::Loaded(chart.clone()));
                 let key = ObjectKey::new(cluster.clone(), Kind::HelmChartRelease, Some(&ns), &name);
                 let row = crate::generic::helm_release(&cluster, &secret.metadata, Some(&chart));
                 publish_helm_row(&store, &key, row, Duration::from_millis(250)).await;
+                prune_helm_cache(
+                    &charts,
+                    &store,
+                    &cluster,
+                    &cache_key,
+                    &next_prune_at,
+                    MAX_HELM_CACHE,
+                );
             }
         })
         .await;
