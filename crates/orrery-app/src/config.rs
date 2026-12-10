@@ -1,9 +1,13 @@
 //! Orrery's configuration folder, where the few files it keeps live
 //! (saved forwards, the pane layout).
 
+use std::collections::VecDeque;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
 
 /// Orrery's configuration folder, or `None` without a home directory.
 /// `ORRERY_CONFIG_DIR` overrides it.
@@ -62,6 +66,108 @@ pub fn write_file(path: &Path, text: &str) -> std::io::Result<()> {
         return Err(e);
     }
     Ok(())
+}
+
+enum WriteCmd {
+    Write(PathBuf, String, &'static str),
+    Flush(mpsc::Sender<()>),
+}
+
+static WRITER: OnceLock<Option<mpsc::Sender<WriteCmd>>> = OnceLock::new();
+
+fn writer_tx() -> Option<&'static mpsc::Sender<WriteCmd>> {
+    WRITER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::channel::<WriteCmd>();
+            match std::thread::Builder::new()
+                .name("orrery-config-writer".into())
+                .spawn(move || drain_writes(rx))
+            {
+                Ok(_) => Some(tx),
+                Err(e) => {
+                    tracing::warn!(
+                        target: "orrery::config",
+                        "could not start config writer thread (falling back to sync writes): {e}"
+                    );
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+/// Queues an atomic config file write onto a single background writer thread so
+/// UI interactions never stall on disk I/O. Preserves write order per path and
+/// coalesces back-to-back updates to the same file. Falls back to synchronous
+/// write if the background writer cannot be reached.
+pub fn write_file_async(path: PathBuf, text: String, context: &'static str) {
+    if let Some(tx) = writer_tx() {
+        match tx.send(WriteCmd::Write(path, text, context)) {
+            Ok(()) => return,
+            Err(mpsc::SendError(WriteCmd::Write(path, text, context))) => {
+                tracing::warn!(
+                    target: "orrery::config",
+                    "config writer channel closed; saving {context} synchronously"
+                );
+                if let Err(e) = write_file(&path, &text) {
+                    tracing::warn!(target: "orrery::config", "could not save {context}: {e}");
+                }
+                return;
+            }
+            Err(_) => return,
+        }
+    }
+    if let Err(e) = write_file(&path, &text) {
+        tracing::warn!(target: "orrery::config", "could not save {context}: {e}");
+    }
+}
+
+/// Waits for all queued background config writes to reach disk (called on quit).
+pub fn flush() {
+    let Some(Some(tx)) = WRITER.get() else {
+        return;
+    };
+    let (ack_tx, ack_rx) = mpsc::channel();
+    if tx.send(WriteCmd::Flush(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(Duration::from_secs(2));
+    }
+}
+
+fn drain_writes(rx: mpsc::Receiver<WriteCmd>) {
+    let mut pending: VecDeque<(PathBuf, String, &'static str)> = VecDeque::new();
+    let mut flushes: Vec<mpsc::Sender<()>> = Vec::new();
+    let handle = |cmd: WriteCmd,
+                  pending: &mut VecDeque<(PathBuf, String, &'static str)>,
+                  flushes: &mut Vec<mpsc::Sender<()>>| match cmd {
+        WriteCmd::Write(p, t, c) => enqueue_coalesced(pending, (p, t, c)),
+        WriteCmd::Flush(ack) => flushes.push(ack),
+    };
+    while let Ok(first) = rx.recv() {
+        handle(first, &mut pending, &mut flushes);
+        while let Ok(more) = rx.try_recv() {
+            handle(more, &mut pending, &mut flushes);
+        }
+        while let Some((path, text, context)) = pending.pop_front() {
+            if let Err(e) = write_file(&path, &text) {
+                tracing::warn!(target: "orrery::config", "could not save {context}: {e}");
+            }
+        }
+        for ack in flushes.drain(..) {
+            let _ = ack.send(());
+        }
+    }
+}
+
+fn enqueue_coalesced(
+    pending: &mut VecDeque<(PathBuf, String, &'static str)>,
+    item: (PathBuf, String, &'static str),
+) {
+    if let Some(existing) = pending.iter_mut().find(|(p, _, _)| *p == item.0) {
+        existing.1 = item.1;
+        existing.2 = item.2;
+    } else {
+        pending.push_back(item);
+    }
 }
 
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
@@ -134,6 +240,48 @@ mod tests {
             .filter_map(Result::ok)
             .collect();
         assert_eq!(entries.len(), 1, "no temporary files left behind");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn coalesced_async_writes_preserve_latest_value_per_path() {
+        let mut q = VecDeque::new();
+        enqueue_coalesced(&mut q, (PathBuf::from("a.json"), "1".into(), "layout"));
+        enqueue_coalesced(&mut q, (PathBuf::from("b.json"), "x".into(), "settings"));
+        enqueue_coalesced(&mut q, (PathBuf::from("a.json"), "2".into(), "layout"));
+        assert_eq!(q.len(), 2);
+        assert_eq!(q[0].0, PathBuf::from("a.json"));
+        assert_eq!(q[0].1, "2");
+        assert_eq!(q[1].0, PathBuf::from("b.json"));
+        assert_eq!(q[1].1, "x");
+    }
+
+    #[test]
+    fn drain_writes_persists_coalesced_files_before_flush_acks() {
+        let dir =
+            std::env::temp_dir().join(format!("orrery-config-async-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = dir.join("layout.json");
+        let b = dir.join("settings.json");
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || drain_writes(rx));
+        tx.send(WriteCmd::Write(a.clone(), "{\"v\":1}".into(), "layout"))
+            .unwrap();
+        tx.send(WriteCmd::Write(
+            b.clone(),
+            "{\"t\":\"dark\"}".into(),
+            "settings",
+        ))
+        .unwrap();
+        tx.send(WriteCmd::Write(a.clone(), "{\"v\":2}".into(), "layout"))
+            .unwrap();
+        let (ack_tx, ack_rx) = mpsc::channel();
+        tx.send(WriteCmd::Flush(ack_tx)).unwrap();
+        ack_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        drop(tx);
+        worker.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "{\"v\":2}");
+        assert_eq!(std::fs::read_to_string(&b).unwrap(), "{\"t\":\"dark\"}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

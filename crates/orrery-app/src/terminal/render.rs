@@ -1,6 +1,8 @@
 //! GPUI layout, painting, and platform text-input (IME) handling for [`TerminalView`].
 
+use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Direction, Line, Point as GridPoint};
@@ -9,9 +11,17 @@ use alacritty_terminal::vte::ansi::CursorShape;
 use gpui_kit::*;
 
 use super::search::{MAX_COUNTED, RECOUNT_EVERY, Search, next_match, place_of};
-use super::snapshot::{CURSOR, snapshot, term_color, unicode_width};
+use super::snapshot::{CURSOR, Style, snapshot, term_color, unicode_width};
 use super::{FONT_SIZE, LINE_HEIGHT, TerminalView};
 use crate::theme::{MONO_FONT, TABLE, TEXT};
+
+/// Cache key for a shaped terminal line segment.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ShapeKey {
+    wide: bool,
+    text: String,
+    runs: Vec<(usize, Style)>,
+}
 
 impl TerminalView {
     /// Lays out what is on screen: shaped text and backgrounds in pixels.
@@ -72,11 +82,28 @@ impl TerminalView {
             })
             .collect();
         let base = mono_font();
-        let texts = shot
-            .texts
-            .into_iter()
-            .map(|t| {
-                let runs: Vec<TextRun> = t
+        let metrics = (self.cell, window.scale_factor().to_bits());
+        if self.shaped_metrics != metrics {
+            self.shaped_cache.clear();
+            self.shaped_metrics = metrics;
+        }
+        let mut prev_cache = std::mem::take(&mut self.shaped_cache);
+        let mut next_cache = HashMap::with_capacity(shot.texts.len());
+        let mut texts = Vec::with_capacity(shot.texts.len());
+        for t in shot.texts {
+            let origin = at(t.row, t.col);
+            let key = ShapeKey {
+                wide: t.wide,
+                text: t.text,
+                runs: t.runs,
+            };
+            let line = if let Some(line) = prev_cache.remove(&key) {
+                next_cache.insert(key, line.clone());
+                line
+            } else if let Some(line) = next_cache.get(&key) {
+                line.clone()
+            } else {
+                let runs: Vec<TextRun> = key
                     .runs
                     .iter()
                     .map(|(len, style)| TextRun {
@@ -107,16 +134,19 @@ impl TerminalView {
                         }),
                     })
                     .collect();
-                let width = cell.width * if t.wide { 2. } else { 1. };
-                let line = window.text_system().shape_line(
-                    t.text.into(),
+                let width = cell.width * if key.wide { 2. } else { 1. };
+                let shaped = Arc::new(window.text_system().shape_line(
+                    key.text.clone().into(),
                     px(FONT_SIZE),
                     &runs,
                     Some(width),
-                );
-                (at(t.row, t.col), line)
-            })
-            .collect();
+                ));
+                next_cache.insert(key, shaped.clone());
+                shaped
+            };
+            texts.push((origin, line));
+        }
+        self.shaped_cache = next_cache;
         let cursor = shot.cursor.map(|cur| {
             let origin = at(cur.row, cur.col);
             let w = cell.width * if cur.wide { 2. } else { 1. };
@@ -190,7 +220,7 @@ pub(super) fn size_of_cell(width: Pixels) -> Size<Pixels> {
 
 struct Frame {
     rects: Vec<(Bounds<Pixels>, Hsla)>,
-    texts: Vec<(Point<Pixels>, ShapedLine)>,
+    texts: Vec<(Point<Pixels>, Arc<ShapedLine>)>,
     cursor: Option<(Vec<Bounds<Pixels>>, Hsla)>,
     marked: Option<(Bounds<Pixels>, ShapedLine)>,
 }

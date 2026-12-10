@@ -81,6 +81,8 @@ pub struct DetailPage {
     /// Keyed by the cluster's served signature (discovery does not bump the
     /// store revision).
     causes: RefCell<Throttled<u64, Option<Arc<CausesData>>>>,
+    /// Cached sorted events for this object, keyed by the Event bucket fingerprint.
+    events_cache: Option<(u64, Vec<Arc<Object>>)>,
     rewatch: Rewatch,
     _subs: Vec<Subscription>,
     _fetch: Option<Task<()>>,
@@ -128,6 +130,7 @@ impl DetailPage {
             edit: None,
             _edit_task: None,
             causes: RefCell::new(Throttled::new(REBUILD_EVERY)),
+            events_cache: None,
             rewatch: Rewatch::default(),
             _subs: subs,
             _fetch: None,
@@ -191,8 +194,11 @@ impl DetailPage {
                 &[Kind::Pod, Kind::ReplicaSet, Kind::Job],
             );
         }
-        // The Compare tab needs to know whether other clusters have it.
-        if let Some(compare) = &self.compare {
+        // The Compare tab needs to know whether other clusters have it, only
+        // while it is the active tab.
+        if self.tab == Tab::Compare
+            && let Some(compare) = &self.compare
+        {
             compare.read(cx).touch(cx);
         }
         // A Kustomization shows the status of everything it applied.
@@ -225,10 +231,41 @@ impl DetailPage {
     }
 
     fn set_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        let prev = self.tab;
         self.tab = tab;
         self.state.read(cx).remember_tab(self.pane, &self.key, tab);
+        if prev != tab {
+            match prev {
+                Tab::Logs => {
+                    if let Some(logs) = &self.logs {
+                        logs.update(cx, |p, cx| p.set_active(false, cx));
+                    }
+                }
+                Tab::Graph => {
+                    if let Some(graph) = &self.graph {
+                        graph.update(cx, |p, cx| p.set_active(false, cx));
+                    }
+                }
+                Tab::Revisions => {
+                    if let Some(revisions) = &self.revisions {
+                        revisions.update(cx, |p, cx| p.set_active(false, cx));
+                    }
+                }
+                Tab::Compare => {
+                    if let Some(compare) = &self.compare {
+                        compare.update(cx, |p, cx| p.set_active(false, cx));
+                    }
+                }
+                _ => {}
+            }
+        }
         match tab {
-            Tab::Logs => self.ensure_logs(window, cx),
+            Tab::Logs => {
+                self.ensure_logs(window, cx);
+                if let Some(logs) = &self.logs {
+                    logs.update(cx, |p, cx| p.set_active(true, cx));
+                }
+            }
             Tab::Shell => {
                 if self.shell.is_none() {
                     let (key, state) = (self.key.clone(), self.state.clone());
@@ -240,6 +277,8 @@ impl DetailPage {
                     let (key, state) = (self.key.clone(), self.state.clone());
                     let pane = self.pane;
                     self.graph = Some(cx.new(|cx| GraphPanel::new(key, pane, state, cx)));
+                } else if let Some(graph) = &self.graph {
+                    graph.update(cx, |p, cx| p.set_active(true, cx));
                 }
                 self.touch(cx);
             }
@@ -247,12 +286,17 @@ impl DetailPage {
                 if self.revisions.is_none() {
                     let (key, state) = (self.key.clone(), self.state.clone());
                     self.revisions = Some(cx.new(|cx| RevisionsPanel::new(key, state, cx)));
+                } else if let Some(revisions) = &self.revisions {
+                    revisions.update(cx, |p, cx| p.set_active(true, cx));
                 }
             }
             Tab::Compare => {
                 if self.compare.is_none() {
                     let (key, state) = (self.key.clone(), self.state.clone());
                     self.compare = Some(cx.new(|cx| ComparePanel::new(key, state, cx)));
+                } else if let Some(compare) = &self.compare {
+                    compare.update(cx, |p, cx| p.set_active(true, cx));
+                    compare.read(cx).touch(cx);
                 }
             }
             Tab::Yaml if matches!(self.yaml, YamlState::Idle | YamlState::Failed(_)) => {
@@ -306,21 +350,28 @@ impl DetailPage {
         self.state.read(cx).store.get(&self.key)
     }
 
-    fn events(&self, cx: &App) -> Vec<Arc<Object>> {
-        let store = self.state.read(cx).store.clone();
+    fn cached_events(&mut self, cx: &App) -> Vec<Arc<Object>> {
+        let store = &self.state.read(cx).store;
+        let cluster = std::slice::from_ref(&self.key.cluster);
+        let fp = store.fingerprint(cluster, Kind::Event, false);
+        if let Some((cached_fp, evs)) = &self.events_cache
+            && *cached_fp == fp
+        {
+            return evs.clone();
+        }
         let kind_name = self.key.kind.kind_name();
-        let mut evs: Vec<Arc<Object>> = store
-            .list(std::slice::from_ref(&self.key.cluster), Kind::Event)
-            .into_iter()
-            .filter(|o| {
-                o.event().is_some_and(|e| {
-                    e.involved_name == *self.key.name
-                        && e.involved_kind == kind_name
-                        && e.involved_namespace.as_deref() == self.key.namespace.as_deref()
-                })
-            })
-            .collect();
+        let mut evs = Vec::new();
+        store.for_each(cluster, Kind::Event, |o| {
+            if o.event().is_some_and(|e| {
+                e.involved_name == *self.key.name
+                    && e.involved_kind == kind_name
+                    && e.involved_namespace.as_deref() == self.key.namespace.as_deref()
+            }) {
+                evs.push(o.clone());
+            }
+        });
         evs.sort_by_key(|o| std::cmp::Reverse(o.event().and_then(|e| e.last_seen).unwrap_or(0)));
+        self.events_cache = Some((fp, evs.clone()));
         evs
     }
 
@@ -340,8 +391,8 @@ impl DetailPage {
 }
 
 impl DetailPage {
-    fn events_csv(&self, cx: &App) -> (String, usize) {
-        let events = self.events(cx);
+    fn events_csv(&mut self, cx: &App) -> (String, usize) {
+        let events = self.cached_events(cx);
         let rows: Vec<Vec<String>> = events
             .iter()
             .filter_map(|e| e.event())
@@ -365,9 +416,8 @@ impl DetailPage {
         (csv, count)
     }
 
-    fn render_events_tab(&self, cx: &mut Context<Self>) -> Div {
+    fn render_events_tab(&self, events: &[Arc<Object>], cx: &mut Context<Self>) -> Div {
         let now = now_unix();
-        let events = self.events(cx);
         let toolbar = h_flex()
             .gap(px(8.))
             .child(div().flex_1())
@@ -427,7 +477,7 @@ impl DetailPage {
                 "Kubernetes keeps events for about an hour.",
             ));
         }
-        for e in &events {
+        for e in events {
             let Some(ev) = e.event() else { continue };
             rows = rows.child(
                 h_flex()
@@ -591,8 +641,8 @@ impl Render for DetailPage {
         let scale = window.scale_factor();
         let object = self.object(cx);
         let is_pod = self.key.kind == Kind::Pod;
-        let event_count = self
-            .events(cx)
+        let events = self.cached_events(cx);
+        let event_count = events
             .iter()
             .filter(|e| e.event().is_some_and(|ev| ev.warning))
             .count();
@@ -661,6 +711,7 @@ impl Render for DetailPage {
                 .overflow_y_scroll()
                 .child(div().max_w(px(760.)).child(self.render_summary_cards(
                     object.as_ref(),
+                    &events,
                     false,
                     cx,
                 )))
@@ -678,7 +729,7 @@ impl Render for DetailPage {
                             .w(px(340.))
                             .flex_none()
                             .overflow_y_scroll()
-                            .child(self.render_summary_cards(object.as_ref(), true, cx)),
+                            .child(self.render_summary_cards(object.as_ref(), &events, true, cx)),
                     )
                 })
                 .child(
@@ -706,7 +757,7 @@ impl Render for DetailPage {
                 .children(self.compare.clone())
                 .into_any_element(),
             Tab::Yaml => self.render_yaml_tab(cx),
-            Tab::Events => self.render_events_tab(cx).into_any_element(),
+            Tab::Events => self.render_events_tab(&events, cx).into_any_element(),
         };
 
         let cluster = self.key.cluster.clone();

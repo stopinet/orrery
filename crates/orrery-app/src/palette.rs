@@ -6,6 +6,8 @@
 //! action ("restart web", "reconcile apps") lists the objects it can be made on.
 //! Each still asks in the same dialog as its button.
 
+use std::time::{Duration, Instant};
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -113,16 +115,58 @@ pub enum PaletteEvent {
 
 impl EventEmitter<PaletteEvent> for Palette {}
 
+/// Minimum interval between store-only palette re-searches while the query and
+/// scope stay the same, preventing busy-cluster StoreTicks from starving or
+/// piling up background search jobs.
+const STORE_RESEARCH_EVERY: Duration = Duration::from_millis(250);
+
+/// Query and scope (without store revision) for coalescing in-flight searches.
+#[derive(Clone, PartialEq, Eq)]
+struct SearchScopeKey {
+    query: String,
+    clusters: Vec<ClusterId>,
+    kinds: Vec<Kind>,
+}
+
+/// Inputs that uniquely determine a palette store search result.
+#[derive(Clone, PartialEq, Eq)]
+struct SearchKey {
+    scope: SearchScopeKey,
+    store_rev: u64,
+}
+
+struct SearchScope {
+    store: std::sync::Arc<orrery_core::Store>,
+    searchable: Vec<ClusterId>,
+    parsed_action: Option<(Action, String)>,
+    kinds: Vec<Kind>,
+}
+
+struct SearchCache {
+    key: SearchKey,
+    resources: Vec<SearchHit>,
+    action_hits: Option<(Action, Vec<SearchHit>)>,
+}
+
 pub struct Palette {
     state: Entity<AppState>,
     input: Entity<InputState>,
     entries: Vec<Entry>,
     selected: usize,
+    /// Reset selection to 0 when the next entry rebuild reflects a new query.
+    reset_selection: bool,
     query: String,
     searched: usize,
     total_clusters: usize,
     unavailable: Vec<(ClusterId, String, SessionState)>,
     scroll: ScrollHandle,
+    search_cache: Option<SearchCache>,
+    /// Query/scope currently running on a background thread, if any.
+    in_flight: Option<SearchScopeKey>,
+    last_search_at: Option<Instant>,
+    search_gen: u64,
+    _search: Option<Task<()>>,
+    _search_wake: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
@@ -140,8 +184,7 @@ impl Palette {
                     InputEvent::Change => {
                         // A new query starts at its best match.
                         this.query = s.read(cx).value().to_string();
-                        this.entries.clear();
-                        this.selected = 0;
+                        this.reset_selection = true;
                         this.refresh(cx);
                     }
                     // Ctrl+Enter (⌘↵): beside, in the other pane.
@@ -163,11 +206,18 @@ impl Palette {
             input,
             entries: Vec::new(),
             selected: 0,
+            reset_selection: false,
             query: String::new(),
             searched: 0,
             total_clusters: 0,
             unavailable: Vec::new(),
             scroll: ScrollHandle::new(),
+            search_cache: None,
+            in_flight: None,
+            last_search_at: None,
+            search_gen: 0,
+            _search: None,
+            _search_wake: None,
             _subs: subs,
         };
         this.touch(cx);
@@ -314,16 +364,9 @@ impl Palette {
         out
     }
 
-    /// "restart web": the objects of the searchable clusters `action` can be
-    /// made on, best match first. Their kinds are watched where served (the
-    /// Flux kinds are not among the palette's usual ones).
-    fn action_targets(
-        &self,
-        action: Action,
-        rest: &str,
-        searchable: &[ClusterId],
-        cx: &App,
-    ) -> Vec<CommandItem> {
+    /// Ensures the kinds needed for an action query ("restart web") are watched
+    /// where served.
+    fn watch_action_kinds(&self, action: Action, searchable: &[ClusterId], cx: &App) {
         let s = self.state.read(cx);
         for id in searchable {
             let kinds: Vec<Kind> = action
@@ -334,26 +377,10 @@ impl Palette {
                 .collect();
             s.manager.watch(std::slice::from_ref(id), &kinds);
         }
-        if rest.is_empty() {
-            return Vec::new();
-        }
-        let mut items: Vec<CommandItem> =
-            search_store(&s.store, searchable, action.kinds(), rest, 40)
-                .into_iter()
-                .filter(|hit| actions::available(&hit.object).contains(&action))
-                .map(|hit| CommandItem::action(&self.state, &hit.object, action, cx))
-                .collect();
-        // Those that can be made now first, each group best match first.
-        items.sort_by_key(|item| item.why_not.is_some());
-        items.truncate(8);
-        items
     }
 
-    /// Rebuilds the entries (on each keystroke, store tick and cluster
-    /// change). The highlighted entry stays highlighted where it still is,
-    /// even when the groups swap places, so Enter opens what is shown.
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        let highlighted = self.entries.get(self.selected).map(Entry::opens);
+    /// Computes searchable clusters and kinds for the current query.
+    fn search_scope(&mut self, cx: &App) -> SearchScope {
         let (store, all, unavailable) = {
             let s = self.state.read(cx);
             let all: Vec<ClusterId> = s.clusters.iter().map(|c| c.id.clone()).collect();
@@ -380,12 +407,12 @@ impl Palette {
         self.total_clusters = all.len();
         self.unavailable = unavailable;
 
-        let mut resources = Vec::new();
-        let mut targets = Vec::new();
-        if let Some((action, rest)) = actions::parse_command(&self.query) {
-            targets = self.action_targets(action, rest, &searchable, cx);
+        let parsed_action =
+            actions::parse_command(&self.query).map(|(action, rest)| (action, rest.to_string()));
+        if let Some((action, _)) = &parsed_action {
+            self.watch_action_kinds(*action, &searchable, cx);
         }
-        if searches_resources(&self.query) {
+        let kinds = if searches_resources(&self.query) {
             // The watched kinds, plus whatever tables have already loaded
             // (roles, custom resources, ...); no extra watches are started.
             let mut kinds: Vec<Kind> = Kind::SEARCHABLE.to_vec();
@@ -394,8 +421,181 @@ impl Palette {
                     kinds.push(k);
                 }
             }
-            resources = search_store(&store, &searchable, &kinds, &self.query, 40);
+            kinds
+        } else {
+            Vec::new()
+        };
+        SearchScope {
+            store,
+            searchable,
+            parsed_action,
+            kinds,
         }
+    }
+
+    /// Schedules a background fuzzy search when the query or store changed, and
+    /// rebuilds the visible entries once ready (empty queries update at once).
+    /// Query/scope changes supersede any running search immediately; store-only
+    /// updates never cancel an in-flight search for the same query and are
+    /// rate-limited to [`STORE_RESEARCH_EVERY`].
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let SearchScope {
+            store,
+            searchable,
+            parsed_action,
+            kinds,
+        } = self.search_scope(cx);
+        let need_action = parsed_action.as_ref().is_some_and(|(_, r)| !r.is_empty());
+        let need_resources = !kinds.is_empty();
+        if !need_action && !need_resources {
+            self._search = None;
+            self._search_wake = None;
+            self.in_flight = None;
+            self.search_cache = None;
+            self.rebuild_entries(cx);
+            return;
+        }
+        let scope_key = SearchScopeKey {
+            query: self.query.clone(),
+            clusters: searchable.clone(),
+            kinds: kinds.clone(),
+        };
+        let key = SearchKey {
+            scope: scope_key.clone(),
+            store_rev: store.revision(),
+        };
+        if self.search_cache.as_ref().is_some_and(|c| c.key == key) {
+            // Exact match (query, scope, kinds, and store revision): keep
+            // cached resource hits and refresh commands / RBAC state.
+            self._search = None;
+            self._search_wake = None;
+            self.in_flight = None;
+            self.rebuild_entries(cx);
+            return;
+        }
+        if self.in_flight.as_ref() == Some(&scope_key) {
+            // A search for this exact query and scope is already running: do
+            // not cancel it on StoreTick or AppState noise.
+            return;
+        }
+        let same_scope_cached = self
+            .search_cache
+            .as_ref()
+            .is_some_and(|c| c.key.scope == scope_key);
+        if same_scope_cached
+            && let Some(last) = self.last_search_at
+            && let Some(wait) = STORE_RESEARCH_EVERY.checked_sub(last.elapsed())
+            && !wait.is_zero()
+        {
+            self.schedule_wake(wait, cx);
+            // Still update command availability (e.g. RBAC answers).
+            self.rebuild_entries(cx);
+            return;
+        }
+        self._search_wake = None;
+        self.search_gen += 1;
+        let generation = self.search_gen;
+        self.in_flight = Some(scope_key);
+        self.last_search_at = Some(Instant::now());
+        let query = self.query.clone();
+        let store_check = store.clone();
+        let started_rev = key.store_rev;
+        self._search = Some(cx.spawn(async move |this, cx| {
+            let cache = cx
+                .background_executor()
+                .spawn(async move {
+                    run_store_search(&store, &searchable, parsed_action, &kinds, &query, key)
+                })
+                .await;
+            let _ = this.update(cx, |p, cx| {
+                if p.search_gen != generation {
+                    return;
+                }
+                p.in_flight = None;
+                p.search_cache = Some(cache);
+                p._search = None;
+                p.rebuild_entries(cx);
+                // If the store advanced while this search ran, schedule one
+                // coalesced follow-up refresh.
+                if store_check.revision() != started_rev {
+                    let wait = p
+                        .last_search_at
+                        .map(|t| STORE_RESEARCH_EVERY.saturating_sub(t.elapsed()))
+                        .unwrap_or(STORE_RESEARCH_EVERY);
+                    p.schedule_wake(wait.max(Duration::from_millis(16)), cx);
+                }
+            });
+        }));
+    }
+
+    fn schedule_wake(&mut self, wait: Duration, cx: &mut Context<Self>) {
+        if self._search_wake.is_some() {
+            return;
+        }
+        self._search_wake = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |p, cx| {
+                p._search_wake = None;
+                p.refresh(cx);
+            });
+        }));
+    }
+
+    /// Completes an in-flight background search synchronously so pressing Enter
+    /// immediately after typing always opens the match for the current query.
+    fn flush_pending_search(&mut self, cx: &mut Context<Self>) {
+        if self.in_flight.is_none() {
+            return;
+        }
+        self._search = None;
+        self._search_wake = None;
+        self.in_flight = None;
+        self.search_gen += 1;
+        let SearchScope {
+            store,
+            searchable,
+            parsed_action,
+            kinds,
+        } = self.search_scope(cx);
+        let key = SearchKey {
+            scope: SearchScopeKey {
+                query: self.query.clone(),
+                clusters: searchable.clone(),
+                kinds: kinds.clone(),
+            },
+            store_rev: store.revision(),
+        };
+        let cache = run_store_search(&store, &searchable, parsed_action, &kinds, &self.query, key);
+        self.search_cache = Some(cache);
+        self.rebuild_entries(cx);
+    }
+
+    /// Merges the cached store hits with the current commands and updates the
+    /// highlighted entry.
+    fn rebuild_entries(&mut self, cx: &mut Context<Self>) {
+        let highlighted = if self.reset_selection {
+            self.reset_selection = false;
+            self.selected = 0;
+            None
+        } else {
+            self.entries.get(self.selected).map(Entry::opens)
+        };
+        let (resources, targets) = match &self.search_cache {
+            Some(cache) => {
+                let mut targets: Vec<CommandItem> = match &cache.action_hits {
+                    Some((action, hits)) => hits
+                        .iter()
+                        .map(|hit| CommandItem::action(&self.state, &hit.object, *action, cx))
+                        .collect(),
+                    None => Vec::new(),
+                };
+                // Those that can be made now first, each group best match first.
+                targets.sort_by_key(|item| item.why_not.is_some());
+                targets.truncate(8);
+                (cache.resources.clone(), targets)
+            }
+            None => (Vec::new(), Vec::new()),
+        };
         let commands = self.commands(cx);
         let limit = if self.query.trim().is_empty() { 8 } else { 6 };
         // An action's matches first; the open object may be among them too.
@@ -452,6 +652,7 @@ impl Palette {
     }
 
     fn confirm(&mut self, beside: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.flush_pending_search(cx);
         self.open(self.selected, beside, window, cx);
     }
 
@@ -623,6 +824,37 @@ impl Palette {
             )
             .child(kbd(item.hint))
             .into_any_element()
+    }
+}
+
+/// Runs the store fuzzy searches off the UI thread.
+fn run_store_search(
+    store: &orrery_core::Store,
+    searchable: &[ClusterId],
+    parsed_action: Option<(Action, String)>,
+    kinds: &[Kind],
+    query: &str,
+    key: SearchKey,
+) -> SearchCache {
+    let action_hits = parsed_action.and_then(|(action, rest)| {
+        if rest.is_empty() {
+            return None;
+        }
+        let hits = search_store(store, searchable, action.kinds(), &rest, 40)
+            .into_iter()
+            .filter(|hit| actions::available(&hit.object).contains(&action))
+            .collect();
+        Some((action, hits))
+    });
+    let resources = if kinds.is_empty() {
+        Vec::new()
+    } else {
+        search_store(store, searchable, kinds, query, 40)
+    };
+    SearchCache {
+        key,
+        resources,
+        action_hits,
     }
 }
 

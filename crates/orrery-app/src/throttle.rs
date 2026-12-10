@@ -122,6 +122,18 @@ where
         self.generation
     }
 
+    /// Cancels any in-flight background rebuild or pending wake timer while
+    /// keeping the last finished value cached (used when a panel is hidden).
+    pub fn cancel(&mut self) {
+        if self.running.take().is_some() {
+            // Allow the next `get` when visible again to start fresh for the
+            // latest store revision instead of assuming the cancelled build ran.
+            self.started = None;
+        }
+        self._task = None;
+        self._wake = None;
+    }
+
     /// A build finished: kept if it is the last one started (an older one
     /// would replace newer state); `None` when it failed.
     fn finish(&mut self, generation: u64, key: K, value: Option<V>) {
@@ -218,5 +230,22 @@ mod tests {
         // Not again for the same state, but on the next store change.
         assert!(!t.due(&0, 1, now + Duration::from_secs(5)));
         assert!(t.due(&0, 2, now + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn cancel_preserves_done_value_and_re_enables_interrupted_build() {
+        let mut t: Throttled<u32, &str> = Throttled::new(Duration::from_secs(1));
+        let now = Instant::now();
+        let g1 = t.start(&0, 1, now);
+        t.finish(g1, 0, Some("first"));
+        // Start a second build and cancel it before it finishes.
+        let g2 = t.start(&0, 2, now + Duration::from_secs(2));
+        t.cancel();
+        assert_eq!(t.value(), Some((0, "first")));
+        // Late finish from the cancelled build is ignored.
+        t.finish(g2, 0, Some("stale"));
+        assert_eq!(t.value(), Some((0, "first")));
+        // Next check is immediately due since the build was cancelled.
+        assert!(t.due(&0, 2, now + Duration::from_secs(2)));
     }
 }

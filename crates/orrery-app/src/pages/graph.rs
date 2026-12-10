@@ -113,6 +113,8 @@ pub struct GraphPanel {
     hovered: Option<(usize, String)>,
     /// The window's scale factor at the last render, for sizing icons.
     scale: f32,
+    /// Whether the Graph tab is currently visible.
+    active: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -141,7 +143,13 @@ impl GraphPanel {
 
     pub fn new(key: ObjectKey, pane: u64, state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let tick = state.read(cx).tick.clone();
-        let subs = vec![cx.observe(&tick, |_, _: Entity<StoreTick>, cx| cx.notify())];
+        let subs = vec![
+            cx.observe(&tick, |this: &mut Self, _: Entity<StoreTick>, cx| {
+                if this.active {
+                    cx.notify();
+                }
+            }),
+        ];
         let view = state
             .read(cx)
             .detail_memory(pane, &key)
@@ -155,11 +163,24 @@ impl GraphPanel {
             drag: None,
             dragged: false,
             scale: 1.,
+            active: true,
             viewport: Rc::new(Cell::new(None)),
             graph: Throttled::new(REBUILD_EVERY),
             reveal: None,
             hovered: None,
             _subs: subs,
+        }
+    }
+
+    pub fn set_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.active == active {
+            return;
+        }
+        self.active = active;
+        if active {
+            cx.notify();
+        } else {
+            self.graph.cancel();
         }
     }
 
@@ -499,6 +520,41 @@ struct Edge {
     lit: Option<bool>,
 }
 
+/// Extra screen-pixel margin around the viewport kept when culling nodes/edges
+/// so elements entering view render smoothly without edge clipping.
+const CULL_MARGIN: f32 = 100.;
+
+/// Visible region in zoom-1 graph coordinates `(min_x, min_y, max_x, max_y)`.
+fn visible_graph_rect(
+    view_size: (f32, f32),
+    pan: (f32, f32),
+    zoom: f32,
+    margin: f32,
+) -> (f32, f32, f32, f32) {
+    let z = zoom.max(MIN_ZOOM);
+    (
+        (-margin - pan.0) / z,
+        (-margin - pan.1) / z,
+        (view_size.0 + margin - pan.0) / z,
+        (view_size.1 + margin - pan.1) / z,
+    )
+}
+
+fn node_visible(pos: (f32, f32), rect: (f32, f32, f32, f32)) -> bool {
+    let (x, y) = pos;
+    let (min_x, min_y, max_x, max_y) = rect;
+    x + NODE_W >= min_x && x <= max_x && y + NODE_H >= min_y && y <= max_y
+}
+
+fn edge_visible(from: Point<f32>, to: Point<f32>, rect: (f32, f32, f32, f32)) -> bool {
+    let (min_x, min_y, max_x, max_y) = rect;
+    let ex0 = from.x.min(to.x);
+    let ex1 = from.x.max(to.x);
+    let ey0 = from.y.min(to.y);
+    let ey1 = from.y.max(to.y);
+    ex1 >= min_x && ex0 <= max_x && ey1 >= min_y && ey0 <= max_y
+}
+
 /// Top-left corner of a node at zoom 1.
 fn position(n: &Node) -> (f32, f32) {
     (n.depth as f32 * (NODE_W + GAP_X), n.row * (NODE_H + GAP_Y))
@@ -662,12 +718,24 @@ impl Render for GraphPanel {
         let z = self.view.zoom;
         let pan = self.view.pan;
 
+        let visible = self.viewport.get().map(|v| {
+            visible_graph_rect(
+                (f32::from(v.size.width), f32::from(v.size.height)),
+                (f32::from(pan.x), f32::from(pan.y)),
+                z,
+                CULL_MARGIN,
+            )
+        });
+
         // The copies of the object under the pointer, when it has several. A
         // rebuild can move the node or take its copies away (and with them
-        // its hover listener): then the highlight ends.
+        // its hover listener), or culling can hide it off-screen: then the
+        // highlight ends.
         let copied = g.copied();
         if let Some((i, id)) = &self.hovered
-            && !(g.nodes.get(*i).is_some_and(|n| n.id == *id) && copied[*i])
+            && !(g.nodes.get(*i).is_some_and(|n| {
+                n.id == *id && visible.is_none_or(|rect| node_visible(position(n), rect))
+            }) && copied[*i])
         {
             self.hovered = None;
         }
@@ -683,7 +751,8 @@ impl Render for GraphPanel {
         let lit_state = |i: usize| (!lit.is_empty()).then(|| lit.contains(&i));
 
         // Edges: parent's right edge to child's left edge, problem paths in red;
-        // while copies are highlighted, the lines to them stand out.
+        // while copies are highlighted, the lines to them stand out. Off-screen
+        // edges are culled once the viewport is known.
         let edges: Vec<Edge> = g
             .nodes
             .iter()
@@ -692,9 +761,16 @@ impl Render for GraphPanel {
                 let p = &g.nodes[n.parent?];
                 let (px_, py) = position(p);
                 let (cx_, cy) = position(n);
+                let from = point(px_ + NODE_W, py + NODE_H / 2.);
+                let to = point(cx_, cy + NODE_H / 2.);
+                if let Some(rect) = visible
+                    && !edge_visible(from, to, rect)
+                {
+                    return None;
+                }
                 Some(Edge {
-                    from: point(px_ + NODE_W, py + NODE_H / 2.),
-                    to: point(cx_, cy + NODE_H / 2.),
+                    from,
+                    to,
                     bad: n.problem_below,
                     selected: n.selected,
                     lit: lit_state(i),
@@ -722,11 +798,10 @@ impl Render for GraphPanel {
                         let _ = tracker.update(cx, |this, _| this.drag = None);
                     }
                 });
-                let first = viewport.get().is_none();
-                viewport.set(Some(bounds));
-                if first {
-                    // Fit once the size is known: render the panel again (a
-                    // window refresh alone does not).
+                let prev = viewport.replace(Some(bounds));
+                if prev.is_none_or(|p| p.size != bounds.size) {
+                    // Fit once the size is known, and re-cull nodes/edges when
+                    // the window or split pane changes size.
                     cx.defer(move |cx| {
                         let _ = panel.update(cx, |_, cx| cx.notify());
                     });
@@ -786,6 +861,7 @@ impl Render for GraphPanel {
             .nodes
             .iter()
             .enumerate()
+            .filter(|(_, n)| visible.is_none_or(|rect| node_visible(position(n), rect)))
             .map(|(i, n)| {
                 // The root keeps its short name whatever sits left of it
                 // (a static pod's owner is its node).
@@ -951,7 +1027,10 @@ fn node_icon(n: &Node) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{BOTTOM_CLEAR, GraphView, PAD, TOP_CLEAR, reveal};
+    use super::{
+        BOTTOM_CLEAR, GraphView, PAD, TOP_CLEAR, edge_visible, node_visible, reveal,
+        visible_graph_rect,
+    };
     use gpui_kit::gpui::{point, px};
 
     const VIEW: (f32, f32) = (800., 600.);
@@ -1008,5 +1087,25 @@ mod tests {
         // Never zooms in, even when the area is small.
         let (_, z) = reveal(VIEW, (0., 0.), 0.5, (2000., 0., 100., 100.)).unwrap();
         assert_eq!(z, 0.5);
+    }
+
+    #[test]
+    fn viewport_culling_keeps_overlapping_nodes_and_edges() {
+        let rect = visible_graph_rect((800., 600.), (0., 0.), 1.0, 50.);
+        assert!(node_visible((10., 10.), rect));
+        assert!(
+            node_visible((-250., 10.), rect),
+            "partially inside left margin"
+        );
+        assert!(!node_visible((-400., 10.), rect), "fully left of viewport");
+        assert!(!node_visible((900., 10.), rect), "fully right of viewport");
+        // An edge spanning across the viewport is still visible even though both
+        // endpoints lie outside it.
+        assert!(edge_visible(point(-200., 100.), point(1000., 200.), rect));
+        assert!(!edge_visible(
+            point(-200., -200.),
+            point(1000., -100.),
+            rect
+        ));
     }
 }

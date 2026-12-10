@@ -248,9 +248,7 @@ fn persist(cx: &App) {
 }
 
 fn save(path: &Path, text: &str) {
-    if let Err(e) = crate::config::write_file(path, text) {
-        tracing::warn!(target: "orrery::settings", "could not save settings: {e}");
-    }
+    crate::config::write_file_async(path.to_path_buf(), text.to_string(), "settings");
 }
 
 pub fn serialize(settings: &Settings) -> String {

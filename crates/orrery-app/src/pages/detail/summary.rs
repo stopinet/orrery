@@ -453,11 +453,11 @@ impl DetailPage {
     pub(super) fn render_summary_cards(
         &self,
         o: Option<&Arc<Object>>,
+        events: &[Arc<Object>],
         compact: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let now = now_unix();
-        let events = self.events(cx);
         let mut col = v_flex().gap(px(14.));
         let Some(o) = o else {
             return col.child(card().child(div().text_color(c(MUTED)).child(
@@ -724,6 +724,6 @@ impl DetailPage {
                 }
             }
         }
-        col.child(self.render_events_card(&events, if compact { 3 } else { 8 }, now))
+        col.child(self.render_events_card(events, if compact { 3 } else { 8 }, now))
     }
 }

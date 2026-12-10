@@ -1,5 +1,7 @@
 //! Pixel-independent terminal screen snapshot and ANSI colour resolution.
 
+use std::hash::{Hash, Hasher};
+
 use alacritty_terminal::event::EventListener;
 use alacritty_terminal::term::Term;
 use alacritty_terminal::term::cell::Flags;
@@ -38,6 +40,25 @@ pub(super) struct Style {
     pub(super) strike: bool,
 }
 
+fn norm_f32_bits(v: f32) -> u32 {
+    if v == 0.0 { 0 } else { v.to_bits() }
+}
+
+impl Eq for Style {}
+
+impl Hash for Style {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        norm_f32_bits(self.fg.h).hash(state);
+        norm_f32_bits(self.fg.s).hash(state);
+        norm_f32_bits(self.fg.l).hash(state);
+        norm_f32_bits(self.fg.a).hash(state);
+        self.bold.hash(state);
+        self.italic.hash(state);
+        self.underline.hash(state);
+        self.strike.hash(state);
+    }
+}
+
 /// A background differing from the terminal's, `cols` cells wide.
 #[derive(Debug, PartialEq)]
 pub(super) struct Rect {
@@ -53,6 +74,8 @@ pub(super) struct Text {
     pub(super) row: usize,
     pub(super) col: usize,
     pub(super) wide: bool,
+    /// Number of terminal cells covered by `text` (tracked in O(1)).
+    pub(super) cell_count: usize,
     pub(super) text: String,
     /// Byte lengths and styles, covering `text`.
     pub(super) runs: Vec<(usize, Style)>,
@@ -180,26 +203,38 @@ pub(super) fn snapshot<T: EventListener>(
         if (ch == ' ' || ch == '\0') && !style.underline && !style.strike {
             continue;
         }
-        let mut text = String::new();
-        text.push(if ch == '\0' { ' ' } else { ch });
-        if let Some(extra) = cell.zerowidth() {
-            text.extend(extra);
-        }
+        let base_ch = if ch == '\0' { ' ' } else { ch };
+        let extra = cell.zerowidth();
         match shot.texts.last_mut() {
             Some(t) if !wide && !t.wide && t.row == row && t.col + t.cells() == col => {
-                t.text.push_str(&text);
+                let before = t.text.len();
+                t.text.push(base_ch);
+                if let Some(extra) = extra {
+                    t.text.extend(extra);
+                }
+                let added = t.text.len() - before;
+                t.cell_count += 1;
                 match t.runs.last_mut() {
-                    Some((len, s)) if *s == style => *len += text.len(),
-                    _ => t.runs.push((text.len(), style)),
+                    Some((len, s)) if *s == style => *len += added,
+                    _ => t.runs.push((added, style)),
                 }
             }
-            _ => shot.texts.push(Text {
-                row,
-                col,
-                wide,
-                runs: vec![(text.len(), style)],
-                text,
-            }),
+            _ => {
+                let mut text = String::with_capacity(base_ch.len_utf8());
+                text.push(base_ch);
+                if let Some(extra) = extra {
+                    text.extend(extra);
+                }
+                let len = text.len();
+                shot.texts.push(Text {
+                    row,
+                    col,
+                    wide,
+                    cell_count: cols,
+                    runs: vec![(len, style)],
+                    text,
+                });
+            }
         }
     }
     shot
@@ -208,8 +243,7 @@ pub(super) fn snapshot<T: EventListener>(
 impl Text {
     /// Cells covered (zero-width marks share their base's cell).
     pub(super) fn cells(&self) -> usize {
-        let base = self.text.chars().filter(|c| unicode_width(*c) > 0).count();
-        if self.wide { 2 * base } else { base }
+        self.cell_count
     }
 }
 

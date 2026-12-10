@@ -118,6 +118,7 @@ fn main() {
                     let rx = manager.shutdown();
                     async move {
                         let _ = rx.await;
+                        config::flush();
                     }
                 })
                 .detach();

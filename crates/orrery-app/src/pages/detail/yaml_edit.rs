@@ -174,15 +174,26 @@ impl DetailPage {
             .read(cx)
             .manager
             .update_object(&self.key, prepared.body.clone(), true);
+        let theme = DiffView::theme(cx);
         self._edit_task = Some(cx.spawn_in(window, async move |this, cx| {
             let checked = rx.await.unwrap_or_else(|_| Err("request cancelled".into()));
+            let highlighted = match checked {
+                Ok(()) => {
+                    let diff = prepared.diff;
+                    let view = cx
+                        .background_executor()
+                        .spawn(async move { DiffView::with_theme(diff, &theme) })
+                        .await;
+                    Ok(view)
+                }
+                Err(why) => Err(why),
+            };
             let _ = this.update(cx, |p, cx| {
-                let view = DiffView::new(prepared.diff, cx);
                 if let Some(e) = &mut p.edit
                     && matches!(e.stage, Stage::Checking)
                 {
-                    match checked {
-                        Ok(()) => {
+                    match highlighted {
+                        Ok(view) => {
                             e.stage = Stage::Review(Reviewed {
                                 body: prepared.body,
                                 view,
