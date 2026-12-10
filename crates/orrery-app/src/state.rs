@@ -15,7 +15,7 @@ use orrery_core::object::ObjectData;
 use orrery_core::{ClusterId, ClusterInfo, Kind, ObjectKey, Store};
 use orrery_kube::ClusterManager;
 
-use crate::layout::{Layout, SavedPane};
+use crate::layout::{Layout, SavedPane, SavedWindow};
 use crate::nav::{History, Page, Panes};
 use crate::pages::detail::Tab;
 use crate::pages::graph::GraphView;
@@ -23,6 +23,27 @@ use crate::pages::graph::GraphView;
 /// Objects whose detail view state is remembered (the oldest half is dropped
 /// beyond this).
 const MEMORY_LIMIT: usize = 200;
+
+/// How a resource table was left, restored when navigating back to it:
+/// namespace filter, search text, status tab, and sort order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TableMemory {
+    pub namespace: Option<String>,
+    pub filter: String,
+    pub tab: orrery_core::view::StatusTab,
+    pub sort: Option<(orrery_core::view::ColumnId, bool)>,
+}
+
+impl Default for TableMemory {
+    fn default() -> Self {
+        Self {
+            namespace: None,
+            filter: String::new(),
+            tab: orrery_core::view::StatusTab::All,
+            sort: None,
+        }
+    }
+}
 
 /// How a detail page was left, restored when it opens again (Back, Forward or
 /// another visit): the tab and the graph's pan, zoom and expanded groups.
@@ -107,6 +128,10 @@ pub struct AppState {
     scopes: HashMap<u64, BTreeSet<ClusterId>>,
     /// The views side by side, each with its own history.
     pub panes: Panes,
+    /// Persisted first-pane split share (0.2..=0.8).
+    pub split_ratio: f32,
+    /// Last observed window bounds, persisted in `layout.json`.
+    pub window_bounds: Option<SavedWindow>,
     /// Kubeconfig files the contexts came from.
     pub sources: Vec<String>,
     /// Failing Flux objects per kind in the selected clusters.
@@ -119,6 +144,8 @@ pub struct AppState {
     /// Detail view state per object; a `RefCell` so views can record it while
     /// rendering (it never triggers a re-render).
     memory: RefCell<Memories>,
+    /// Resource table state per `(pane, kind)`, restored on Back / revisit.
+    table_memory: RefCell<HashMap<(u64, Kind), TableMemory>>,
     /// The Apply YAML page's text and settings, kept while it is not shown.
     pub apply_draft: RefCell<crate::pages::apply::ApplyDraft>,
     first_frame: bool,
@@ -144,6 +171,8 @@ impl AppState {
             clusters,
             scopes,
             panes,
+            split_ratio: 0.5,
+            window_bounds: None,
             flux_failing: HashMap::new(),
             pending_namespace: None,
             started: crate::START
@@ -151,6 +180,7 @@ impl AppState {
                 .copied()
                 .unwrap_or_else(std::time::Instant::now),
             memory: RefCell::new(Memories::new(MEMORY_LIMIT)),
+            table_memory: RefCell::new(HashMap::new()),
             apply_draft: Default::default(),
             first_frame: false,
             all_settled: false,
@@ -168,7 +198,20 @@ impl AppState {
             // read in `new` and this subscription would otherwise be missed.
             loop {
                 let ok = this.update(cx, |s, cx| {
+                    let prev_ids: BTreeSet<ClusterId> =
+                        s.clusters.iter().map(|c| c.id.clone()).collect();
                     s.clusters = s.manager.clusters();
+                    s.sources = s.manager.sources();
+                    let new_ids: BTreeSet<ClusterId> =
+                        s.clusters.iter().map(|c| c.id.clone()).collect();
+                    let added: Vec<ClusterId> = new_ids.difference(&prev_ids).cloned().collect();
+                    if !added.is_empty() {
+                        for scope in s.scopes.values_mut() {
+                            if prev_ids.is_subset(scope) {
+                                scope.extend(added.iter().cloned());
+                            }
+                        }
+                    }
                     if !s.all_settled && s.clusters.iter().all(|c| c.state != orrery_core::SessionState::Connecting) {
                         s.all_settled = true;
                         tracing::info!(target: "orrery::perf", ms = s.started.elapsed().as_millis() as u64, "all clusters connected or failed");
@@ -311,6 +354,19 @@ impl AppState {
         self.memory.borrow_mut().update(pane, key, f);
     }
 
+    /// How pane `pane`'s resource table for `kind` was last left.
+    pub fn table_memory(&self, pane: u64, kind: Kind) -> TableMemory {
+        let map = self.table_memory.borrow();
+        map.get(&(pane, kind))
+            .or_else(|| map.iter().find(|((_, k), _)| *k == kind).map(|(_, m)| m))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn remember_table(&self, pane: u64, kind: Kind, mem: TableMemory) {
+        self.table_memory.borrow_mut().insert((pane, kind), mem);
+    }
+
     /// The active pane's id.
     pub fn active_pane_id(&self) -> u64 {
         self.panes.id(self.panes.active()).unwrap_or_default()
@@ -363,6 +419,27 @@ impl AppState {
         Layout {
             panes,
             active: self.panes.active(),
+            split_ratio: self.panes.is_split().then_some(self.split_ratio),
+            window: self.window_bounds,
+        }
+    }
+
+    /// Updates the saved split ratio and triggers layout persistence without
+    /// refreshing pages.
+    pub fn set_split_ratio(&mut self, ratio: f32, cx: &mut Context<Self>) {
+        let clamped = crate::nav::pane_share(ratio, self.split_ratio);
+        if (self.split_ratio - clamped).abs() > 1e-4 {
+            self.split_ratio = clamped;
+            self.pane_tick.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    /// Updates the saved window geometry and triggers layout persistence
+    /// without refreshing pages.
+    pub fn set_window_bounds(&mut self, bounds: SavedWindow, cx: &mut Context<Self>) {
+        if self.window_bounds != Some(bounds) {
+            self.window_bounds = Some(bounds);
+            self.pane_tick.update(cx, |_, cx| cx.notify());
         }
     }
 
@@ -396,6 +473,12 @@ impl AppState {
             })
             .collect();
         self.panes = panes;
+        if let Some(ratio) = layout.split_ratio {
+            self.split_ratio = crate::nav::pane_share(ratio, 0.5);
+        }
+        if layout.window.is_some() {
+            self.window_bounds = layout.window;
+        }
         self.refresh_flux(cx);
         cx.notify();
     }
@@ -428,6 +511,7 @@ impl AppState {
         if self.panes.close(i) {
             if let Some(id) = id {
                 self.scopes.remove(&id);
+                self.table_memory.borrow_mut().retain(|(p, _), _| *p != id);
             }
             self.refresh_flux(cx);
             cx.notify();

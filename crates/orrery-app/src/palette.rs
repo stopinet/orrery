@@ -248,6 +248,11 @@ impl Palette {
             "page",
             Command::Go(Page::Apply),
         ));
+        out.push(CommandItem::new(
+            "Go to Settings",
+            "page",
+            Command::Go(Page::Settings),
+        ));
         if s.panes.is_split() {
             out.push(CommandItem::new(
                 "Close this pane",
@@ -524,7 +529,7 @@ impl Palette {
             .px(px(18.))
             .py(px(10.))
             .when(on, |d| d.bg(c(SELECTED_BG)))
-            .hover(|s| s.bg(c(0x161C24)))
+            .hover(|s| s.bg(c(ROW_HOVER_BG)))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| this.open(ix, false, window, cx)))
             .child(
@@ -573,7 +578,7 @@ impl Palette {
             .px(px(18.))
             .py(px(10.))
             .when(on, |d| d.bg(c(SELECTED_BG)))
-            .hover(|s| s.bg(c(0x161C24)))
+            .hover(|s| s.bg(c(ROW_HOVER_BG)))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| this.open(ix, false, window, cx)))
             .child(
@@ -741,7 +746,7 @@ impl Render for Palette {
                         d.child(
                             div()
                                 .id(SharedString::from(format!("notice-{id}")))
-                                .text_color(c(0xD6BD80))
+                                .text_color(c(MATCH_TEXT))
                                 .underline()
                                 .cursor_pointer()
                                 .child(action)

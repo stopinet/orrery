@@ -290,3 +290,171 @@ users:
         "async Drop should invoke provider.stop() without panicking"
     );
 }
+
+#[tokio::test]
+async fn apply_kubeconfig_adds_updates_removes_and_keeps_unchanged_sessions() {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use orrery_connect::{BoxFuture, ConnectionProvider, ProviderError, ProviderStatus, ProxyUrl};
+    use orrery_core::{Object, ObjectData};
+
+    struct CountingProvider {
+        stops: AtomicUsize,
+    }
+
+    impl ConnectionProvider for CountingProvider {
+        fn name(&self) -> &str {
+            "Test"
+        }
+        fn start(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(())
+            })
+        }
+        fn stop(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                self.stops.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+        fn status(&self) -> ProviderStatus {
+            ProviderStatus::Starting
+        }
+        fn login(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn proxy_url(&self) -> Option<ProxyUrl> {
+            None
+        }
+    }
+
+    let initial = r#"
+apiVersion: v1
+kind: Config
+clusters:
+- name: c-keep
+  cluster: {server: "https://127.0.0.1:1"}
+- name: c-edit
+  cluster: {server: "https://127.0.0.1:2"}
+- name: c-drop
+  cluster: {server: "https://127.0.0.1:3"}
+contexts:
+- name: keep
+  context: {cluster: c-keep, user: u1}
+- name: edit
+  context: {cluster: c-edit, user: u1}
+- name: drop
+  context: {cluster: c-drop, user: u1}
+users:
+- name: u1
+  user: {token: t1}
+"#;
+    let updated = r#"
+apiVersion: v1
+kind: Config
+clusters:
+- name: c-keep
+  cluster: {server: "https://127.0.0.1:1"}
+- name: c-edit
+  cluster: {server: "https://127.0.0.1:22"}
+- name: c-new
+  cluster: {server: "https://127.0.0.1:4"}
+contexts:
+- name: keep
+  context: {cluster: c-keep, user: u1}
+- name: edit
+  context: {cluster: c-edit, user: u1}
+- name: added
+  context: {cluster: c-new, user: u1}
+users:
+- name: u1
+  user: {token: t1}
+"#;
+
+    let provider = Arc::new(CountingProvider {
+        stops: AtomicUsize::new(0),
+    });
+    let set1 = kubeconfig::from_yaml(initial, Path::new("a.yaml")).unwrap();
+    let manager = {
+        let p = provider.clone();
+        ClusterManager::start_with_providers(set1, move |_| p.clone())
+    };
+    let keep_before = manager.session(&ClusterId::new("keep")).unwrap();
+    let edit_before = manager.session(&ClusterId::new("edit")).unwrap();
+    // Seed store objects, production unlock, and RBAC cache for both replaced and removed clusters.
+    let drop_id = ClusterId::new("drop");
+    let edit_id = ClusterId::new("edit");
+    let keep_id = ClusterId::new("keep");
+    let drop_key = ObjectKey::new(drop_id.clone(), Kind::ConfigMap, Some("ns"), "cm");
+    let edit_key = ObjectKey::new(edit_id.clone(), Kind::ConfigMap, Some("ns"), "cm");
+    for key in [&drop_key, &edit_key] {
+        manager.store().upsert(Object {
+            key: key.clone(),
+            uid: "u".into(),
+            resource_version: "1".into(),
+            created: None,
+            labels: vec![],
+            owners: vec![],
+            data: ObjectData::Meta,
+        });
+    }
+    manager.allow_changes(&drop_id);
+    manager.allow_changes(&edit_id);
+    manager.allow_changes(&keep_id);
+    {
+        let mut cache = manager.access.lock().unwrap();
+        let now = Instant::now();
+        for cluster in [&drop_id, &edit_id, &keep_id] {
+            let mut q = question("ns");
+            q.cluster = cluster.clone();
+            cache.answer(q, Answer::Allowed, now);
+        }
+    }
+    assert!(manager.store().get(&drop_key).is_some());
+    assert!(manager.store().get(&edit_key).is_some());
+
+    let rx = manager.subscribe_clusters();
+    let set2 = kubeconfig::from_yaml(updated, Path::new("a.yaml")).unwrap();
+    let summary = manager.apply_kubeconfig(set2).await;
+
+    assert_eq!(summary.added, 1);
+    assert_eq!(summary.removed, 1);
+    assert_eq!(summary.updated, 1);
+    assert_eq!(summary.total, 3);
+    assert!(summary.errors.is_empty());
+    assert!(rx.has_changed().unwrap());
+
+    // Unchanged session was kept intact; edited session was replaced.
+    let keep_after = manager.session(&keep_id).unwrap();
+    let edit_after = manager.session(&edit_id).unwrap();
+    assert!(Arc::ptr_eq(&keep_before, &keep_after));
+    assert!(!Arc::ptr_eq(&edit_before, &edit_after));
+    assert!(manager.session(&ClusterId::new("added")).is_some());
+    assert!(manager.session(&drop_id).is_none());
+    // Both replaced and removed clusters purged store objects, unlock state, and RBAC cache.
+    assert!(manager.store().get(&drop_key).is_none());
+    assert!(manager.store().get(&edit_key).is_none());
+    assert!(!manager.changes_allowed(&drop_id));
+    assert!(!manager.changes_allowed(&edit_id));
+    assert!(manager.changes_allowed(&keep_id));
+    {
+        let cache = manager.access.lock().unwrap();
+        assert!(cache.entries.keys().all(|k| k.cluster == keep_id));
+        assert_eq!(cache.entries.len(), 1);
+    }
+    // Both the replaced and removed sessions stopped their providers.
+    assert_eq!(provider.stops.load(Ordering::SeqCst), 2);
+
+    // A transient parse error with zero contexts does not wipe active sessions.
+    let broken = kubeconfig::KubeconfigSet {
+        errors: vec![(Path::new("a.yaml").to_path_buf(), "unexpected EOF".into())],
+        ..Default::default()
+    };
+    let broken_summary = manager.apply_kubeconfig(broken).await;
+    assert_eq!(broken_summary.removed, 0);
+    assert_eq!(broken_summary.total, 3);
+    assert_eq!(broken_summary.errors.len(), 1);
+    assert!(manager.session(&keep_id).is_some());
+    assert_eq!(manager.kubeconfig_errors().len(), 1);
+}

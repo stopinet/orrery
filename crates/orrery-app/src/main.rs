@@ -6,6 +6,7 @@ mod actions;
 mod app;
 mod assets;
 mod config;
+mod export;
 mod layout;
 mod logfile;
 mod nav;
@@ -14,6 +15,7 @@ mod pages;
 mod palette;
 mod rewatch;
 mod saved_forwards;
+mod settings;
 #[cfg(any(target_os = "macos", test))]
 mod shellenv;
 mod sidebar;
@@ -72,8 +74,10 @@ fn main() {
     gpui_kit::application()
         .with_assets(assets::OrreryAssets)
         .run(|cx| {
+            let loaded_settings = settings::load();
             gpui_kit::init(cx);
-            theme::install(cx);
+            theme::install(loaded_settings.theme, cx);
+            settings::init(loaded_settings.clone(), cx);
 
             // "secondary" = cmd on macOS, ctrl elsewhere.
             #[cfg(target_os = "macos")]
@@ -106,7 +110,8 @@ fn main() {
             );
             cx.on_action(|_: &Quit, cx| cx.quit());
 
-            let manager = orrery_kube::ClusterManager::start();
+            let manager =
+                orrery_kube::ClusterManager::start_with_extra(loaded_settings.extra_kubeconfigs);
             {
                 let manager = manager.clone();
                 cx.on_app_quit(move |_| {
@@ -118,11 +123,21 @@ fn main() {
                 .detach();
             }
             let state = cx.new(|cx| state::AppState::new(manager, cx));
+            let displays: Vec<Bounds<Pixels>> = cx
+                .displays()
+                .into_iter()
+                .map(|d| d.visible_bounds())
+                .collect();
+            let saved_window = layout::load()
+                .and_then(|l| l.window)
+                .and_then(|w| w.to_window_bounds_on(&displays));
             layout::init(state.clone(), cx);
             saved_forwards::init(state.clone(), cx);
-            let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+            let window_bounds = saved_window.unwrap_or_else(|| {
+                WindowBounds::Windowed(Bounds::centered(None, size(px(1440.), px(900.)), cx))
+            });
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_bounds: Some(window_bounds),
                 window_min_size: Some(size(px(960.), px(600.))),
                 app_id: Some("dev.orrery.Orrery".into()),
                 ..titlebar::window_options()

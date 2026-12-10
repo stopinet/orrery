@@ -1,6 +1,5 @@
 //! Cluster hub (start screen, matches `Main.dc.html`).
 
-use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -316,27 +315,59 @@ impl Render for HubPage {
                     .gap(px(16.))
                     .child(
                         v_flex()
-                            .child(div().text_size(px(26.)).font_weight(FontWeight::SEMIBOLD).child("Clusters"))
-                            .child(div().mt(px(6.)).text_size(px(14.)).text_color(c(MUTED)).child(summary(&clusters, &sources))),
+                            .child(
+                                div()
+                                    .text_size(px(26.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Clusters"),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(6.))
+                                    .text_size(px(14.))
+                                    .text_color(c(MUTED))
+                                    .child(summary(&clusters, &sources)),
+                            ),
                     )
                     .child(
                         h_flex()
                             .gap(px(10.))
-                            .child(btn("add-kubeconfig", "Add kubeconfig").h(px(36.)).px(px(14.)).on_click(|_, window, cx| {
-                                window.push_notification(
-                                    "Add contexts to ~/.kube/config or list extra files in KUBECONFIG, then restart Orrery.",
-                                    cx,
-                                );
-                            }))
-                            .child(primary_btn("open-combined", "Open combined view").h(px(36.)).px(px(14.)).on_click(
-                                cx.listener(|this, e: &ClickEvent, _, cx| {
-                                    let beside = e.modifiers().secondary(cx);
-                                    this.state.update(cx, |s, cx| {
-                                        s.open(Page::Resources(Kind::Pod), beside, cx);
-                                        s.select_all(cx);
-                                    })
-                                }),
-                            )),
+                            .child(
+                                btn("reload-kubeconfig", "Reload")
+                                    .h(px(36.))
+                                    .px(px(14.))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        crate::settings::reload_kubeconfig(
+                                            this.state.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                btn("add-kubeconfig", "Add kubeconfig")
+                                    .h(px(36.))
+                                    .px(px(14.))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        crate::settings::prompt_add_kubeconfig(
+                                            this.state.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                primary_btn("open-combined", "Open combined view")
+                                    .h(px(36.))
+                                    .px(px(14.))
+                                    .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+                                        let beside = e.modifiers().secondary(cx);
+                                        this.state.update(cx, |s, cx| {
+                                            s.open(Page::Resources(Kind::Pod), beside, cx);
+                                            s.select_all(cx);
+                                        })
+                                    })),
+                            ),
                     ),
             )
             .child(grid)

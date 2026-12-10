@@ -58,11 +58,52 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Loads every kubeconfig file from the environment.
-pub fn load() -> KubeconfigSet {
+/// Paths to read: `KUBECONFIG` (or `~/.kube/config`), followed by any extra
+/// kubeconfig files configured by the user (deduplicated, preserving order).
+pub fn resolve_paths(extra: &[PathBuf]) -> Vec<PathBuf> {
     let env = std::env::var("KUBECONFIG").ok();
-    let paths = kubeconfig_paths(env.as_deref(), home_dir().as_deref());
-    load_paths(&paths)
+    let mut paths = kubeconfig_paths(env.as_deref(), home_dir().as_deref());
+    for p in extra {
+        if !p.as_os_str().is_empty() && !paths.contains(p) {
+            paths.push(p.clone());
+        }
+    }
+    paths
+}
+
+/// Lightweight metadata snapshot of the candidate kubeconfig paths, used to
+/// detect creations, deletions, and atomic rewrites without parsing YAML.
+pub(crate) type PathFingerprint = Vec<(PathBuf, Option<(u64, Option<std::time::SystemTime>)>)>;
+
+pub(crate) fn fingerprint_paths(paths: &[PathBuf]) -> PathFingerprint {
+    paths
+        .iter()
+        .map(|p| {
+            let meta = std::fs::metadata(p)
+                .ok()
+                .map(|m| (m.len(), m.modified().ok()));
+            (p.clone(), meta)
+        })
+        .collect()
+}
+
+/// Whether `entry` resolves to the exact same cluster and user definitions in
+/// both merged kubeconfigs (so its running session can stay undisturbed across
+/// a kubeconfig reload).
+pub(crate) fn context_config_equal(a: &Kubeconfig, b: &Kubeconfig, entry: &ContextEntry) -> bool {
+    let cluster_of = |cfg: &Kubeconfig| {
+        cfg.clusters
+            .iter()
+            .find(|c| c.name == entry.cluster)
+            .and_then(|c| serde_json::to_value(c).ok())
+    };
+    let user_of = |cfg: &Kubeconfig| {
+        cfg.auth_infos
+            .iter()
+            .find(|u| u.name == entry.user)
+            .and_then(|u| serde_json::to_value(u).ok())
+    };
+    cluster_of(a) == cluster_of(b) && user_of(a) == user_of(b)
 }
 
 /// Loads and merges the given files (missing files are skipped, like kubectl).

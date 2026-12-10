@@ -7,7 +7,8 @@ use k8s_openapi::api::core::v1::{Container, ContainerStatus, Pod, ResourceRequir
 use k8s_openapi::apimachinery::pkg::api::resource::Quantity;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, Time};
 use orrery_core::object::{
-    ContainerInfo, ContainerPort, ContainerState, OwnerRef, PodInfo, PodPhase, PodRefs, Resources,
+    ContainerInfo, ContainerPort, ContainerRole, ContainerState, OwnerRef, PodInfo, PodPhase,
+    PodRefs, Resources,
 };
 use orrery_core::quantity::{parse_cpu_milli, parse_mem_bytes};
 use orrery_core::{ClusterId, Kind, Object, ObjectData, ObjectKey};
@@ -111,10 +112,17 @@ fn container_info(c: &Container, status: Option<&ContainerStatus>, init: bool) -
         .and_then(|s| s.last_state.as_ref())
         .and_then(|s| s.terminated.as_ref())
         .map(|t| (t.exit_code, t.reason.clone().unwrap_or_default()));
+    let role = if !init {
+        ContainerRole::App
+    } else if c.restart_policy.as_deref() == Some("Always") {
+        ContainerRole::Sidecar
+    } else {
+        ContainerRole::Init
+    };
     ContainerInfo {
         name: c.name.clone(),
         image: c.image.clone().unwrap_or_default(),
-        init,
+        role,
         ready: status.map(|s| s.ready).unwrap_or(false),
         restarts: status.map(|s| s.restart_count.max(0) as u32).unwrap_or(0),
         state,
@@ -174,7 +182,10 @@ fn pod_status_text(pod: &Pod, phase: PodPhase) -> String {
     if let Some(statuses) = status.and_then(|s| s.init_container_statuses.as_ref()) {
         for (i, cs) in statuses.iter().enumerate() {
             let st = cs.state.as_ref();
-            if cs.started == Some(true) && is_sidecar(&cs.name) {
+            if is_sidecar(&cs.name)
+                && cs.started == Some(true)
+                && st.and_then(|s| s.running.as_ref()).is_some()
+            {
                 continue;
             }
             if let Some(t) = st.and_then(|s| s.terminated.as_ref()) {
@@ -261,12 +272,15 @@ pub fn pod(cluster: &ClusterId, p: &Pod) -> Object {
             containers.push(container_info(c, find_status(&c.name, false), false));
         }
     }
-    let main: Vec<&ContainerInfo> = containers.iter().filter(|c| !c.init).collect();
-    let ready = main.iter().filter(|c| c.ready).count() as u16;
-    let total = main.len() as u16;
-    let restarts = main.iter().map(|c| c.restarts).sum();
-    let requests = Resources::sum_partial(main.iter().map(|c| &c.requests));
-    let limits = Resources::sum(main.iter().map(|c| &c.limits));
+    // App containers and native sidecars (`restartPolicy: Always` init
+    // containers) run for the lifetime of the pod and count toward readiness,
+    // restarts, and steady-state resource totals.
+    let serving: Vec<&ContainerInfo> = containers.iter().filter(|c| c.serves()).collect();
+    let ready = serving.iter().filter(|c| c.ready).count() as u16;
+    let total = serving.len() as u16;
+    let restarts = serving.iter().map(|c| c.restarts).sum();
+    let requests = Resources::sum_partial(serving.iter().map(|c| &c.requests));
+    let limits = Resources::sum(serving.iter().map(|c| &c.limits));
     let oom_killed = containers.iter().any(|c| {
         c.last_terminated.as_ref().is_some_and(|(_, r)| r == "OOMKilled")
             || matches!(&c.state, ContainerState::Terminated { reason, .. } if reason == "OOMKilled")

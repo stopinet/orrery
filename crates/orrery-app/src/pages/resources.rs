@@ -23,7 +23,7 @@ use orrery_core::view::{
 use orrery_core::{ClusterId, Kind, Object, Store};
 
 use crate::nav::Page;
-use crate::state::{AppState, StoreTick};
+use crate::state::{AppState, StoreTick, TableMemory};
 use crate::theme::*;
 use crate::widgets::*;
 
@@ -42,7 +42,7 @@ pub struct ResourceTable {
 }
 
 impl ResourceTable {
-    fn new(kind: Kind) -> Self {
+    fn new(kind: Kind, sort: Option<(ColumnId, bool)>) -> Self {
         Self {
             kind,
             unserved: false,
@@ -51,7 +51,7 @@ impl ResourceTable {
             usage: HashMap::new(),
             node_usage: HashMap::new(),
             now: orrery_core::time::now_unix(),
-            sort: None,
+            sort,
             sort_changed: false,
         }
     }
@@ -66,6 +66,29 @@ impl ResourceTable {
 
     pub fn row(&self, ix: usize) -> Option<&Arc<Object>> {
         self.view.rows.get(ix)
+    }
+
+    pub fn to_csv(&self, cx: &App) -> (String, usize) {
+        let headers: Vec<&str> = self
+            .columns
+            .iter()
+            .map(|c| column_title(self.kind, *c))
+            .collect();
+        let row_count = self.view.rows.len();
+        let col_count = self.columns.len();
+        let mut rows = Vec::with_capacity(row_count);
+        for row_ix in 0..row_count {
+            let mut row = Vec::with_capacity(col_count);
+            for col_ix in 0..col_count {
+                row.push(
+                    self.cell_label(row_ix, col_ix, cx)
+                        .map(|s| s.to_string())
+                        .unwrap_or_default(),
+                );
+            }
+            rows.push(row);
+        }
+        (orrery_core::export::to_csv(&headers, &rows), row_count)
     }
 }
 
@@ -277,14 +300,21 @@ impl ResourcesPage {
         cx: &mut Context<Self>,
     ) -> Self {
         let store = state.read(cx).store.clone();
-        let namespace = state.update(cx, |s, _| take_namespace(s, pane, kind));
+        let remembered = state.read(cx).table_memory(pane, kind);
+        let namespace = state
+            .update(cx, |s, _| take_namespace(s, pane, kind))
+            .or(remembered.namespace);
         let table = cx.new(|cx| {
-            TableState::new(ResourceTable::new(kind), window, cx)
+            TableState::new(ResourceTable::new(kind, remembered.sort), window, cx)
                 .col_movable(false)
                 .row_selectable(true)
         });
-        let filter =
-            cx.new(|cx| InputState::new(window, cx).placeholder("name, label or status!=Running"));
+        let initial_filter = remembered.filter;
+        let filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("name, label or status!=Running")
+                .default_value(initial_filter)
+        });
         let tick = state.read(cx).tick.clone();
         let subs = vec![
             cx.observe(&state, |this: &mut Self, state, cx| {
@@ -312,17 +342,9 @@ impl ResourcesPage {
                 &table,
                 window,
                 |this: &mut Self, table, ev: &TableEvent, _, cx| {
-                    let row = match ev {
-                        TableEvent::SelectRow(ix) | TableEvent::DoubleClickedRow(ix) => Some(*ix),
-                        _ => None,
-                    };
-                    if let Some(ix) = row {
-                        let key = table.read(cx).delegate().row(ix).map(|o| o.key.clone());
-                        if let Some(key) = key {
-                            let beside = std::mem::take(&mut this.press_beside);
-                            this.state
-                                .update(cx, |s, cx| s.open(Page::Detail(key), beside, cx));
-                        }
+                    if let TableEvent::DoubleClickedRow(ix) = ev {
+                        let beside = std::mem::take(&mut this.press_beside);
+                        this.open_row(table, *ix, beside, cx);
                     }
                 },
             ),
@@ -341,7 +363,7 @@ impl ResourcesPage {
             table,
             filter,
             namespace,
-            tab: StatusTab::All,
+            tab: remembered.tab,
             ns_open: false,
             add_open: false,
             fingerprint: 0,
@@ -361,6 +383,19 @@ impl ResourcesPage {
         }
         this.refresh(true, cx);
         this
+    }
+
+    fn open_row(
+        &self,
+        table: &Entity<TableState<ResourceTable>>,
+        ix: usize,
+        beside: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(key) = table.read(cx).delegate().row(ix).map(|o| o.key.clone()) {
+            self.state
+                .update(cx, |s, cx| s.open(Page::Detail(key), beside, cx));
+        }
     }
 
     fn touch(&self, cx: &App) {
@@ -402,6 +437,16 @@ impl ResourcesPage {
         let fp = self.fingerprint(&scope);
         let text = self.filter.read(cx).value().to_string();
         let sort = self.table.read(cx).delegate().sort;
+        self.state.read(cx).remember_table(
+            self.pane,
+            self.kind,
+            TableMemory {
+                namespace: self.namespace.clone(),
+                filter: text.clone(),
+                tab: self.tab,
+                sort,
+            },
+        );
         let key = (
             scope.clone(),
             self.namespace.clone(),
@@ -484,6 +529,10 @@ impl ResourcesPage {
             cx.notify();
         });
         cx.notify();
+    }
+
+    fn export_csv(&self, cx: &App) -> (String, usize) {
+        self.table.read(cx).delegate().to_csv(cx)
     }
 
     fn set_tab(&mut self, tab: StatusTab, cx: &mut Context<Self>) {
@@ -922,25 +971,66 @@ impl Render for ResourcesPage {
             .pb(px(20.))
             .gap(px(16.))
             .child(
-                v_flex()
-                    .gap(px(4.))
-                    .child(div().text_size(px(12.5)).text_color(c(LABEL)).child(
-                        match orrery_core::custom::group_of(self.kind) {
-                            Some(g) => format!(
-                                "{} / {}",
-                                self.kind.section().title(),
-                                orrery_core::custom::group_name(g)
-                            ),
-                            None => {
-                                format!("{} / {}", self.kind.section().title(), self.kind.title())
-                            }
-                        },
-                    ))
+                h_flex()
+                    .flex_wrap()
+                    .items_end()
+                    .justify_between()
+                    .gap(px(12.))
                     .child(
-                        div()
-                            .text_size(px(22.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(title),
+                        v_flex()
+                            .gap(px(4.))
+                            .child(div().text_size(px(12.5)).text_color(c(LABEL)).child(
+                                match orrery_core::custom::group_of(self.kind) {
+                                    Some(g) => format!(
+                                        "{} / {}",
+                                        self.kind.section().title(),
+                                        orrery_core::custom::group_name(g)
+                                    ),
+                                    None => {
+                                        format!(
+                                            "{} / {}",
+                                            self.kind.section().title(),
+                                            self.kind.title()
+                                        )
+                                    }
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(22.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .child(btn("table-copy-csv", "Copy CSV").h(px(30.)).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    let (csv, count) = this.export_csv(cx);
+                                    let label = format!(
+                                        "{} {} as CSV",
+                                        crate::pages::hub::fmt_count(count),
+                                        if count == 1 { "row" } else { "rows" }
+                                    );
+                                    crate::export::copy_text(csv, label, window, cx);
+                                }),
+                            ))
+                            .child(btn("table-export-csv", "Export CSV").h(px(30.)).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    let (csv, count) = this.export_csv(cx);
+                                    let name = format!(
+                                        "{}.csv",
+                                        orrery_core::export::sanitize_filename(this.kind.slug())
+                                    );
+                                    let label = format!(
+                                        "{} {}",
+                                        crate::pages::hub::fmt_count(count),
+                                        if count == 1 { "row" } else { "rows" }
+                                    );
+                                    crate::export::save_text(name, label, csv, window, cx);
+                                }),
+                            )),
                     ),
             )
             .when_some(self.render_kind_tabs(cx), |d, tabs| d.child(tabs))
@@ -958,7 +1048,18 @@ impl Render for ResourcesPage {
                     .capture_any_mouse_down(cx.listener(|this, e: &MouseDownEvent, _, cx| {
                         this.press_beside = e.modifiers.secondary(cx);
                     }))
-                    .capture_key_down(cx.listener(|this, _, _, _| this.press_beside = false))
+                    .capture_key_down(cx.listener(|this, e: &KeyDownEvent, _, cx| {
+                        this.press_beside = false;
+                        if e.keystroke.key == "enter"
+                            && !e.keystroke.modifiers.alt
+                            && !e.keystroke.modifiers.shift
+                            && let Some(ix) = this.table.read(cx).selected_row()
+                        {
+                            let table = this.table.clone();
+                            let beside = e.keystroke.modifiers.secondary(cx);
+                            this.open_row(&table, ix, beside, cx);
+                        }
+                    }))
                     .child(DataTable::new(&self.table).bordered(false).stripe(false)),
             )
             .child(self.render_footer(cx))

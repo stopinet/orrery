@@ -280,17 +280,23 @@ impl DetailPage {
         cx.notify();
     }
 
+    fn rendered_yaml(&self) -> Option<String> {
+        let YamlState::Loaded(v) = &self.yaml else {
+            return None;
+        };
+        let mut v = v.clone();
+        if !self.show_managed {
+            orrery_core::yaml::strip_managed_fields(&mut v);
+        }
+        Some(orrery_core::yaml::to_yaml(&v))
+    }
+
     fn sync_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // The editor holds the user's edit meanwhile.
         if self.edit.is_some() {
             return;
         }
-        if let YamlState::Loaded(v) = &self.yaml {
-            let mut v = v.clone();
-            if !self.show_managed {
-                orrery_core::yaml::strip_managed_fields(&mut v);
-            }
-            let text = orrery_core::yaml::to_yaml(&v);
+        if let Some(text) = self.rendered_yaml() {
             self.editor
                 .update(cx, |e, cx| e.set_value(text, window, cx));
         }
@@ -334,9 +340,67 @@ impl DetailPage {
 }
 
 impl DetailPage {
-    fn render_events_tab(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+    fn events_csv(&self, cx: &App) -> (String, usize) {
+        let events = self.events(cx);
+        let rows: Vec<Vec<String>> = events
+            .iter()
+            .filter_map(|e| e.event())
+            .map(|ev| {
+                vec![
+                    if ev.warning { "Warning" } else { "Normal" }.into(),
+                    ev.reason.clone(),
+                    ev.last_seen
+                        .map(orrery_core::time::format_rfc3339)
+                        .unwrap_or_default(),
+                    ev.count.to_string(),
+                    ev.message.clone(),
+                ]
+            })
+            .collect();
+        let count = rows.len();
+        let csv = orrery_core::export::to_csv(
+            &["Type", "Reason", "Last seen", "Count", "Message"],
+            &rows,
+        );
+        (csv, count)
+    }
+
+    fn render_events_tab(&self, cx: &mut Context<Self>) -> Div {
         let now = now_unix();
         let events = self.events(cx);
+        let toolbar = h_flex()
+            .gap(px(8.))
+            .child(div().flex_1())
+            .child(
+                btn("events-copy-csv", "Copy CSV")
+                    .h(px(30.))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let (csv, count) = this.events_csv(cx);
+                        let label = format!(
+                            "{} {} as CSV",
+                            crate::pages::hub::fmt_count(count),
+                            if count == 1 { "event" } else { "events" }
+                        );
+                        crate::export::copy_text(csv, label, window, cx);
+                    })),
+            )
+            .child(
+                btn("events-export-csv", "Export CSV")
+                    .h(px(30.))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let (csv, count) = this.events_csv(cx);
+                        let name = format!(
+                            "{}-events.csv",
+                            orrery_core::export::sanitize_filename(&this.key.name)
+                        );
+                        let label = format!(
+                            "{} {}",
+                            crate::pages::hub::fmt_count(count),
+                            if count == 1 { "event" } else { "events" }
+                        );
+                        crate::export::save_text(name, label, csv, window, cx);
+                    })),
+            );
         let mut rows = v_flex()
             .border_1()
             .border_color(c(BORDER))
@@ -403,11 +467,14 @@ impl DetailPage {
                     ),
             );
         }
-        v_flex()
-            .id("events-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .child(rows)
+        v_flex().size_full().gap(px(10.)).child(toolbar).child(
+            v_flex()
+                .id("events-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(rows),
+        )
     }
 
     fn render_yaml_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -437,6 +504,28 @@ impl DetailPage {
                     .h(px(30.))
                     .on_click(cx.listener(|this, _, window, cx| this.fetch_yaml(window, cx))),
             )
+            .when(matches!(self.yaml, YamlState::Loaded(_)), |d| {
+                d.child(btn("yaml-copy", "Copy").h(px(30.)).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        if let Some(text) = this.rendered_yaml() {
+                            crate::export::copy_text(text, "YAML", window, cx);
+                        }
+                    },
+                )))
+                .child(
+                    btn("yaml-export", "Export")
+                        .h(px(30.))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(text) = this.rendered_yaml() {
+                                let name = format!(
+                                    "{}.yaml",
+                                    orrery_core::export::sanitize_filename(&this.key.name)
+                                );
+                                crate::export::save_text(name, "YAML".into(), text, window, cx);
+                            }
+                        })),
+                )
+            })
             .child(div().flex_1())
             .when(matches!(self.yaml, YamlState::Loaded(_)), |d| {
                 d.child(self.edit_button(cx))
@@ -638,7 +727,21 @@ impl Render for DetailPage {
                     .child(cluster_dot(&cluster, 8.))
                     .child(mono().child(cluster.to_string()))
                     .when_some(self.key.namespace.clone(), |d, ns| {
-                        d.child("/").child(ns.to_string())
+                        let ns_key = ObjectKey::new(cluster.clone(), Kind::Namespace, None, &ns);
+                        d.child("/").child(
+                            div()
+                                .id("crumb-namespace")
+                                .text_color(c(LINK))
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(c(LINK_HOVER)))
+                                .child(ns.to_string())
+                                .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                                    let beside = e.modifiers().secondary(cx);
+                                    let key = ns_key.clone();
+                                    this.state
+                                        .update(cx, |s, cx| s.open(Page::Detail(key), beside, cx));
+                                })),
+                        )
                     })
                     .child("/")
                     .child(

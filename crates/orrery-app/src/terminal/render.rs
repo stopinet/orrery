@@ -9,9 +9,9 @@ use alacritty_terminal::vte::ansi::CursorShape;
 use gpui_kit::*;
 
 use super::search::{MAX_COUNTED, RECOUNT_EVERY, Search, next_match, place_of};
-use super::snapshot::{CURSOR, snapshot, unicode_width};
+use super::snapshot::{CURSOR, snapshot, term_color, unicode_width};
 use super::{FONT_SIZE, LINE_HEIGHT, TerminalView};
-use crate::theme::{MONO_FONT, TABLE, TEXT, c};
+use crate::theme::{MONO_FONT, TABLE, TEXT};
 
 impl TerminalView {
     /// Lays out what is on screen: shaped text and backgrounds in pixels.
@@ -141,12 +141,12 @@ impl TerminalView {
                     ]
                 }
             };
-            (parts, c(CURSOR))
+            (parts, term_color(CURSOR))
         });
         // Text being composed, underlined over the cursor (only while
         // focused: typing goes elsewhere otherwise).
         let marked = self.marked.as_ref().filter(|_| focused).map(|text| {
-            let fg = c(TEXT);
+            let fg = term_color(TEXT);
             let run = TextRun {
                 len: text.len(),
                 font: mono_font(),
@@ -325,7 +325,7 @@ impl Render for TerminalView {
             .key_context("Terminal")
             .track_focus(&self.focus)
             .size_full()
-            .bg(c(TABLE))
+            .bg(term_color(TABLE))
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(|t, e, w, cx| t.key_down(e, w, cx)))
             .on_mouse_down(
@@ -389,7 +389,7 @@ impl Render for TerminalView {
                             }
                         }
                         if let Some((bounds, line)) = frame.marked {
-                            window.paint_quad(fill(bounds, c(TABLE)));
+                            window.paint_quad(fill(bounds, term_color(TABLE)));
                             let _ = line.paint(
                                 bounds.origin,
                                 px(LINE_HEIGHT),

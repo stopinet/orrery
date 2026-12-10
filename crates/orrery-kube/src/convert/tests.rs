@@ -125,19 +125,45 @@ fn completed_and_oom() {
 }
 
 #[test]
-fn native_sidecar_pod_is_running() {
+fn native_sidecar_pod_is_running_and_counted_in_stats() {
     let mk = |sidecar_started: bool| -> Pod {
         serde_json::from_value(json!({
             "metadata": {"name": "app", "namespace": "x"},
             "spec": {
-                "initContainers": [{"name": "proxy", "restartPolicy": "Always"}],
-                "containers": [{"name": "app"}]
+                "initContainers": [
+                    {
+                        "name": "migrate",
+                        "resources": {
+                            "requests": {"cpu": "500m", "memory": "512Mi"},
+                            "limits": {"cpu": "1", "memory": "1Gi"}
+                        }
+                    },
+                    {
+                        "name": "proxy",
+                        "restartPolicy": "Always",
+                        "resources": {
+                            "requests": {"cpu": "100m", "memory": "128Mi"},
+                            "limits": {"cpu": "200m", "memory": "256Mi"}
+                        }
+                    }
+                ],
+                "containers": [{
+                    "name": "app",
+                    "resources": {
+                        "requests": {"cpu": "250m", "memory": "256Mi"},
+                        "limits": {"cpu": "500m", "memory": "512Mi"}
+                    }
+                }]
             },
             "status": {"phase": if sidecar_started { "Running" } else { "Pending" },
-                "initContainerStatuses": [{"name": "proxy", "ready": sidecar_started,
-                    "started": sidecar_started, "restartCount": 0, "image": "", "imageID": "",
-                    "state": {"running": {"startedAt": "2026-11-26T10:00:05Z"}}}],
-                "containerStatuses": [{"name": "app", "ready": sidecar_started, "restartCount": 0,
+                "initContainerStatuses": [
+                    {"name": "migrate", "ready": false, "restartCount": 1, "image": "", "imageID": "",
+                     "state": {"terminated": {"exitCode": 0, "reason": "Completed"}}},
+                    {"name": "proxy", "ready": sidecar_started,
+                     "started": sidecar_started, "restartCount": 2, "image": "", "imageID": "",
+                     "state": {"running": {"startedAt": "2026-11-26T10:00:05Z"}}}
+                ],
+                "containerStatuses": [{"name": "app", "ready": sidecar_started, "restartCount": 1,
                     "image": "", "imageID": "",
                     "state": if sidecar_started {
                         json!({"running": {"startedAt": "2026-11-26T10:00:06Z"}})
@@ -147,8 +173,23 @@ fn native_sidecar_pod_is_running() {
         }))
         .unwrap()
     };
-    assert_eq!(&*pod(&cid(), &mk(true)).pod().unwrap().status, "Running");
-    assert_eq!(&*pod(&cid(), &mk(false)).pod().unwrap().status, "Init:0/1");
+    let running = pod(&cid(), &mk(true));
+    let pi = running.pod().unwrap();
+    assert_eq!(&*pi.status, "Running");
+    // Native sidecar counts alongside app container; finished init container does not.
+    assert_eq!((pi.ready, pi.total, pi.restarts), (2, 2, 3));
+    assert_eq!(pi.requests.cpu_milli, Some(350));
+    assert_eq!(pi.requests.mem_bytes, Some((128 + 256) * 1024 * 1024));
+    assert_eq!(pi.limits.cpu_milli, Some(700));
+    assert_eq!(pi.limits.mem_bytes, Some((256 + 512) * 1024 * 1024));
+    assert_eq!(pi.containers[0].role, ContainerRole::Init);
+    assert_eq!(pi.containers[1].role, ContainerRole::Sidecar);
+    assert_eq!(pi.containers[2].role, ContainerRole::App);
+
+    let pending = pod(&cid(), &mk(false));
+    let ppi = pending.pod().unwrap();
+    assert_eq!(&*ppi.status, "Init:1/2");
+    assert_eq!((ppi.ready, ppi.total), (0, 2));
 }
 
 #[test]

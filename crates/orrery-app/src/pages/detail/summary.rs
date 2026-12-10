@@ -6,7 +6,7 @@ use std::sync::Arc;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use orrery_core::object::{ContainerInfo, ContainerState, ObjectData};
+use orrery_core::object::{ContainerInfo, ContainerRole, ContainerState, ObjectData};
 use orrery_core::time::{ago, format_age_long, now_unix};
 use orrery_core::view::{Tone, class_tone};
 use orrery_core::{Kind, Object, ObjectKey};
@@ -433,6 +433,22 @@ impl DetailPage {
         Some(card)
     }
 
+    fn append_labels_and_manager(&self, mut info: Div, o: &Object, cx: &mut Context<Self>) -> Div {
+        if !o.labels.is_empty() {
+            let mut labels = h_flex().flex_wrap().gap(px(6.));
+            for (k, v) in o.labels.iter().take(12) {
+                labels = labels.child(
+                    pill(format!("{k}={v}"), c(MUTED), c(NEUTRAL_BG)).font_family(MONO_FONT),
+                );
+            }
+            info = info.child(kv("Labels", labels));
+        }
+        if let Some(managed) = self.flux_manager_link(o, cx) {
+            info = info.child(kv("Managed by", managed));
+        }
+        info
+    }
+
     /// Left column used by Summary and Logs (compact) tabs.
     pub(super) fn render_summary_cards(
         &self,
@@ -450,6 +466,9 @@ impl DetailPage {
         };
         match &o.data {
             ObjectData::Pod(p) => {
+                if !compact && let Some(causes) = self.render_causes(cx) {
+                    col = col.child(causes);
+                }
                 let mut ctrs = card().child(
                     div()
                         .text_size(px(13.))
@@ -466,12 +485,12 @@ impl DetailPage {
                                     .gap(px(6.))
                                     .min_w_0()
                                     .child(mono().text_size(px(12.5)).child(ci.name.clone()))
-                                    .when(ci.init, |d| {
+                                    .when_some(ci.role.tag(), |d, tag| {
                                         d.child(
                                             div()
                                                 .text_size(px(11.))
                                                 .text_color(c(LABEL))
-                                                .child("init"),
+                                                .child(tag),
                                         )
                                     }),
                             )
@@ -512,18 +531,31 @@ impl DetailPage {
                 let image = p
                     .containers
                     .iter()
-                    .find(|c| !c.init)
+                    .find(|c| c.role == ContainerRole::App)
                     .map(|c| c.image.clone())
                     .unwrap_or_default();
                 let image_short = image.rsplit('/').next().unwrap_or(&image).to_string();
-                let grid = card()
+                let node_value: AnyElement = match &p.node {
+                    Some(node) => div()
+                        .font_family(MONO_FONT)
+                        .text_size(px(12.))
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .whitespace_nowrap()
+                        .child(self.link(
+                            "pod-node",
+                            node.clone(),
+                            ObjectKey::new(o.key.cluster.clone(), Kind::Node, None, node),
+                            cx,
+                        ))
+                        .into_any_element(),
+                    None => mono_v("–").into_any_element(),
+                };
+                let mut grid = card()
                     .child(
                         h_flex()
                             .gap(px(12.))
-                            .child(
-                                kv("Node", mono_v(p.node.clone().unwrap_or_else(|| "–".into())))
-                                    .flex_1(),
-                            )
+                            .child(kv("Node", node_value).flex_1())
                             .child(
                                 kv(
                                     "Pod IP",
@@ -560,6 +592,7 @@ impl DetailPage {
                                 .flex_1(),
                             ),
                     );
+                grid = self.append_labels_and_manager(grid, o, cx);
                 col = col.child(ctrs).child(grid);
                 if let Some(ports) = crate::pages::forwards::ports_card(&self.state, o, cx) {
                     col = col.child(ports);
@@ -668,22 +701,10 @@ impl DetailPage {
                     }
                     _ => {}
                 }
-                if !o.labels.is_empty() {
-                    let mut labels = h_flex().flex_wrap().gap(px(6.));
-                    for (k, v) in o.labels.iter().take(12) {
-                        labels = labels.child(
-                            pill(format!("{k}={v}"), c(MUTED), c(NEUTRAL_BG))
-                                .font_family(MONO_FONT),
-                        );
-                    }
-                    info = info.child(kv("Labels", labels));
-                }
                 if o.controller().is_some() {
                     info = info.child(kv("Owner", self.owner_link(o, cx)));
                 }
-                if let Some(managed) = self.flux_manager_link(o, cx) {
-                    info = info.child(kv("Managed by", managed));
-                }
+                info = self.append_labels_and_manager(info, o, cx);
                 if !compact && let Some(causes) = self.render_causes(cx) {
                     col = col.child(causes);
                 }

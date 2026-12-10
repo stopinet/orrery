@@ -58,17 +58,7 @@ impl ConnectionsPage {
                 .build(window, cx)
             })
             .on_click(move |_, _, cx| {
-                let running = manager
-                    .forwards()
-                    .into_iter()
-                    .map(|f| crate::saved_forwards::Saved {
-                        target: f.target,
-                        port: f.port,
-                        local: f.local.port(),
-                    })
-                    .collect();
-                crate::saved_forwards::set_restore(!restoring, running, cx);
-                cx.refresh_windows();
+                crate::saved_forwards::toggle_restore(&manager, cx);
             });
         let mut card = card().child(
             h_flex()

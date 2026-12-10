@@ -243,6 +243,10 @@ impl ClusterSession {
         self.info.lock().unwrap().clone()
     }
 
+    pub(crate) fn kubeconfig(&self) -> &Kubeconfig {
+        &self.kubeconfig
+    }
+
     /// Bumped on every (re)connect, also an automatic one after an outage or
     /// a credential refresh.
     pub(crate) fn generation(&self) -> u64 {

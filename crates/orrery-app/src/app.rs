@@ -14,6 +14,7 @@ use crate::pages::flux::FluxPage;
 use crate::pages::health::HealthPage;
 use crate::pages::hub::HubPage;
 use crate::pages::resources::ResourcesPage;
+use crate::pages::settings::SettingsPage;
 use crate::palette::{Palette, PaletteEvent};
 use crate::sidebar::SIDEBAR_WIDTH;
 use crate::sidebar::Sidebar;
@@ -37,6 +38,9 @@ pub struct OrreryApp {
     /// The first pane's share of the width (kept here: dragging only lays
     /// out again, the pages need not hear of it).
     ratio: f32,
+    _bounds_save: Option<Task<()>>,
+    _observe_bounds: Subscription,
+    _observe_appearance: Subscription,
     _observe_panes: Subscription,
     focus: FocusHandle,
     palette: Option<(Entity<Palette>, Subscription)>,
@@ -46,10 +50,32 @@ pub struct OrreryApp {
 
 impl OrreryApp {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // Resolve system appearance once the window exists.
+        crate::theme::apply(crate::settings::theme_mode(cx), window.appearance(), cx);
         let sidebar = cx.new(|cx| Sidebar::new(state.clone(), cx));
         let _observe = cx.observe(&state, |_, _, cx| cx.notify());
         let panes = state.read(cx).pane_tick.clone();
         let _observe_panes = cx.observe(&panes, |_, _, cx| cx.notify());
+        let _observe_bounds = cx.observe_window_bounds(window, |this, window, cx| {
+            let saved = crate::layout::SavedWindow::from_window_bounds(window.window_bounds());
+            this._bounds_save = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(300))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    this.state
+                        .update(cx, |s, cx| s.set_window_bounds(saved, cx));
+                });
+            }));
+        });
+        let _observe_appearance = cx.observe_window_appearance(window, |_, window, cx| {
+            let mode = crate::settings::theme_mode(cx);
+            if mode == crate::settings::ThemeMode::System {
+                crate::theme::apply(mode, window.appearance(), cx);
+                cx.refresh_windows();
+            }
+        });
+        let ratio = state.read(cx).split_ratio;
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         Self {
@@ -58,7 +84,10 @@ impl OrreryApp {
             pages: HashMap::new(),
             title: None,
             resizing: false,
-            ratio: 0.5,
+            ratio,
+            _bounds_save: None,
+            _observe_bounds,
+            _observe_appearance,
             _observe_panes,
             focus,
             palette: None,
@@ -88,6 +117,7 @@ impl OrreryApp {
             Page::Flux => cx.new(|cx| FluxPage::new(id, state, cx)).into(),
             Page::Connections => cx.new(|cx| ConnectionsPage::new(state, cx)).into(),
             Page::Apply => cx.new(|cx| ApplyPage::new(id, state, window, cx)).into(),
+            Page::Settings => cx.new(|cx| SettingsPage::new(state, cx)).into(),
             Page::Resources(kind) => {
                 let kind = *kind;
                 cx.new(|cx| ResourcesPage::new(kind, id, state, window, cx))
@@ -202,6 +232,8 @@ impl OrreryApp {
                     let _ = this.update(cx, |this, cx| {
                         if e.pressed_button != Some(MouseButton::Left) {
                             this.resizing = false;
+                            let ratio = this.ratio;
+                            this.state.update(cx, |s, cx| s.set_split_ratio(ratio, cx));
                         } else if width > px(0.) {
                             // The divider's middle under the pointer.
                             let share = (e.position.x - px(DIVIDER / 2.) - left) / width;
@@ -215,6 +247,8 @@ impl OrreryApp {
                     if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
                         let _ = up.update(cx, |this, cx| {
                             this.resizing = false;
+                            let ratio = this.ratio;
+                            this.state.update(cx, |s, cx| s.set_split_ratio(ratio, cx));
                             cx.notify();
                         });
                     }

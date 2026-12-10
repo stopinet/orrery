@@ -88,6 +88,12 @@ impl AccessCache {
             },
         );
     }
+
+    /// Drops every cached or in-flight RBAC decision for `cluster` (called when
+    /// a context is removed or its session is replaced on kubeconfig reload).
+    pub(super) fn clear_cluster(&mut self, cluster: &ClusterId) {
+        self.entries.retain(|k, _| &k.cluster != cluster);
+    }
 }
 
 impl ClusterManager {
@@ -159,7 +165,7 @@ impl ClusterManager {
         if self.is_synthetic(&key.cluster) {
             return None;
         }
-        let session = self.session(&key.cluster)?.clone();
+        let session = self.session(&key.cluster)?;
         if !session.info().state.is_usable() {
             return None;
         }

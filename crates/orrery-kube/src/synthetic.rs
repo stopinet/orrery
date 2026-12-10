@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use orrery_core::object::{
-    ContainerInfo, ContainerState, FluxInfo, FluxRef, IngressInfo, InventoryEntry, OwnerRef,
-    PodInfo, PodPhase, PodRefs, Resources, ServiceInfo, WorkloadInfo,
+    ContainerInfo, ContainerRole, ContainerState, FluxInfo, FluxRef, IngressInfo, InventoryEntry,
+    OwnerRef, PodInfo, PodPhase, PodRefs, Resources, ServiceInfo, WorkloadInfo,
 };
 use orrery_core::store::{ContainerUsage, Usage};
 use orrery_core::{
@@ -105,7 +105,7 @@ pub fn populate(store: &Store, n: usize) -> ClusterInfo {
                 containers: vec![ContainerInfo {
                     name: "app".into(),
                     image: format!("registry.example.com/{app}:1.{}", i % 9),
-                    init: false,
+                    role: ContainerRole::App,
                     ready: ready == 1,
                     restarts: 0,
                     state: ContainerState::Running { started_at: None },

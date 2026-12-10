@@ -6,9 +6,15 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::search::Match;
 use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
-use gpui_kit::Hsla;
+use gpui_kit::{Hsla, rgb};
 
-use crate::theme::{TABLE, TEXT, c};
+use crate::theme::{TABLE, TEXT};
+
+/// Fixed dark-terminal colour (independent of UI light/dark theme so ANSI
+/// output remains legible on the dark terminal surface).
+pub(super) fn term_color(hex: u32) -> Hsla {
+    rgb(hex).into()
+}
 
 /// The 16 ANSI colours, muted to sit on the app's dark background.
 const ANSI: [u32; 16] = [
@@ -122,19 +128,19 @@ pub(super) fn snapshot<T: EventListener>(
             next_found += 1;
         }
         if selected {
-            bg = c(SELECTION);
+            bg = term_color(SELECTION);
         } else if current.is_some_and(|m| m.contains(&item.point)) {
             fg = default_bg;
-            bg = c(FOUND_CURRENT);
+            bg = term_color(FOUND_CURRENT);
         } else if found
             .get(next_found)
             .is_some_and(|m| m.contains(&item.point))
         {
-            bg = c(FOUND);
+            bg = term_color(FOUND);
         }
         let is_cursor = item.point == cursor_point;
         if is_cursor && cursor_shape == Some(CursorShape::Block) {
-            let cursor = colors[NamedColor::Cursor].map_or(c(CURSOR), hsla_of);
+            let cursor = colors[NamedColor::Cursor].map_or(term_color(CURSOR), hsla_of);
             fg = default_bg;
             bg = cursor;
         }
@@ -218,7 +224,7 @@ pub(super) fn unicode_width(c: char) -> usize {
 }
 
 pub(super) fn hsla_of(rgb: Rgb) -> Hsla {
-    c(((rgb.r as u32) << 16) | ((rgb.g as u32) << 8) | rgb.b as u32)
+    term_color(((rgb.r as u32) << 16) | ((rgb.g as u32) << 8) | rgb.b as u32)
 }
 
 fn dim(color: Hsla) -> Hsla {

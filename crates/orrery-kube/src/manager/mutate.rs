@@ -309,7 +309,7 @@ impl ClusterManager {
             let _ = tx.send(Err(why.to_string()));
             return rx;
         }
-        let Some(session) = self.session(&key.cluster).cloned() else {
+        let Some(session) = self.session(&key.cluster) else {
             let _ = tx.send(Err("The cluster is not in the kubeconfig".into()));
             return rx;
         };
@@ -415,7 +415,7 @@ impl ClusterManager {
             let _ = tx.send(Err(why));
             return rx;
         }
-        let Some(session) = self.session(&key.cluster).cloned() else {
+        let Some(session) = self.session(&key.cluster) else {
             let _ = tx.send(Err("The cluster is not in the kubeconfig".into()));
             return rx;
         };

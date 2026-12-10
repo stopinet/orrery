@@ -9,7 +9,9 @@ use super::search::{
     MAX_COUNTED, anchor, follow, line_text, literal, most_scrolled, next_match, place_of,
     place_text,
 };
-use super::snapshot::{CURSOR, Cursor, FOUND, FOUND_CURRENT, Rect, hsla_of, indexed_rgb, snapshot};
+use super::snapshot::{
+    CURSOR, Cursor, FOUND, FOUND_CURRENT, Rect, hsla_of, indexed_rgb, snapshot, term_color,
+};
 use super::*;
 // gpui's `test` attribute comes in with the glob import.
 use std::prelude::rust_2024::test;
@@ -366,7 +368,10 @@ fn matches_are_highlighted() {
         .iter()
         .map(|r| (r.col, r.cols, r.color))
         .collect();
-    assert_eq!(rects, vec![(0, 2, c(FOUND)), (3, 2, c(FOUND_CURRENT))]);
+    assert_eq!(
+        rects,
+        vec![(0, 2, term_color(FOUND)), (3, 2, term_color(FOUND_CURRENT))]
+    );
 }
 
 #[test]
@@ -493,7 +498,7 @@ fn snapshot_groups_text_and_backgrounds() {
     assert!(
         shot.rects
             .iter()
-            .any(|r| r.row == 1 && r.col == 1 && r.color == c(CURSOR))
+            .any(|r| r.row == 1 && r.col == 1 && r.color == term_color(CURSOR))
     );
 }
 
