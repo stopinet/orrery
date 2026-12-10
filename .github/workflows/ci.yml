@@ -25,6 +25,7 @@ jobs:
     name: PR title (Conventional Commits)
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       pull-requests: read # inspect PR title for Conventional Commits
     steps:
@@ -41,6 +42,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,21 +59,48 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev \
-            libssl-dev libzstd-dev libasound2-dev libvulkan1
+            libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libvulkan1
       - name: Format
         if: runner.os == 'Linux'
         run: cargo fmt --all --check
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Unit tests
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
+
+  audit:
+    name: Licenses and advisories
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust toolchain
+        # rustup comes with GitHub's runners.
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - name: Install cargo-about and cargo-audit
+        uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2.90.18
+        with:
+          tool: cargo-about@0.9.3,cargo-audit@0.23.0
+      - name: Check crate licenses
+        run: |
+          cargo about generate -c packaging/about.toml -m crates/orrery-app/Cargo.toml \
+            packaging/about.hbs -o /dev/null
+      - name: Audit Cargo.lock
+        run: cargo audit
 
   kind:
     name: Integration tests (kind)
     permissions:
       contents: read
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -94,4 +123,4 @@ jobs:
           kubectl --context kind-orrery-dev -n payments rollout status deployment/web --timeout=180s
           kubectl --context kind-orrery-prod -n payments rollout status deployment/payment-api --timeout=180s
       - name: Integration tests
-        run: cargo test -p orrery-kube --test kind -- --ignored --test-threads=1 --nocapture
+        run: cargo test -p orrery-kube --test kind --locked -- --ignored --test-threads=1 --nocapture

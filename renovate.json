@@ -41,7 +41,7 @@
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Tools the release workflow installs with cargo install --locked name@version",
+      "description": "Cargo tools installed by workflows with pinned name@version",
       "managerFilePatterns": [
         "/^\\.github/workflows/[^/]+\\.ya?ml$/"
       ],
@@ -49,6 +49,17 @@
         "\\b(?<depName>cargo-[a-z-]+)@(?<currentValue>\\d+\\.\\d+\\.\\d+)\\b"
       ],
       "datasourceTemplate": "crate"
+    },
+    {
+      "customType": "regex",
+      "description": "Dotnet global tools installed by workflows (e.g. WiX)",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/[^/]+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "dotnet tool install --global (?<depName>[a-zA-Z0-9._-]+) --version (?<currentValue>\\d+\\.\\d+\\.\\d+)"
+      ],
+      "datasourceTemplate": "nuget"
     }
   ]
 }

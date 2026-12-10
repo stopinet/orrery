@@ -15,6 +15,7 @@ jobs:
   release-please:
     name: Prepare release PR or draft release
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write # create release tags and draft GitHub releases
       pull-requests: write # open and update release PRs
