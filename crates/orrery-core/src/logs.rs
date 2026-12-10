@@ -104,14 +104,14 @@ impl LogLine {
 
     /// `HH:MM:SS.mmm` from the RFC 3339 timestamp.
     pub fn short_time(&self) -> &str {
-        match &self.timestamp {
-            Some(ts) => {
-                let t = ts.split('T').nth(1).unwrap_or(ts);
-                let end = t.find(['Z', '+']).unwrap_or(t.len()).min(12);
-                &t[..end]
-            }
-            None => "",
-        }
+        let Some(ts) = self.timestamp.as_deref() else {
+            return "";
+        };
+        let (t, end) = match ts.split_once(['T', 't', ' ']) {
+            Some((_, t)) => (t, t.find(['Z', 'z', '+', '-']).unwrap_or(t.len()).min(12)),
+            None => (ts, ts.len().min(12)),
+        };
+        &t[..t.floor_char_boundary(end)]
     }
 }
 
@@ -194,11 +194,20 @@ pub fn split_timestamp(line: &str) -> (Option<&str>, &str) {
     (None, line)
 }
 
-/// Sortable key for RFC 3339 timestamps whose fractional seconds may have been
-/// trimmed (`05.1Z` vs `05.15Z`): pads the fraction to nine digits.
+/// Sortable key for RFC 3339 timestamps: normalises valid timestamps to UTC
+/// with nine fractional digits so trimmed fractions (`05.1Z` vs `05.15Z`) and
+/// mixed UTC offsets (`-05:00`, `Z`, `+02:00`) sort in chronological order.
 pub fn time_key(ts: &str) -> String {
-    let (main, zone) = match ts.find(['Z', '+']) {
-        Some(i) => (&ts[..i], &ts[i..]),
+    if let Some((secs, nanos)) = crate::time::parse_rfc3339_nanos(ts) {
+        return crate::time::format_rfc3339_nanos(secs, nanos);
+    }
+    // Fallback for non-standard timestamps: search for timezone markers only
+    // after the date/time separator so date hyphens are not mistaken for `-HH:MM`.
+    let (main, zone) = match ts.split_once(['T', 't', ' ']) {
+        Some((date, rest)) => match rest.find(['Z', 'z', '+', '-']) {
+            Some(i) => (&ts[..date.len() + 1 + i], &rest[i..]),
+            None => (ts, ""),
+        },
         None => (ts, ""),
     };
     let (secs, frac) = main.split_once('.').unwrap_or((main, ""));
@@ -639,6 +648,54 @@ mod tests {
         buf.push_lines(1, ["2026-11-26T10:41:02.114123456Z hi".to_string()]);
         assert_eq!(buf.range(0..1)[0].short_time(), "10:41:02.114");
         assert_eq!(split_timestamp("no timestamp here").0, None);
+    }
+
+    #[test]
+    fn timestamps_handle_negative_offsets_and_multibyte_utf8() {
+        let line = |ts: &str| LogLine {
+            seq: 0,
+            source: 0,
+            timestamp: Some(ts.to_string()),
+            text: String::new(),
+            level: LogLevel::Other,
+        };
+        assert_eq!(line("2026-11-26T10:41:02-05:00").short_time(), "10:41:02");
+        assert_eq!(
+            line("2026-11-26T10:41:02.1-05:00").short_time(),
+            "10:41:02.1"
+        );
+        assert_eq!(
+            line("2026-11-26t10:41:02.12345z").short_time(),
+            "10:41:02.123"
+        );
+        assert_eq!(line("2026-11-26T10:41:02+02:00").short_time(), "10:41:02");
+        assert_eq!(line("2026-11-26 10:41:02-05:00").short_time(), "10:41:02");
+        // Multi-byte UTF-8 straddling byte 12 must not panic.
+        assert_eq!(line("2026-11-26T10:41:02.éé").short_time(), "10:41:02.é");
+        assert_eq!(line("xéééééé").short_time(), "xééééé");
+
+        // Negative offsets sort accurately with trimmed fractions and mixed zones.
+        assert!(time_key("2026-01-01T00:00:05-05:00") < time_key("2026-01-01T00:00:05.1-05:00"));
+        assert!(time_key("2026-01-01T00:00:05.1-05:00") < time_key("2026-01-01T00:00:05.15-05:00"));
+        // 07:00:05.12+02:00 == 05:00:05.12Z, right between 00:00:05.1-05:00 and 00:00:05.15-05:00.
+        assert!(time_key("2026-01-01T00:00:05.1-05:00") < time_key("2026-01-01T07:00:05.12+02:00"));
+        assert!(
+            time_key("2026-01-01T07:00:05.12+02:00") < time_key("2026-01-01T00:00:05.15-05:00")
+        );
+        // Year/day rollover across offsets.
+        assert_eq!(
+            time_key("2026-01-01T01:00:00+02:00"),
+            time_key("2025-12-31T23:00:00Z")
+        );
+        assert_eq!(
+            time_key("2025-12-31T23:30:00-02:00"),
+            time_key("2026-01-01T01:30:00Z")
+        );
+        // Non-standard fallback does not panic on multi-byte UTF-8 or date hyphens.
+        assert_eq!(
+            time_key("2026-01-01T10:41:02é-05:00"),
+            "2026-01-01T10:41:02é.000000000-05:00"
+        );
     }
 
     #[test]
