@@ -6,7 +6,7 @@
 //!
 //! [`pods_of`] picks the pods whose logs a workload's or a Service's page shows.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -28,22 +28,7 @@ pub fn has_pod_logs(kind: Kind) -> bool {
     )
 }
 
-/// The uids a pod of workload `o` may be owned by: the workload's own, and
-/// those of the ReplicaSets and Jobs it owns.
-pub fn pod_owner_uids(store: &Store, o: &Object) -> HashSet<String> {
-    let clusters = std::slice::from_ref(&o.key.cluster);
-    let mut owners = HashSet::from([o.uid.clone()]);
-    owners.extend(
-        [Kind::ReplicaSet, Kind::Job]
-            .into_iter()
-            .flat_map(|k| store.list(clusters, k))
-            .filter(|m| {
-                m.key.namespace == o.key.namespace && m.owners.iter().any(|r| r.uid == o.uid)
-            })
-            .map(|m| m.uid.clone()),
-    );
-    owners
-}
+pub use crate::owners::pod_owner_uids;
 
 /// The pods of `o`, sorted by name: what a workload created (through its
 /// ReplicaSets or Jobs) or what a Service selects.

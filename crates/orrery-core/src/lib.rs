@@ -22,6 +22,7 @@ pub mod jsonpath;
 pub mod kind;
 pub mod logs;
 pub mod object;
+pub mod owners;
 pub mod quantity;
 pub mod rollout;
 pub mod search;
