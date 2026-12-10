@@ -11,6 +11,7 @@ pub mod compare;
 pub mod custom;
 pub mod diff;
 pub mod edit;
+pub mod export;
 pub mod fluxview;
 pub mod gauge;
 pub mod generic;
