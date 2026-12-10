@@ -8,11 +8,14 @@
 //! sent then carries the uid and resource version the check saw: an object
 //! changed meanwhile is refused, not changed in a way that was not shown.
 
+use std::fmt;
+
 use serde_json::Value;
 use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::compare::{TextDiff, fingerprint_secret};
 use crate::edit::{editable, to_json};
+use crate::yaml::{REDACTED, SECRET_FIELDS, map_secret_field, map_secret_values, redact_secret};
 
 /// More objects than this in one file are refused (each is a request, two
 /// with the check).
@@ -288,8 +291,9 @@ impl Outcome {
     }
 }
 
-/// The object as the diff shows it: without what the server owns, and a
-/// Secret's values as fingerprints (see [`fingerprint_secret`]).
+/// The object without server-owned fields; for Secrets, values are replaced
+/// with keyed fingerprints (see [`fingerprint_secret`]) so changes can be
+/// detected without retaining raw secret material.
 fn shown(v: &Value) -> Value {
     let mut v = editable(v);
     if is_secret(&v) {
@@ -298,12 +302,67 @@ fn shown(v: &Value) -> Value {
     v
 }
 
+/// Replaces fingerprinted Secret values with human-readable redacted markers
+/// for display (`••••••••` for unchanged/added/removed values, and
+/// `•••••••• (changed)` on the right side when an existing value changed).
+fn redact_secret_diff(before: Option<&mut Value>, after: &mut Value) {
+    let changed_marker = || Value::String(format!("{REDACTED} (changed)"));
+    let redact_entry = |entry: &mut Value| {
+        map_secret_field(entry, |v| *v = Value::String(REDACTED.into()));
+    };
+
+    let Some(before) = before else {
+        map_secret_values(after, |_, v| *v = Value::String(REDACTED.into()));
+        return;
+    };
+
+    for field in SECRET_FIELDS {
+        match (before.get_mut(field), after.get_mut(field)) {
+            (Some(Value::Object(b_map)), Some(Value::Object(a_map))) => {
+                for (k, a_val) in a_map.iter_mut() {
+                    let changed = b_map.get(k).is_some_and(|b_val| b_val != a_val);
+                    *a_val = if changed {
+                        changed_marker()
+                    } else {
+                        Value::String(REDACTED.into())
+                    };
+                }
+                for b_val in b_map.values_mut() {
+                    *b_val = Value::String(REDACTED.into());
+                }
+            }
+            (Some(b), Some(a))
+                if !b.is_null() && !a.is_null() && !b.is_object() && !a.is_object() =>
+            {
+                let changed = b != a;
+                *b = Value::String(REDACTED.into());
+                *a = if changed {
+                    changed_marker()
+                } else {
+                    Value::String(REDACTED.into())
+                };
+            }
+            (b, a) => {
+                if let Some(b) = b {
+                    redact_entry(b);
+                }
+                if let Some(a) = a {
+                    redact_entry(a);
+                }
+            }
+        }
+    }
+}
+
 /// Compares the object on the cluster (`None` when there is none) with the
 /// dry run's result.
 pub fn review(current: Option<&Value>, result: &Value) -> Outcome {
-    let after = shown(result);
+    let mut after = shown(result);
     match current {
         None => {
+            if is_secret(&after) {
+                redact_secret_diff(None, &mut after);
+            }
             let right: Vec<String> = crate::yaml::to_yaml(&after)
                 .lines()
                 .map(str::to_string)
@@ -316,7 +375,11 @@ pub fn review(current: Option<&Value>, result: &Value) -> Outcome {
             })
         }
         Some(current) => {
-            let diff = TextDiff::of(&shown(current), &after);
+            let mut before = shown(current);
+            if is_secret(&before) || is_secret(&after) {
+                redact_secret_diff(Some(&mut before), &mut after);
+            }
+            let diff = TextDiff::of(&before, &after);
             if diff.changes() == 0 {
                 Outcome::Unchanged
             } else {
@@ -327,7 +390,7 @@ pub fn review(current: Option<&Value>, result: &Value) -> Outcome {
 }
 
 /// One object of the file, checked.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Checked {
     /// See [`label`].
     pub label: String,
@@ -335,6 +398,21 @@ pub struct Checked {
     /// [`place`]) and the guard (see [`guard`]).
     pub body: Value,
     pub outcome: Outcome,
+}
+
+impl fmt::Debug for Checked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("Checked");
+        s.field("label", &self.label);
+        if str_at(&self.body, "/kind") == Some("Secret") {
+            let mut redacted = self.body.clone();
+            redact_secret(&mut redacted);
+            s.field("body", &redacted);
+        } else {
+            s.field("body", &self.body);
+        }
+        s.field("outcome", &self.outcome).finish()
+    }
 }
 
 /// A line counting what a check found: "2 to create · 1 to change ·
@@ -588,22 +666,101 @@ items:
                 "metadata": {"name": "s", "annotations": {
                     "kubectl.kubernetes.io/last-applied-configuration": format!("{{\"data\":\"{v}\"}}"),
                 }},
-                "data": {"password": v},
+                "data": {"password": v, "user": "YWRtaW4="},
                 "stringData": {"token": v},
             })
         };
         let text =
             |o: &Outcome| o.diff().unwrap().right.join("\n") + &o.diff().unwrap().left.join("\n");
         let created = review(None, &secret("c2VjcmV0"));
-        assert!(!text(&created).contains("c2VjcmV0"), "{}", text(&created));
+        let created_text = text(&created);
+        assert!(!created_text.contains("c2VjcmV0"), "{created_text}");
+        assert!(!created_text.contains("YWRtaW4="), "{created_text}");
+        assert!(!created_text.contains("fingerprint:"), "{created_text}");
+        assert!(
+            created_text.contains("password: ••••••••"),
+            "{created_text}"
+        );
+
         let changed = review(Some(&secret("b2xk")), &secret("c2VjcmV0"));
         let t = text(&changed);
         assert!(!t.contains("c2VjcmV0") && !t.contains("b2xk"), "{t}");
+        assert!(!t.contains("fingerprint:"), "{t}");
         assert!(matches!(changed, Outcome::Change(_)));
+        let diff = changed.diff().unwrap();
+        assert!(
+            diff.right
+                .iter()
+                .any(|l| l.contains("password: •••••••• (changed)")),
+            "{:?}",
+            diff.right
+        );
+        assert!(
+            diff.right.iter().any(|l| l.trim() == "user: ••••••••"),
+            "{:?}",
+            diff.right
+        );
         assert!(matches!(
             review(Some(&secret("b2xk")), &secret("b2xk")),
             Outcome::Unchanged
         ));
+
+        // Non-object Secret fields are also redacted without leaking values or fingerprints.
+        let malformed_old = json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "s"}, "data": "raw-old"});
+        let malformed_new = json!({"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "s"}, "data": "raw-new"});
+        let malformed_diff = review(Some(&malformed_old), &malformed_new);
+        let mt = text(&malformed_diff);
+        assert!(matches!(malformed_diff, Outcome::Change(_)));
+        assert!(
+            !mt.contains("raw-old") && !mt.contains("raw-new") && !mt.contains("fingerprint:"),
+            "{mt}"
+        );
+        assert!(mt.contains("data: •••••••• (changed)"), "{mt}");
+        assert!(matches!(
+            review(Some(&malformed_old), &malformed_old),
+            Outcome::Unchanged
+        ));
+    }
+
+    #[test]
+    fn checked_debug_redacts_secret_bodies() {
+        let secret_item = Checked {
+            label: "Secret s".into(),
+            body: json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": {
+                    "name": "s",
+                    "annotations": {
+                        "kubectl.kubernetes.io/last-applied-configuration": "{\"data\":{\"k\":\"c2VjcmV0\"}}"
+                    }
+                },
+                "data": {"k": "c2VjcmV0"},
+                "stringData": "plain-secret",
+            }),
+            outcome: Outcome::Unchanged,
+        };
+        let dbg = format!("{secret_item:?}");
+        assert!(!dbg.contains("c2VjcmV0"), "{dbg}");
+        assert!(!dbg.contains("plain-secret"), "{dbg}");
+        assert!(dbg.contains(REDACTED), "{dbg}");
+
+        // Redact even if `apiVersion` was omitted on a constructed `Checked`.
+        let no_api = Checked {
+            label: "Secret s".into(),
+            body: json!({"kind": "Secret", "data": {"k": "c2VjcmV0"}}),
+            outcome: Outcome::Unchanged,
+        };
+        let no_api_dbg = format!("{no_api:?}");
+        assert!(!no_api_dbg.contains("c2VjcmV0"), "{no_api_dbg}");
+        assert!(no_api_dbg.contains(REDACTED), "{no_api_dbg}");
+
+        let cm_item = Checked {
+            label: "ConfigMap a".into(),
+            body: cm(json!({"k": "visible"})),
+            outcome: Outcome::Unchanged,
+        };
+        assert!(format!("{cm_item:?}").contains("visible"));
     }
 
     #[test]
