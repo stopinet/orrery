@@ -4,22 +4,19 @@
 //! back through the shared `Store`, the cluster-info watch channel or oneshot
 //! receivers (all runtime-agnostic, so the GPUI executor can await them).
 
-use std::collections::{BTreeSet, HashMap};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::BTreeSet;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use k8s_openapi::api::core::v1::Pod;
-use kube::api::{Api, DeleteParams, Patch, PatchParams, PostParams, Preconditions};
+use kube::api::Api;
 use kube::core::DynamicObject;
 use orrery_connect::{ConnectionProvider, Direct};
-use orrery_core::actions::{Action, Arg, FIELD_MANAGER, Request};
-use orrery_core::{ClusterId, ClusterInfo, Kind, Object, ObjectKey, SessionState, Store};
+use orrery_core::{ClusterId, ClusterInfo, Kind, ObjectKey, SessionState, Store};
 use tokio::runtime::Runtime;
 use tokio::sync::{oneshot, watch};
 
-use crate::exec::{ShellRequest, ShellSession};
-use crate::forward::{ForwardInfo, PortForward};
+use crate::forward::PortForward;
 use crate::kubeconfig::{self, KubeconfigSet};
 use crate::logs::{LogRequest, LogSession};
 use crate::session::{ClusterSession, IDLE_WATCH_TIMEOUT, Shared, builtin_resource};
@@ -35,91 +32,10 @@ pub struct ClusterManager {
     /// (see [`orrery_core::actions::needs_unlock`]). Never saved.
     writable: Mutex<BTreeSet<ClusterId>>,
     /// What the cluster said the user may do (see [`Self::denied`]).
-    access: Arc<Mutex<AccessCache>>,
+    access: Arc<Mutex<access::AccessCache>>,
     /// Running port-forwards, until stopped or Orrery quits.
     forwards: Mutex<Vec<PortForward>>,
     next_forward: AtomicU64,
-}
-
-/// One question to the cluster: may the user `verb` `resource` of `group`
-/// (or its `subresource`, such as a pod's `exec`) in `namespace`? Asked per
-/// connection (`generation`): the account can be
-/// another one after any reconnect, a sign-in or a refreshed credential.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct AccessQuestion {
-    cluster: ClusterId,
-    generation: u64,
-    group: String,
-    resource: String,
-    subresource: Option<&'static str>,
-    namespace: Option<String>,
-    verb: &'static str,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum Answer {
-    Allowed,
-    Denied(String),
-    /// The question itself failed; asked again after [`ACCESS_TIMEOUT`], and
-    /// until then the action itself will tell.
-    Unknown,
-}
-
-/// Answers are kept for [`ACCESS_TTL`] (roles change rarely, and a refusal
-/// still reports itself) and asked again after that; a new connection asks
-/// anew (see [`AccessQuestion`]).
-#[derive(Default)]
-struct AccessCache {
-    entries: HashMap<AccessQuestion, Entry>,
-}
-
-#[derive(Default)]
-struct Entry {
-    /// The latest answer and when it came.
-    answer: Option<(Instant, Answer)>,
-    /// When the question was last sent, while unanswered.
-    asking: Option<Instant>,
-}
-
-const ACCESS_TTL: Duration = Duration::from_secs(300);
-/// A question still unanswered after this is asked again.
-const ACCESS_TIMEOUT: Duration = Duration::from_secs(30);
-
-impl AccessCache {
-    /// The answer to show now (the latest, even when old) and whether to ask
-    /// (again). Records that asking started when it says to ask.
-    fn lookup(&mut self, q: &AccessQuestion, now: Instant) -> (Option<Answer>, bool) {
-        let entry = self.entries.entry(q.clone()).or_default();
-        let fresh = entry.answer.as_ref().is_some_and(|(at, answer)| {
-            let keep = match answer {
-                Answer::Unknown => ACCESS_TIMEOUT,
-                _ => ACCESS_TTL,
-            };
-            now.duration_since(*at) < keep
-        });
-        let asking = entry
-            .asking
-            .is_some_and(|at| now.duration_since(at) < ACCESS_TIMEOUT);
-        let ask = !fresh && !asking;
-        if ask {
-            entry.asking = Some(now);
-        }
-        (entry.answer.as_ref().map(|(_, a)| a.clone()), ask)
-    }
-
-    /// Records the answer to `q`; questions of the cluster's older
-    /// connections are dropped.
-    fn answer(&mut self, q: AccessQuestion, answer: Answer, now: Instant) {
-        self.entries
-            .retain(|k, _| k.cluster != q.cluster || k.generation >= q.generation);
-        self.entries.insert(
-            q,
-            Entry {
-                answer: Some((now, answer)),
-                asking: None,
-            },
-        );
-    }
 }
 
 impl ClusterManager {
@@ -129,7 +45,20 @@ impl ClusterManager {
         Self::start_with(kubeconfig::load())
     }
 
-    pub fn start_with(set: KubeconfigSet) -> Arc<Self> {
+    /// Parses an inline kubeconfig YAML document and starts connecting its contexts.
+    pub fn start_from_yaml(yaml: &str, source: &std::path::Path) -> Result<Arc<Self>, String> {
+        let set = kubeconfig::from_yaml(yaml, source)?;
+        Ok(Self::start_with(set))
+    }
+
+    pub(crate) fn start_with(set: KubeconfigSet) -> Arc<Self> {
+        Self::start_with_providers(set, |_| Arc::new(Direct::new()))
+    }
+
+    pub(crate) fn start_with_providers(
+        set: KubeconfigSet,
+        mut make_provider: impl FnMut(&kubeconfig::ContextEntry) -> Arc<dyn ConnectionProvider>,
+    ) -> Arc<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("orrery-io")
@@ -155,7 +84,7 @@ impl ClusterManager {
             .map(|entry| {
                 // Every context gets its own provider instance. Only `Direct` exists in
                 // v0.1; per-context provider selection plugs in here.
-                let provider: Arc<dyn ConnectionProvider> = Arc::new(Direct::new());
+                let provider = make_provider(entry);
                 ClusterSession::new(
                     entry.clone(),
                     set.merged.clone(),
@@ -240,6 +169,24 @@ impl ClusterManager {
 
     fn session(&self, id: &ClusterId) -> Option<&Arc<ClusterSession>> {
         self.sessions.iter().find(|s| &s.id == id)
+    }
+
+    /// Stops active port-forwards, watches, and connection providers.
+    pub fn shutdown(&self) {
+        self.forwards.lock().unwrap().clear();
+        let sessions = self.sessions.clone();
+        let stop_all = async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                futures::future::join_all(sessions.iter().map(|s| s.stop())),
+            )
+            .await;
+        };
+        if tokio::runtime::Handle::try_current().is_err() {
+            self.runtime.block_on(stop_all);
+        } else {
+            self.runtime.spawn(stop_all);
+        }
     }
 
     pub fn retry(&self, id: &ClusterId) {
@@ -387,669 +334,6 @@ impl ClusterManager {
         rx
     }
 
-    /// Allows changes to a production cluster until [`Self::lock`] or quitting.
-    pub fn allow_changes(&self, cluster: &ClusterId) {
-        tracing::info!(target: "orrery::actions", cluster = %cluster, "changes allowed");
-        self.writable.lock().unwrap().insert(cluster.clone());
-    }
-
-    pub fn lock(&self, cluster: &ClusterId) {
-        tracing::info!(target: "orrery::actions", cluster = %cluster, "locked");
-        self.writable.lock().unwrap().remove(cluster);
-    }
-
-    /// Whether a production cluster was allowed changes (always false for
-    /// other clusters, which need no allowing).
-    pub fn changes_allowed(&self, cluster: &ClusterId) -> bool {
-        self.writable.lock().unwrap().contains(cluster)
-    }
-
-    /// Why nothing can be changed on `cluster` right now, if so: a production
-    /// cluster not allowed changes, the performance test cluster, or a
-    /// cluster that is not connected. [`Self::act`] refuses in these cases.
-    pub fn change_blocked(&self, cluster: &ClusterId) -> Option<&'static str> {
-        if self.is_synthetic(cluster) {
-            return Some("The performance test cluster cannot be changed");
-        }
-        if orrery_core::actions::needs_unlock(cluster) && !self.changes_allowed(cluster) {
-            return Some("Production is read-only until you allow changes");
-        }
-        match self.session(cluster) {
-            Some(s) if s.info().state.is_usable() => None,
-            _ => Some("The cluster is not connected"),
-        }
-    }
-
-    /// Why the cluster would refuse `action` on `key` for the user's account
-    /// (RBAC), if it said so: "Your account may not change deployments in
-    /// payments". Asks the cluster (a SelfSubjectAccessReview) the first time
-    /// and when the answer is old, and returns `None` until it answers or
-    /// when it cannot; the cluster-info channel fires once an answer comes.
-    /// Cheap to call on every frame.
-    pub fn denied(&self, key: &ObjectKey, action: Action) -> Option<String> {
-        // Run now reads the CronJob and creates a Job beside it: both are
-        // asked about.
-        let target = action.target_kind(key.kind);
-        if target != key.kind {
-            let job = ObjectKey::new(
-                key.cluster.clone(),
-                target,
-                key.namespace.as_deref(),
-                &key.name,
-            );
-            return self
-                .access_denied(key, "get", None)
-                .or_else(|| self.access_denied(&job, action.verb(), None));
-        }
-        self.access_denied(key, action.verb(), None)
-    }
-
-    /// Why a shell cannot be opened in pod `key` right now: changes are
-    /// blocked on its cluster (a shell can change anything in the
-    /// container, so it counts as a change), or the account may not exec.
-    /// Asks the cluster like [`Self::denied`].
-    pub fn shell_blocked(&self, key: &ObjectKey) -> Option<String> {
-        if let Some(why) = self.change_blocked(&key.cluster) {
-            return Some(why.to_string());
-        }
-        self.access_denied(key, "create", Some("exec"))
-    }
-
-    /// Opens a shell in `container` of pod `key`, in a terminal of `cols` by
-    /// `rows` cells. Refused, as an at once ended session, when
-    /// [`Self::change_blocked`] says so.
-    pub fn open_shell(
-        &self,
-        key: &ObjectKey,
-        container: &str,
-        cols: u16,
-        rows: u16,
-    ) -> (ShellSession, crate::exec::ShellEvents) {
-        if let Some(why) = self.change_blocked(&key.cluster) {
-            return ShellSession::failed(why.to_string());
-        }
-        if key.kind != Kind::Pod {
-            return ShellSession::failed("Shells only open on pods".into());
-        }
-        let Some(client) = self.session(&key.cluster).and_then(|s| s.client()) else {
-            return ShellSession::failed("The cluster is not connected".into());
-        };
-        let req = ShellRequest {
-            namespace: key.namespace.as_deref().unwrap_or_default().to_string(),
-            pod: key.name.to_string(),
-            container: container.to_string(),
-            cols,
-            rows,
-            attach: false,
-        };
-        ShellSession::start(client, self.runtime.handle(), req)
-    }
-
-    /// Why a debug container cannot be added to pod `key` right now: changes
-    /// are blocked on its cluster, or the account may not add ephemeral
-    /// containers or attach to them. Asks the cluster like [`Self::denied`].
-    pub fn debug_blocked(&self, key: &ObjectKey) -> Option<String> {
-        if let Some(why) = self.change_blocked(&key.cluster) {
-            return Some(why.to_string());
-        }
-        self.access_denied(key, "patch", Some("ephemeralcontainers"))
-            .or_else(|| self.access_denied(key, "create", Some("attach")))
-    }
-
-    /// Adds a debug container running `image` to pod `key`, sharing the
-    /// processes of `target`, and answers with its name once it runs (see
-    /// [`crate::debug`]). Refused when [`Self::change_blocked`] says so.
-    pub fn start_debug(
-        &self,
-        key: &ObjectKey,
-        target: &str,
-        image: &str,
-    ) -> oneshot::Receiver<Result<String, String>> {
-        let (tx, rx) = oneshot::channel();
-        if let Some(why) = self.change_blocked(&key.cluster) {
-            let _ = tx.send(Err(why.to_string()));
-            return rx;
-        }
-        if key.kind != Kind::Pod {
-            let _ = tx.send(Err("Debug containers can only be added to pods".into()));
-            return rx;
-        }
-        let image = image.trim();
-        if image.is_empty() {
-            let _ = tx.send(Err("The debug container needs an image".into()));
-            return rx;
-        }
-        let Some(client) = self.session(&key.cluster).and_then(|s| s.client()) else {
-            let _ = tx.send(Err("The cluster is not connected".into()));
-            return rx;
-        };
-        let expected_uid = self
-            .shared
-            .store
-            .get(key)
-            .map(|o| o.uid.clone())
-            .filter(|u| !u.is_empty());
-        let req = crate::debug::DebugRequest {
-            namespace: key.namespace.as_deref().unwrap_or_default().to_string(),
-            pod: key.name.to_string(),
-            expected_uid,
-            target: target.to_string(),
-            image: image.to_string(),
-        };
-        let api: Api<Pod> = Api::namespaced(client, &req.namespace);
-        self.runtime.spawn(async move {
-            let result = crate::debug::start(api, &req).await;
-            match &result {
-                Ok(name) => tracing::info!(
-                    target: "orrery::actions",
-                    pod = %req.pod, container = %name, "debug container running"
-                ),
-                Err(e) => tracing::warn!(
-                    target: "orrery::actions",
-                    pod = %req.pod, error = %e, "debug container refused"
-                ),
-            }
-            let _ = tx.send(result);
-        });
-        rx
-    }
-
-    /// Attaches to the shell of debug container `container` of pod `key`
-    /// (see [`Self::start_debug`]), like [`Self::open_shell`].
-    pub fn attach_debug(
-        &self,
-        key: &ObjectKey,
-        container: &str,
-        cols: u16,
-        rows: u16,
-    ) -> (ShellSession, crate::exec::ShellEvents) {
-        if let Some(why) = self.change_blocked(&key.cluster) {
-            return ShellSession::failed(why.to_string());
-        }
-        if key.kind != Kind::Pod {
-            return ShellSession::failed("Shells only open on pods".into());
-        }
-        let Some(client) = self.session(&key.cluster).and_then(|s| s.client()) else {
-            return ShellSession::failed("The cluster is not connected".into());
-        };
-        let req = ShellRequest {
-            namespace: key.namespace.as_deref().unwrap_or_default().to_string(),
-            pod: key.name.to_string(),
-            container: container.to_string(),
-            cols,
-            rows,
-            attach: true,
-        };
-        ShellSession::start(client, self.runtime.handle(), req)
-    }
-
-    /// Why ports of pod or Service `key` cannot be forwarded right now: the
-    /// cluster is not connected (or not a real one), or the account may not
-    /// forward to pods in its namespace. Forwarding reads, so it needs no
-    /// allowing on production clusters.
-    pub fn forward_blocked(&self, key: &ObjectKey) -> Option<String> {
-        if self.is_synthetic(&key.cluster) {
-            return Some("The performance test cluster has no ports to forward".into());
-        }
-        if !matches!(key.kind, Kind::Pod | Kind::Service) {
-            return Some("Only pods and Services can be forwarded".into());
-        }
-        match self.session(&key.cluster) {
-            Some(s) if s.info().state.is_usable() => {}
-            _ => return Some("The cluster is not connected".into()),
-        }
-        // A Service is forwarded to its pods, so it is the pods' permission;
-        // finding them reads the Service and its EndpointSlices.
-        let in_namespace = |kind| {
-            ObjectKey::new(
-                key.cluster.clone(),
-                kind,
-                key.namespace.as_deref(),
-                &key.name,
-            )
-        };
-        let denied = self.access_denied(&in_namespace(Kind::Pod), "create", Some("portforward"));
-        if key.kind != Kind::Service {
-            return denied;
-        }
-        denied
-            .or_else(|| self.access_denied(key, "get", None))
-            .or_else(|| self.access_denied(&in_namespace(Kind::EndpointSlice), "list", None))
-    }
-
-    /// Forwards 127.0.0.1:`local_port` (any free port for 0) to `port` of pod
-    /// or Service `key` until [`Self::stop_forward`] or Orrery quits. Without a local
-    /// port, the pod's port number is used when it is free (as
-    /// `kubectl port-forward` does), else any free port.
-    pub fn start_forward(
-        &self,
-        key: &ObjectKey,
-        port: u16,
-        local_port: Option<u16>,
-    ) -> Result<ForwardInfo, String> {
-        if self.is_synthetic(&key.cluster) {
-            return Err("The performance test cluster has no ports to forward".into());
-        }
-        if !matches!(key.kind, Kind::Pod | Kind::Service) {
-            return Err("Only pods and Services can be forwarded".into());
-        }
-        let session = self
-            .session(&key.cluster)
-            .filter(|s| s.info().state.is_usable() && s.client().is_some())
-            .ok_or("The cluster is not connected")?
-            .clone();
-        let client: crate::forward::ClientSource = Arc::new(move || session.client());
-        let id = self.next_forward.fetch_add(1, Ordering::Relaxed);
-        let shared = self.shared.clone();
-        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || shared.notify_info());
-        let start = |local| {
-            PortForward::start(
-                client.clone(),
-                self.runtime.handle(),
-                id,
-                key.clone(),
-                port,
-                local,
-                notify.clone(),
-            )
-        };
-        let forward = match local_port {
-            Some(local) => start(local)?,
-            // Ports below 1024 need privileges; taken ones fail too.
-            None => start(port).or_else(|_| start(0))?,
-        };
-        let info = forward.info();
-        self.forwards.lock().unwrap().push(forward);
-        self.shared.notify_info();
-        Ok(info)
-    }
-
-    /// The running forwards, oldest first.
-    pub fn forwards(&self) -> Vec<ForwardInfo> {
-        self.forwards
-            .lock()
-            .unwrap()
-            .iter()
-            .map(PortForward::info)
-            .collect()
-    }
-
-    pub fn stop_forward(&self, id: u64) {
-        self.forwards.lock().unwrap().retain(|f| f.info().id != id);
-        self.shared.notify_info();
-    }
-
-    /// Why the account may not `verb` the resource of `key` (or its
-    /// `subresource`), as far as the cluster said; see [`Self::denied`].
-    fn access_denied(
-        &self,
-        key: &ObjectKey,
-        verb: &'static str,
-        subresource: Option<&'static str>,
-    ) -> Option<String> {
-        if self.is_synthetic(&key.cluster) {
-            return None;
-        }
-        let session = self.session(&key.cluster)?.clone();
-        if !session.info().state.is_usable() {
-            return None;
-        }
-        // The generation before the client: a client of a newer connection
-        // than the question says is harmless, an older one is not.
-        let generation = session.generation();
-        let client = session.client()?;
-        let ar = resource(&session, key.kind)?;
-        let q = AccessQuestion {
-            cluster: key.cluster.clone(),
-            generation,
-            group: ar.group.clone(),
-            resource: ar.plural.clone(),
-            subresource,
-            namespace: key.namespace.as_deref().map(str::to_string),
-            verb,
-        };
-        let (shown, ask) = self.access.lock().unwrap().lookup(&q, Instant::now());
-        if ask {
-            let cache = self.access.clone();
-            let shared = self.shared.clone();
-            self.runtime.spawn(async move {
-                let answer = review(client, &q).await;
-                if let Answer::Unknown = answer {
-                    tracing::debug!(
-                        target: "orrery::actions",
-                        cluster = %q.cluster, resource = %q.resource,
-                        "access review failed"
-                    );
-                }
-                // An answer for a connection that has since been replaced is
-                // not the current account's.
-                if session.generation() == q.generation {
-                    cache.lock().unwrap().answer(q, answer, Instant::now());
-                    shared.notify_info();
-                }
-            });
-        }
-        match shown {
-            Some(Answer::Denied(why)) => Some(why),
-            _ => None,
-        }
-    }
-
-    /// Sends one of the few changes Orrery makes (see [`orrery_core::actions`])
-    /// and reports whether the cluster accepted it. Every attempt and its
-    /// outcome is logged. The caller asks the user first; a change the
-    /// cluster or the object cannot take right now (see
-    /// [`Self::change_blocked`] and [`Action::blocked`]) is refused here too.
-    pub fn act(
-        &self,
-        obj: &Object,
-        action: Action,
-        arg: Option<Arg>,
-    ) -> oneshot::Receiver<Result<(), String>> {
-        let (tx, rx) = oneshot::channel();
-        let key = obj.key.clone();
-        if !action.kinds().contains(&key.kind) {
-            let _ = tx.send(Err(format!(
-                "{} does not apply to {}",
-                action.label(),
-                key.kind.meta().kind
-            )));
-            return rx;
-        }
-        if let Some(why) = self.change_blocked(&key.cluster) {
-            let _ = tx.send(Err(why.to_string()));
-            return rx;
-        }
-        if obj.uid.trim().is_empty() {
-            let _ = tx.send(Err("The object has no uid; cannot guard the change".into()));
-            return rx;
-        }
-        if action == Action::Scale
-            && let Some(Arg::Replicas(n)) = &arg
-            && *n > orrery_core::actions::MAX_REPLICAS
-        {
-            let _ = tx.send(Err(format!(
-                "Replicas cannot exceed {}",
-                orrery_core::actions::MAX_REPLICAS
-            )));
-            return rx;
-        }
-        let now = orrery_core::time::format_rfc3339(orrery_core::time::now_unix());
-        let Some(request) = action.request(obj, &now, arg.as_ref()) else {
-            let _ = tx.send(Err(format!(
-                "{} needs a value it was not given",
-                action.label()
-            )));
-            return rx;
-        };
-        // Checked against the object as the store has it now (the caller's
-        // copy may predate a pause, say); the uid guard below still comes
-        // from the caller's copy.
-        let live = self.shared.store.get(&key);
-        if let Some(why) = self
-            .change_blocked(&key.cluster)
-            .or_else(|| action.blocked(live.as_deref().unwrap_or(obj)))
-        {
-            let _ = tx.send(Err(why.to_string()));
-            return rx;
-        }
-        let Some(session) = self.session(&key.cluster).cloned() else {
-            let _ = tx.send(Err("The cluster is not in the kubeconfig".into()));
-            return rx;
-        };
-        tracing::info!(
-            target: "orrery::actions",
-            cluster = %key.cluster, kind = key.kind.meta().kind,
-            namespace = key.namespace(), name = %key.name, action = action.label(),
-            "sending"
-        );
-        self.runtime.spawn(async move {
-            let result = async {
-                let api = dynamic_api(&session, key.kind, key.namespace.as_deref())?;
-                match request {
-                    Request::MergePatch(body) => {
-                        let params = PatchParams {
-                            field_manager: Some(FIELD_MANAGER.into()),
-                            ..Default::default()
-                        };
-                        api.patch(&key.name, &params, &Patch::Merge(&body))
-                            .await
-                            .map(drop)
-                    }
-                    Request::StrategicPatch(body) => {
-                        let params = PatchParams {
-                            field_manager: Some(FIELD_MANAGER.into()),
-                            ..Default::default()
-                        };
-                        api.patch(&key.name, &params, &Patch::Strategic(&body))
-                            .await
-                            .map(drop)
-                    }
-                    Request::Delete { uid } => {
-                        let params = DeleteParams {
-                            preconditions: Some(Preconditions {
-                                uid: Some(uid),
-                                resource_version: None,
-                            }),
-                            ..Default::default()
-                        };
-                        api.delete(&key.name, &params).await.map(drop)
-                    }
-                    Request::CreateJobFrom { uid } => {
-                        // The job template is read fresh, from the CronJob
-                        // the dialog was about.
-                        let cron = api.get(&key.name).await.map_err(|e| action_error(&e))?;
-                        if cron.metadata.uid.as_deref() != Some(uid.as_str()) {
-                            return Err(STALE.to_string());
-                        }
-                        let cron = serde_json::to_value(&cron).map_err(|e| e.to_string())?;
-                        let job = orrery_core::actions::job_from_cron(&cron)
-                            .ok_or("The CronJob has no job template")?;
-                        let job: DynamicObject =
-                            serde_json::from_value(job).map_err(|e| e.to_string())?;
-                        let jobs = dynamic_api(&session, Kind::Job, key.namespace.as_deref())?;
-                        let params = PostParams {
-                            field_manager: Some(FIELD_MANAGER.into()),
-                            ..Default::default()
-                        };
-                        jobs.create(&params, &job).await.map(drop)
-                    }
-                }
-                .map_err(|e| action_error(&e))
-            }
-            .await;
-            match &result {
-                Ok(()) => tracing::info!(
-                    target: "orrery::actions",
-                    cluster = %key.cluster, kind = key.kind.meta().kind,
-                    namespace = key.namespace(), name = %key.name, action = action.label(),
-                    "accepted"
-                ),
-                Err(e) => tracing::warn!(
-                    target: "orrery::actions",
-                    cluster = %key.cluster, kind = key.kind.meta().kind,
-                    namespace = key.namespace(), name = %key.name, action = action.label(),
-                    error = %e, "refused"
-                ),
-            }
-            let _ = tx.send(result);
-        });
-        rx
-    }
-
-    /// Why `key`'s YAML cannot be edited right now: changes are blocked on
-    /// its cluster, the kind is not edited here (see
-    /// [`orrery_core::edit::not_editable`]), or the account may not update
-    /// it. Asks the cluster like [`Self::denied`].
-    pub fn edit_blocked(&self, key: &ObjectKey) -> Option<String> {
-        // What allowing changes would not fix comes first: told "read-only"
-        // the user would allow changes only to be refused again.
-        self.edit_denied(key)
-            .or_else(|| self.change_blocked(&key.cluster).map(str::to_string))
-    }
-
-    /// Why `key` could not be edited even with changes allowed: the kind
-    /// is not edited here, or the account may not update it (asked like
-    /// [`Self::denied`]).
-    pub fn edit_denied(&self, key: &ObjectKey) -> Option<String> {
-        if let Some(why) = orrery_core::edit::not_editable(key.kind) {
-            return Some(why.to_string());
-        }
-        self.access_denied(key, "update", None)
-    }
-
-    /// Sends an edited object (from [`orrery_core::edit::prepare`]) as an
-    /// update of `key`; with `dry_run` the cluster only checks it (its
-    /// validation and admission run, nothing is stored). Refused when
-    /// [`Self::edit_blocked`] says so, and by the cluster when the object
-    /// changed since the edit started.
-    pub fn update_object(
-        &self,
-        key: &ObjectKey,
-        body: serde_json::Value,
-        dry_run: bool,
-    ) -> oneshot::Receiver<Result<(), String>> {
-        let (tx, rx) = oneshot::channel();
-        let blocked =
-            orrery_core::edit::not_editable(key.kind).or_else(|| self.change_blocked(&key.cluster));
-        if let Some(why) = blocked {
-            let _ = tx.send(Err(why.to_string()));
-            return rx;
-        }
-        if let Err(why) = validate_update_body(key, &body) {
-            let _ = tx.send(Err(why));
-            return rx;
-        }
-        let Some(session) = self.session(&key.cluster).cloned() else {
-            let _ = tx.send(Err("The cluster is not in the kubeconfig".into()));
-            return rx;
-        };
-        let key = key.clone();
-        if !dry_run {
-            tracing::info!(
-                target: "orrery::actions",
-                cluster = %key.cluster, kind = key.kind.meta().kind,
-                namespace = key.namespace(), name = %key.name, "sending edit"
-            );
-        }
-        self.runtime.spawn(async move {
-            let result = async {
-                let api = dynamic_api(&session, key.kind, key.namespace.as_deref())?;
-                let obj: DynamicObject = serde_json::from_value(body)
-                    .map_err(|e| format!("The object cannot be sent: {e}"))?;
-                let params = PostParams {
-                    dry_run,
-                    field_manager: Some(FIELD_MANAGER.into()),
-                };
-                api.replace(&key.name, &params, &obj)
-                    .await
-                    .map(drop)
-                    .map_err(|e| edit_error(&e))
-            }
-            .await;
-            if !dry_run {
-                match &result {
-                    Ok(()) => tracing::info!(
-                        target: "orrery::actions",
-                        cluster = %key.cluster, kind = key.kind.meta().kind,
-                        namespace = key.namespace(), name = %key.name, "edit accepted"
-                    ),
-                    Err(e) => tracing::warn!(
-                        target: "orrery::actions",
-                        cluster = %key.cluster, kind = key.kind.meta().kind,
-                        namespace = key.namespace(), name = %key.name, error = %e,
-                        "edit refused"
-                    ),
-                }
-            }
-            let _ = tx.send(result);
-        });
-        rx
-    }
-
-    /// Why a file cannot be checked against `cluster` right now: the
-    /// performance test cluster, or one that is not connected. A read-only
-    /// production cluster can be checked (a dry run stores nothing); only
-    /// [`Self::apply_checked`] needs changes allowed.
-    pub fn check_blocked(&self, cluster: &ClusterId) -> Option<&'static str> {
-        if self.is_synthetic(cluster) {
-            return Some("The performance test cluster cannot be changed");
-        }
-        match self.session(cluster) {
-            Some(s) if s.info().state.is_usable() => None,
-            _ => Some("The cluster is not connected"),
-        }
-    }
-
-    /// Checks the objects of a file (from [`orrery_core::apply::parse`])
-    /// against `cluster` in dry runs; see [`crate::apply::check`].
-    pub fn check_apply(
-        &self,
-        cluster: &ClusterId,
-        objects: Vec<serde_json::Value>,
-        namespace: String,
-        force: bool,
-    ) -> oneshot::Receiver<Result<Vec<orrery_core::apply::Checked>, String>> {
-        let (tx, rx) = oneshot::channel();
-        let client = match self.check_blocked(cluster) {
-            Some(why) => Err(why.to_string()),
-            None => self
-                .session(cluster)
-                .and_then(|s| s.client())
-                .ok_or_else(|| "The cluster is not connected".to_string()),
-        };
-        let client = match client {
-            Ok(c) => c,
-            Err(why) => {
-                let _ = tx.send(Err(why));
-                return rx;
-            }
-        };
-        self.runtime.spawn(async move {
-            let checked = crate::apply::check(client, objects, &namespace, force).await;
-            let _ = tx.send(Ok(checked));
-        });
-        rx
-    }
-
-    /// Applies the checked objects that change something (see
-    /// [`crate::apply::send`]): each one's result, in order. Refused as a
-    /// whole when [`Self::change_blocked`] says so.
-    #[allow(clippy::type_complexity)]
-    pub fn apply_checked(
-        &self,
-        cluster: &ClusterId,
-        checked: Vec<orrery_core::apply::Checked>,
-        namespace: String,
-        force: bool,
-    ) -> oneshot::Receiver<Result<Vec<(String, Result<(), String>)>, String>> {
-        let (tx, rx) = oneshot::channel();
-        let client = match self.change_blocked(cluster) {
-            Some(why) => Err(why.to_string()),
-            None => self
-                .session(cluster)
-                .and_then(|s| s.client())
-                .ok_or_else(|| "The cluster is not connected".to_string()),
-        };
-        let client = match client {
-            Ok(c) => c,
-            Err(why) => {
-                let _ = tx.send(Err(why));
-                return rx;
-            }
-        };
-        let sends = checked.iter().filter(|c| c.outcome.sends()).count();
-        tracing::info!(
-            target: "orrery::actions",
-            cluster = %cluster, objects = sends, force, "applying a file"
-        );
-        self.runtime.spawn(async move {
-            let sent = crate::apply::send(client, checked, &namespace, force).await;
-            let _ = tx.send(Ok(sent));
-        });
-        rx
-    }
-
     fn is_synthetic(&self, id: &ClusterId) -> bool {
         self.synthetic.as_ref().is_some_and(|s| &s.id == id)
     }
@@ -1084,119 +368,8 @@ impl ClusterManager {
     }
 }
 
-/// Ensures an update payload carries its optimistic-concurrency guards and
-/// targets the expected object even if a caller bypassed `edit::prepare`.
-fn validate_update_body(key: &ObjectKey, body: &serde_json::Value) -> Result<(), String> {
-    let field = |p: &str| {
-        body.pointer(p)
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-    };
-    if field("/metadata/uid").is_none() || field("/metadata/resourceVersion").is_none() {
-        return Err("The edited object is missing its uid or resourceVersion".into());
-    }
-    if field("/metadata/name") != Some(key.name.as_ref()) {
-        return Err("The edited object's name does not match the target".into());
-    }
-    if key.kind.meta().namespaced && field("/metadata/namespace") != key.namespace.as_deref() {
-        return Err("The edited object's namespace does not match the target".into());
-    }
-    Ok(())
-}
-
 /// A workload and the ReplicaSets or ControllerRevisions next to it.
 pub type Revisions = Result<(serde_json::Value, Vec<serde_json::Value>), String>;
-
-/// An action refused by its uid guard.
-const STALE: &str =
-    "The object was deleted and created again since the page loaded; nothing was changed";
-
-/// A short reason for a refused change: the API server's message where there
-/// is one ("pods \"web\" is forbidden: User ... cannot delete ..."), not the
-/// whole error chain.
-pub(crate) fn action_error(err: &kube::Error) -> String {
-    match err {
-        // The uid guard: the object was deleted and created again (a patch
-        // is refused as changing the uid, a delete fails its precondition).
-        kube::Error::Api(status)
-            if (status.code == 422 && status.message.contains("metadata.uid"))
-                || (status.code == 409
-                    && (status.message.contains("Precondition failed: UID")
-                        || status.message.contains("UID in the precondition"))) =>
-        {
-            STALE.into()
-        }
-        kube::Error::Api(status) if status.code == 409 && status.reason == "Conflict" => {
-            format!("{}; nothing was changed", capitalized(&status.message))
-        }
-        kube::Error::Api(status) if !status.message.is_empty() => capitalized(&status.message),
-        other => capitalized(&crate::session::error_chain(other)),
-    }
-}
-
-/// What an edit's refusal means for the user.
-fn edit_error(err: &kube::Error) -> String {
-    match err {
-        kube::Error::Api(status)
-            if status.code == 409 && status.message.contains("the object has been modified") =>
-        {
-            CHANGED_MEANWHILE.into()
-        }
-        other => action_error(other),
-    }
-}
-
-/// An edit refused because the object changed after the edit started.
-pub const CHANGED_MEANWHILE: &str =
-    "The object changed on the cluster since you started editing; nothing was saved";
-
-/// `text` with a capital first letter: refusals are shown as a sentence of
-/// their own. The API server's messages start in lower case ("pods \"web\" is
-/// forbidden: ...").
-pub(crate) fn capitalized(text: &str) -> String {
-    let mut chars = text.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().chain(chars).collect(),
-        None => String::new(),
-    }
-}
-
-/// Asks the cluster whether the user may do what `q` asks.
-async fn review(client: kube::Client, q: &AccessQuestion) -> Answer {
-    use k8s_openapi::api::authorization::v1::{
-        ResourceAttributes, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec,
-    };
-    let review = SelfSubjectAccessReview {
-        spec: SelfSubjectAccessReviewSpec {
-            resource_attributes: Some(ResourceAttributes {
-                group: Some(q.group.clone()),
-                resource: Some(q.resource.clone()),
-                subresource: q.subresource.map(str::to_string),
-                namespace: q.namespace.clone(),
-                verb: Some(q.verb.into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let api: Api<SelfSubjectAccessReview> = Api::all(client);
-    match api.create(&Default::default(), &review).await {
-        Ok(r) => match r.status {
-            Some(st) if st.allowed => Answer::Allowed,
-            // Not allowed by any authorizer; `denied` alone is an explicit
-            // no, but both mean the request would fail.
-            Some(_) => Answer::Denied(orrery_core::actions::denial(
-                q.verb,
-                &q.resource,
-                q.subresource,
-                q.namespace.as_deref(),
-            )),
-            None => Answer::Unknown,
-        },
-        Err(_) => Answer::Unknown,
-    }
-}
 
 /// The API resource serving `kind` on the session's cluster.
 fn resource(session: &ClusterSession, kind: Kind) -> Option<kube::discovery::ApiResource> {
@@ -1232,139 +405,36 @@ fn match_labels(owner: &serde_json::Value) -> Option<String> {
 
 impl Drop for ClusterManager {
     fn drop(&mut self) {
-        // Don't block app shutdown on in-flight requests.
+        self.forwards.lock().unwrap().clear();
+        let sessions = self.sessions.clone();
+        let stop_all = async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                futures::future::join_all(sessions.iter().map(|s| s.stop())),
+            )
+            .await;
+        };
         let rt = std::mem::replace(
             &mut self.runtime,
             tokio::runtime::Builder::new_current_thread()
                 .build()
                 .expect("runtime"),
         );
-        rt.shutdown_background();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn question(ns: &str) -> AccessQuestion {
-        AccessQuestion {
-            cluster: ClusterId::new("dev"),
-            generation: 1,
-            group: "apps".into(),
-            resource: "deployments".into(),
-            subresource: None,
-            namespace: Some(ns.into()),
-            verb: "patch",
+        if tokio::runtime::Handle::try_current().is_err() {
+            rt.block_on(stop_all);
+            // Don't block app shutdown on lingering in-flight requests.
+            rt.shutdown_background();
+        } else {
+            rt.spawn(stop_all);
+            rt.shutdown_timeout(Duration::from_secs(2));
         }
     }
-
-    #[test]
-    fn access_is_asked_once_kept_a_while_and_asked_again_when_old() {
-        let mut cache = AccessCache::default();
-        let t0 = Instant::now();
-        let q = question("payments");
-        // First look: nothing to show, ask.
-        assert_eq!(cache.lookup(&q, t0), (None, true));
-        // While asking: do not ask again.
-        assert_eq!(cache.lookup(&q, t0 + Duration::from_secs(1)), (None, false));
-        // An answer that never came is asked again.
-        assert_eq!(cache.lookup(&q, t0 + ACCESS_TIMEOUT), (None, true));
-        let denied = Answer::Denied("no".into());
-        cache.answer(q.clone(), denied.clone(), t0);
-        assert_eq!(
-            cache.lookup(&q, t0 + Duration::from_secs(60)),
-            (Some(denied.clone()), false)
-        );
-        // Old: still shown while it is asked again, and not asked twice.
-        assert_eq!(
-            cache.lookup(&q, t0 + ACCESS_TTL),
-            (Some(denied.clone()), true)
-        );
-        assert_eq!(
-            cache.lookup(&q, t0 + ACCESS_TTL),
-            (Some(denied.clone()), false)
-        );
-        // Other namespaces are separate questions, and so are subresources.
-        assert_eq!(cache.lookup(&question("web"), t0), (None, true));
-        let exec = AccessQuestion {
-            subresource: Some("exec"),
-            ..q.clone()
-        };
-        assert_eq!(cache.lookup(&exec, t0), (None, true));
-        // A failed question is asked again soon, not after the full TTL.
-        let other = question("other");
-        assert_eq!(cache.lookup(&other, t0), (None, true));
-        cache.answer(other.clone(), Answer::Unknown, t0);
-        assert_eq!(
-            cache.lookup(&other, t0 + Duration::from_secs(1)),
-            (Some(Answer::Unknown), false)
-        );
-        assert_eq!(
-            cache.lookup(&other, t0 + ACCESS_TIMEOUT),
-            (Some(Answer::Unknown), true)
-        );
-        // A new connection asks anew, and its first answer drops those of
-        // older connections.
-        let reconnected = AccessQuestion {
-            generation: 2,
-            ..q.clone()
-        };
-        assert_eq!(cache.lookup(&reconnected, t0), (None, true));
-        cache.answer(reconnected.clone(), Answer::Allowed, t0);
-        assert!(cache.entries.keys().all(|k| k.generation == 2));
-        assert_eq!(
-            cache.lookup(&reconnected, t0),
-            (Some(Answer::Allowed), false)
-        );
-    }
-
-    #[test]
-    fn refusals_read_as_sentences() {
-        assert_eq!(
-            capitalized("pods \"web\" is forbidden"),
-            "Pods \"web\" is forbidden"
-        );
-        assert_eq!(capitalized("éclair"), "Éclair");
-        assert_eq!(capitalized(""), "");
-    }
-
-    #[test]
-    fn update_body_requires_uid_rv_and_matching_target() {
-        let key = ObjectKey::new(ClusterId::new("a"), Kind::ConfigMap, Some("default"), "cfg");
-        let ok = serde_json::json!({
-            "metadata": {
-                "name": "cfg",
-                "namespace": "default",
-                "uid": "u-1",
-                "resourceVersion": "42"
-            }
-        });
-        assert!(validate_update_body(&key, &ok).is_ok());
-
-        let missing_uid = serde_json::json!({
-            "metadata": {"name": "cfg", "namespace": "default", "resourceVersion": "42"}
-        });
-        assert!(validate_update_body(&key, &missing_uid).is_err());
-
-        let wrong_name = serde_json::json!({
-            "metadata": {
-                "name": "other",
-                "namespace": "default",
-                "uid": "u-1",
-                "resourceVersion": "42"
-            }
-        });
-        assert!(validate_update_body(&key, &wrong_name).is_err());
-
-        let wrong_ns = serde_json::json!({
-            "metadata": {
-                "name": "cfg",
-                "namespace": "other",
-                "uid": "u-1",
-                "resourceVersion": "42"
-            }
-        });
-        assert!(validate_update_body(&key, &wrong_ns).is_err());
-    }
 }
+
+mod access;
+mod mutate;
+#[cfg(test)]
+mod tests;
+
+pub use mutate::CHANGED_MEANWHILE;
+pub(crate) use mutate::{action_error, capitalized};
