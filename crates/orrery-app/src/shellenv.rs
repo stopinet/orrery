@@ -13,9 +13,10 @@
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
 use std::ffi::OsString;
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Hidden flag: print the environment for [`capture`] and exit.
@@ -100,6 +101,56 @@ pub fn import() -> Outcome {
     }
 }
 
+/// Creates a private temporary file for capturing shell output without
+/// spawning a reader thread (so `import()` remains single-threaded when it
+/// calls `std::env::set_var`). On Unix the path is unlinked immediately after
+/// creation so no file lingers on disk even if the process is killed.
+struct CaptureFile {
+    file: std::fs::File,
+    #[cfg(not(unix))]
+    path: std::path::PathBuf,
+}
+
+impl CaptureFile {
+    fn create() -> Result<Self, String> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        for _ in 0..16 {
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!("orrery-shellenv-{pid}-{n}.tmp"));
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                opts.mode(0o600);
+            }
+            match opts.open(&path) {
+                Ok(file) => {
+                    #[cfg(unix)]
+                    let _ = std::fs::remove_file(&path);
+                    return Ok(Self {
+                        file,
+                        #[cfg(not(unix))]
+                        path,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("cannot create temp file: {e}")),
+            }
+        }
+        Err("cannot create unique temp file".into())
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for CaptureFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// Runs `shell` as an interactive login shell (so both `~/.zprofile` and
 /// `~/.zshrc` count) that runs `exe` with [`PRINT_FLAG`], and returns the
 /// variables it printed, without [`SKIP`]. Gives up after `timeout`.
@@ -108,35 +159,45 @@ fn capture(
     exe: &Path,
     timeout: Duration,
 ) -> Result<Vec<(OsString, OsString)>, String> {
+    let mut cap = CaptureFile::create()?;
+    let writer = cap
+        .file
+        .try_clone()
+        .map_err(|e| format!("cannot clone temp file: {e}"))?;
     let mut command = Command::new(shell);
-    // Its own process group, so a timeout ends whatever the shell started too.
+    // A new session gives the shell its own process group (so a timeout ends
+    // whatever it started too) and detaches it from any controlling terminal
+    // (so `bash -l -i` / `zsh -l -i` does not stop on SIGTTIN/SIGTTOU).
     #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    {
+        use std::os::unix::process::CommandExt as _;
+        // SAFETY: `setsid(2)` is POSIX async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                unsafe extern "C" {
+                    fn setsid() -> i32;
+                }
+                if setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    // Writing to a regular file rather than a pipe avoids spawning a reader
+    // thread (which would still be alive during `unsafe { set_var }` if a
+    // startup job kept the fd open) and never blocks on lingering jobs once
+    // the shell itself has exited.
     let mut child = command
         .args(["-l", "-i", "-c"])
         .arg(format!("\"${EXE_VAR}\" {PRINT_FLAG}"))
         .env(EXE_VAR, exe)
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::from(writer))
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("cannot start it: {e}"))?;
-    // Read on a thread and hand over chunks, so that a job the shell's startup
-    // files leave running with our pipe as its stdout cannot keep us waiting:
-    // what the shell printed is in the pipe by the time it exits.
-    let mut stdout = child.stdout.take().expect("stdout is piped");
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 16 * 1024];
-        while let Ok(n @ 1..) = stdout.read(&mut buf) {
-            if tx.send(buf[..n].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
     let deadline = Instant::now() + timeout;
-    let mut out = Vec::new();
-    let mut eof = false;
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             break status;
@@ -151,17 +212,13 @@ fn capture(
             let _ = child.wait();
             return Err(format!("no answer within {} s", timeout.as_secs()));
         }
-        match rx.recv_timeout(Duration::from_millis(10)) {
-            Ok(chunk) => out.extend(chunk),
-            Err(_) if eof => std::thread::sleep(Duration::from_millis(10)),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => eof = true,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-        }
+        std::thread::sleep(Duration::from_millis(10));
     };
-    // The rest of the output, until the reader goes quiet.
-    while let Ok(chunk) = rx.recv_timeout(Duration::from_millis(50)) {
-        out.extend(chunk);
-    }
+    let mut out = Vec::new();
+    cap.file
+        .seek(SeekFrom::Start(0))
+        .and_then(|_| cap.file.read_to_end(&mut out))
+        .map_err(|e| format!("cannot read shell output: {e}"))?;
     parse(&out).ok_or_else(|| format!("it printed no environment ({status})"))
 }
 

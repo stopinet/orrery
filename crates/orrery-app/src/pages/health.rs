@@ -74,12 +74,7 @@ impl HealthPage {
         let scope = s.scope_in(self.pane);
         let store = s.store.clone();
         let mut fp = store.fingerprint(&scope, Kind::Pod, true);
-        for k in [
-            Kind::Node,
-            Kind::Event,
-            Kind::HelmRelease,
-            Kind::Kustomization,
-        ] {
+        for k in [Kind::Node, Kind::Event].into_iter().chain(Kind::FLUX) {
             fp = fp
                 .wrapping_mul(31)
                 .wrapping_add(store.fingerprint(&scope, k, false));
