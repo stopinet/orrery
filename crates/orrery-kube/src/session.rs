@@ -311,12 +311,20 @@ impl ClusterSession {
         }
     }
 
-    /// Stops the supervisor, aborts all watches, drops the client, and tears down
-    /// the connection provider.
+    /// Stops the supervisor, aborts all watches, bumps the connection generation,
+    /// drops the client, and tears down the connection provider.
     pub(crate) async fn stop(&self) {
-        if let Some(task) = self.supervisor.lock().unwrap().take() {
+        let task = self.supervisor.lock().unwrap().take();
+        self.halt_watches();
+        if let Some(task) = task {
             task.abort();
+            let _ = task.await;
         }
+        self.provider.stop().await;
+    }
+
+    /// Tears down watches, client, and connection provider on disconnect or auth expiry.
+    async fn disconnect(&self) {
         self.halt_watches();
         self.provider.stop().await;
     }
@@ -367,14 +375,12 @@ impl ClusterSession {
                                     self.set_state(state, Some(msg));
                                     continue;
                                 }
-                                self.halt_watches();
-                                self.provider.stop().await;
+                                self.disconnect().await;
                                 self.set_state(state, Some(msg));
                                 break;
                             }
                             Err(_) => {
-                                self.halt_watches();
-                                self.provider.stop().await;
+                                self.disconnect().await;
                                 self.set_state(
                                     SessionState::Offline,
                                     Some("API server timed out".into()),
@@ -386,8 +392,7 @@ impl ClusterSession {
                 }
                 Err((state, msg)) => {
                     if !state.is_usable() {
-                        self.halt_watches();
-                        self.provider.stop().await;
+                        self.disconnect().await;
                     }
                     self.set_state(state, Some(msg));
                     if state == SessionState::AuthExpired {
@@ -410,10 +415,11 @@ impl ClusterSession {
         }
     }
 
-    /// Aborts active watch tasks and drops the stale client when the session
-    /// goes offline or loses auth, while preserving the wanted watch set so
-    /// the next successful `connect()` resumes them.
+    /// Aborts active watch tasks, bumps the generation so in-flight discovery and
+    /// metrics pollers exit, and drops the stale client while preserving the wanted
+    /// watch set so the next successful `connect()` resumes them.
     fn halt_watches(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
         *self.client.write().unwrap() = None;
         let mut watches = self.watches.lock().unwrap();
         for w in watches.values_mut() {

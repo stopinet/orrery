@@ -115,54 +115,18 @@ impl DetailPage {
 
     fn owner_link(&self, o: &Object, cx: &mut Context<Self>) -> AnyElement {
         let store = self.state.read(cx).store.clone();
-        let Some(top) = orrery_core::owners::top_owner(&store, o) else {
+        let Some(target) = orrery_core::owners::owner_target(&store, o) else {
             return div().text_color(c(MUTED)).child("–").into_any_element();
         };
-        let (key, label) = match top {
-            orrery_core::owners::OwnerStep::Found(obj) => (
-                obj.key.clone(),
-                format!("{} {}", obj.key.kind.kind_name(), obj.name()),
-            ),
-            orrery_core::owners::OwnerStep::Unresolved {
-                owner,
-                kind: Some(Kind::ReplicaSet),
-                namespace,
-            } => {
-                // ReplicaSet not loaded yet: derive the Deployment name from its hash suffix.
-                let name = owner
-                    .name
-                    .rsplit_once('-')
-                    .map(|(b, _)| b.to_string())
-                    .unwrap_or(owner.name);
-                (
-                    ObjectKey::new(
-                        o.key.cluster.clone(),
-                        Kind::Deployment,
-                        namespace.as_deref(),
-                        &name,
-                    ),
-                    format!("Deployment {name}"),
-                )
+        let (key, label) = match target {
+            orrery_core::owners::OwnerTarget::Key(key) => {
+                let label = format!("{} {}", key.kind.kind_name(), key.name);
+                (key, label)
             }
-            orrery_core::owners::OwnerStep::Unresolved {
-                owner,
-                kind: Some(kind),
-                namespace,
-            } => (
-                ObjectKey::new(
-                    o.key.cluster.clone(),
-                    kind,
-                    namespace.as_deref(),
-                    &owner.name,
-                ),
-                format!("{} {}", kind.kind_name(), owner.name),
-            ),
-            orrery_core::owners::OwnerStep::Unresolved {
-                owner, kind: None, ..
-            } => {
+            orrery_core::owners::OwnerTarget::Custom { kind, name } => {
                 return div()
                     .text_color(c(TEXT))
-                    .child(format!("{} {}", owner.kind, owner.name))
+                    .child(format!("{kind} {name}"))
                     .into_any_element();
             }
         };
@@ -340,7 +304,7 @@ impl DetailPage {
                 None,
             ),
             ObjectData::Workload(_) => {
-                let owners = orrery_core::logs::pod_owner_uids(store, o);
+                let owners = orrery_core::owners::pod_owner_uids(store, o);
                 let owners = owners.iter().map(String::as_str).collect();
                 // The bounds of the pods running now (the ones with readings),
                 // only when every one of them sets it.

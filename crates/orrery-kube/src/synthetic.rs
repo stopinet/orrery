@@ -699,7 +699,7 @@ mod tests {
                 "svc-3",
             ))
             .unwrap();
-        let owners = orrery_core::logs::pod_owner_uids(&store, &deploy);
+        let owners = orrery_core::owners::pod_owner_uids(&store, &deploy);
         let owners = owners.iter().map(String::as_str).collect();
         let t = std::time::Instant::now();
         let summed = history.owned((polls - 1) * 15, "team-03", &owners);

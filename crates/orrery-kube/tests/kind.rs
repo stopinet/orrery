@@ -19,7 +19,31 @@ use orrery_core::{ClusterId, Kind, ObjectKey, SessionState};
 use orrery_kube::{ClusterManager, LogRequest, LogSource};
 
 fn load_kubeconfig() -> kube::config::Kubeconfig {
-    kube::config::Kubeconfig::read().expect("read kubeconfig")
+    let paths: Vec<std::path::PathBuf> = match std::env::var("KUBECONFIG") {
+        Ok(v) if !v.trim().is_empty() => {
+            let sep = if cfg!(windows) { ';' } else { ':' };
+            v.split(sep)
+                .filter(|p| !p.is_empty())
+                .map(std::path::PathBuf::from)
+                .collect()
+        }
+        _ => std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|h| vec![std::path::PathBuf::from(h).join(".kube").join("config")])
+            .unwrap_or_default(),
+    };
+    let mut merged: Option<kube::config::Kubeconfig> = None;
+    for path in paths {
+        if !path.exists() {
+            continue;
+        }
+        let cfg = kube::config::Kubeconfig::read_from(&path).expect("read kubeconfig file");
+        merged = Some(match merged {
+            None => cfg,
+            Some(m) => m.merge(cfg).expect("merge kubeconfig"),
+        });
+    }
+    merged.expect("no kubeconfig file found")
 }
 
 fn dev() -> ClusterId {

@@ -398,32 +398,11 @@ impl Store {
                 .get(&(cluster.clone(), Kind::Pod))
                 .filter(|b| b.synced);
             pods.map(|b| {
-                let mut above: HashMap<&str, Vec<&str>> = HashMap::new();
-                for kind in [Kind::ReplicaSet, Kind::Job] {
-                    if let Some(middle) = buckets.get(&(cluster.clone(), kind)) {
-                        for o in middle.objects.values() {
-                            above.insert(&o.uid, o.owners.iter().map(|r| r.uid.as_str()).collect());
-                        }
-                    }
-                }
-                b.objects
-                    .values()
-                    .filter(|o| !o.owners.is_empty())
-                    .map(|o| {
-                        let key = (
-                            o.key.namespace.clone().unwrap_or_else(|| "".into()),
-                            o.key.name.clone(),
-                        );
-                        let mut uids: Vec<Arc<str>> = Vec::new();
-                        for r in &o.owners {
-                            uids.push(Arc::from(r.uid.as_str()));
-                            for up in above.get(r.uid.as_str()).into_iter().flatten() {
-                                uids.push(Arc::from(*up));
-                            }
-                        }
-                        (key, uids)
-                    })
-                    .collect()
+                let middle = [Kind::ReplicaSet, Kind::Job]
+                    .into_iter()
+                    .filter_map(|kind| buckets.get(&(cluster.clone(), kind)))
+                    .flat_map(|bucket| bucket.objects.values().map(Arc::as_ref));
+                crate::owners::pod_ancestor_uids(b.objects.values().map(Arc::as_ref), middle)
             })
         };
         let rev = self.next_rev();

@@ -3,7 +3,7 @@
 //! Shared by the resource graph, pod log grouping, and detail-page owner links so
 //! every view follows controller references and validates owner UIDs consistently.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::cluster::ClusterId;
@@ -102,6 +102,90 @@ pub fn owner_chain(store: &Store, start: &Object) -> Vec<OwnerStep> {
 /// The topmost owner reached by walking `start`'s controller chain.
 pub fn top_owner(store: &Store, start: &Object) -> Option<OwnerStep> {
     owner_chain(store, start).pop()
+}
+
+/// Resolved target for displaying or navigating to an object's controller owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnerTarget {
+    /// A navigable Orrery object key (e.g. Deployment, StatefulSet, DaemonSet, Job, CronJob).
+    Key(ObjectKey),
+    /// A custom or unwatched controller kind that cannot be opened as a built-in detail page.
+    Custom { kind: String, name: String },
+}
+
+/// Resolves the best display/navigation owner target for `obj`: walks up its
+/// controller chain (`Pod -> ReplicaSet -> Deployment`, `Pod -> Job -> CronJob`),
+/// falls back to deriving a Deployment name from an unloaded ReplicaSet's hash
+/// suffix, and preserves custom controller kinds without faking a built-in kind.
+pub fn owner_target(store: &Store, obj: &Object) -> Option<OwnerTarget> {
+    match top_owner(store, obj)? {
+        OwnerStep::Found(found) => Some(OwnerTarget::Key(found.key.clone())),
+        OwnerStep::Unresolved {
+            owner,
+            kind: Some(Kind::ReplicaSet),
+            namespace,
+        } => {
+            let name = owner
+                .name
+                .rsplit_once('-')
+                .map(|(b, _)| b.to_string())
+                .unwrap_or(owner.name);
+            Some(OwnerTarget::Key(ObjectKey::new(
+                obj.key.cluster.clone(),
+                Kind::Deployment,
+                namespace.as_deref(),
+                &name,
+            )))
+        }
+        OwnerStep::Unresolved {
+            owner,
+            kind: Some(kind),
+            namespace,
+        } => Some(OwnerTarget::Key(ObjectKey::new(
+            obj.key.cluster.clone(),
+            kind,
+            namespace.as_deref(),
+            &owner.name,
+        ))),
+        OwnerStep::Unresolved {
+            owner, kind: None, ..
+        } => Some(OwnerTarget::Custom {
+            kind: owner.kind,
+            name: owner.name,
+        }),
+    }
+}
+
+/// Map from `(namespace, pod_name)` to the UIDs of the pod's direct and parent owners.
+pub type PodOwners = HashMap<(Arc<str>, Arc<str>), Vec<Arc<str>>>;
+
+/// Maps each pod `(namespace, name)` to the UIDs of its direct owners and their
+/// owners (e.g. a ReplicaSet's Deployment or a Job's CronJob) in one pass.
+pub fn pod_ancestor_uids<'a>(
+    pods: impl IntoIterator<Item = &'a Object>,
+    middle: impl IntoIterator<Item = &'a Object>,
+) -> PodOwners {
+    let mut above: HashMap<&str, Vec<&str>> = HashMap::new();
+    for o in middle {
+        above.insert(&o.uid, o.owners.iter().map(|r| r.uid.as_str()).collect());
+    }
+    pods.into_iter()
+        .filter(|o| !o.owners.is_empty())
+        .map(|o| {
+            let key = (
+                o.key.namespace.clone().unwrap_or_else(|| "".into()),
+                o.key.name.clone(),
+            );
+            let mut uids: Vec<Arc<str>> = Vec::new();
+            for r in &o.owners {
+                uids.push(Arc::from(r.uid.as_str()));
+                for up in above.get(r.uid.as_str()).into_iter().flatten() {
+                    uids.push(Arc::from(*up));
+                }
+            }
+            (key, uids)
+        })
+        .collect()
 }
 
 /// The UIDs a pod of workload `o` may be owned by: the workload's own UID plus
@@ -241,5 +325,34 @@ mod tests {
                 ..
             } if owner.group == "argoproj.io" && owner.kind == "Rollout"
         ));
+        assert_eq!(
+            owner_target(&store, &custom),
+            Some(OwnerTarget::Custom {
+                kind: "Rollout".into(),
+                name: "worker".into(),
+            })
+        );
+
+        let unloaded_rs_pod = make_obj(
+            Kind::Pod,
+            Some("ns"),
+            "api-7f8d9c-x1",
+            "uid-p2",
+            vec![owner_ref(
+                "apps",
+                "ReplicaSet",
+                "api-7f8d9c",
+                "uid-rs-missing",
+            )],
+        );
+        assert_eq!(
+            owner_target(&store, &unloaded_rs_pod),
+            Some(OwnerTarget::Key(ObjectKey::new(
+                cluster,
+                Kind::Deployment,
+                Some("ns"),
+                "api"
+            )))
+        );
     }
 }

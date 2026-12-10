@@ -210,3 +210,83 @@ users:
         "provider.stop() should be called when ClusterManager drops"
     );
 }
+
+#[tokio::test]
+async fn shutdown_is_non_blocking_and_async_drop_does_not_panic() {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use orrery_connect::{BoxFuture, ProviderError, ProviderStatus, ProxyUrl};
+
+    struct SlowProvider {
+        stops: AtomicUsize,
+    }
+
+    impl ConnectionProvider for SlowProvider {
+        fn name(&self) -> &str {
+            "Slow"
+        }
+        fn start(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(())
+            })
+        }
+        fn stop(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                self.stops.fetch_add(1, Ordering::SeqCst);
+            })
+        }
+        fn status(&self) -> ProviderStatus {
+            ProviderStatus::Starting
+        }
+        fn login(&self) -> BoxFuture<'_, Result<(), ProviderError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn proxy_url(&self) -> Option<ProxyUrl> {
+            None
+        }
+    }
+
+    let yaml = r#"
+apiVersion: v1
+kind: Config
+clusters:
+- name: c
+  cluster: {server: "https://127.0.0.1:1"}
+contexts:
+- name: dev
+  context: {cluster: c, user: u}
+users:
+- name: u
+  user: {token: t}
+"#;
+    let provider = Arc::new(SlowProvider {
+        stops: AtomicUsize::new(0),
+    });
+    let set = kubeconfig::from_yaml(yaml, Path::new("inline")).unwrap();
+    let manager = {
+        let p = provider.clone();
+        ClusterManager::start_with_providers(set, move |_| p.clone())
+    };
+    let rx = manager.shutdown();
+    tokio::time::timeout(Duration::from_secs(2), rx)
+        .await
+        .expect("shutdown should finish promptly")
+        .expect("shutdown channel should resolve");
+    let after_shutdown = provider.stops.load(Ordering::SeqCst);
+    assert!(
+        after_shutdown >= 1,
+        "shutdown() should invoke provider.stop()"
+    );
+    // Dropping inside an async Tokio runtime must not panic and must still run teardown.
+    drop(manager);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline && provider.stops.load(Ordering::SeqCst) <= after_shutdown {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        provider.stops.load(Ordering::SeqCst) > after_shutdown,
+        "async Drop should invoke provider.stop() without panicking"
+    );
+}

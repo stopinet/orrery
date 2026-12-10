@@ -15,6 +15,7 @@ use orrery_connect::{ConnectionProvider, Direct};
 use orrery_core::{ClusterId, ClusterInfo, Kind, ObjectKey, SessionState, Store};
 use tokio::runtime::Runtime;
 use tokio::sync::{oneshot, watch};
+use tokio::task::JoinHandle;
 
 use crate::forward::PortForward;
 use crate::kubeconfig::{self, KubeconfigSet};
@@ -22,7 +23,7 @@ use crate::logs::{LogRequest, LogSession};
 use crate::session::{ClusterSession, IDLE_WATCH_TIMEOUT, Shared, builtin_resource};
 
 pub struct ClusterManager {
-    runtime: Runtime,
+    runtime: Option<Runtime>,
     shared: Arc<Shared>,
     sessions: Vec<Arc<ClusterSession>>,
     kubeconfig: KubeconfigSet,
@@ -36,6 +37,8 @@ pub struct ClusterManager {
     /// Running port-forwards, until stopped or Orrery quits.
     forwards: Mutex<Vec<PortForward>>,
     next_forward: AtomicU64,
+    /// Long-lived helper tasks (idle-watch reaper, synthetic metrics poller) aborted on shutdown.
+    background: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl ClusterManager {
@@ -98,29 +101,30 @@ impl ClusterManager {
             s.start();
         }
         // Idle-watch reaper.
+        let mut background = Vec::new();
         let reap: Vec<_> = sessions.iter().map(Arc::downgrade).collect();
-        runtime.spawn(async move {
+        background.push(runtime.spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(30)).await;
                 for s in reap.iter().filter_map(|w| w.upgrade()) {
                     s.reap_idle(IDLE_WATCH_TIMEOUT);
                 }
             }
-        });
+        }));
         let synthetic = synthetic_pods.map(|n| crate::synthetic::populate(&shared.store, n));
         if synthetic.is_some() {
             let store = shared.store.clone();
-            runtime.spawn(async move {
+            background.push(runtime.spawn(async move {
                 let mut tick = 0u64;
                 loop {
                     tokio::time::sleep(crate::session::METRICS_INTERVAL).await;
                     tick = tick.wrapping_add(1);
                     crate::synthetic::poll_metrics(&store, tick);
                 }
-            });
+            }));
         }
         Arc::new(Self {
-            runtime,
+            runtime: Some(runtime),
             shared,
             sessions,
             kubeconfig: set,
@@ -129,7 +133,12 @@ impl ClusterManager {
             access: Default::default(),
             forwards: Mutex::new(Vec::new()),
             next_forward: AtomicU64::new(1),
+            background: Mutex::new(background),
         })
+    }
+
+    pub(super) fn rt(&self) -> &Runtime {
+        self.runtime.as_ref().expect("ClusterManager runtime alive")
     }
 
     pub fn store(&self) -> Arc<Store> {
@@ -171,22 +180,34 @@ impl ClusterManager {
         self.sessions.iter().find(|s| &s.id == id)
     }
 
-    /// Stops active port-forwards, watches, and connection providers.
-    pub fn shutdown(&self) {
+    /// Clears forwards and aborts background helper tasks, returning the bounded
+    /// future that stops every cluster session and its connection provider.
+    fn begin_shutdown(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
         self.forwards.lock().unwrap().clear();
+        for task in self.background.lock().unwrap().drain(..) {
+            task.abort();
+        }
         let sessions = self.sessions.clone();
-        let stop_all = async move {
+        async move {
             let _ = tokio::time::timeout(
                 Duration::from_secs(2),
                 futures::future::join_all(sessions.iter().map(|s| s.stop())),
             )
             .await;
-        };
-        if tokio::runtime::Handle::try_current().is_err() {
-            self.runtime.block_on(stop_all);
-        } else {
-            self.runtime.spawn(stop_all);
         }
+    }
+
+    /// Stops active port-forwards, watches, and connection providers without
+    /// blocking the calling thread. The returned receiver resolves once teardown
+    /// completes (bounded at 2 s).
+    pub fn shutdown(&self) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        let stop_all = self.begin_shutdown();
+        self.rt().spawn(async move {
+            stop_all.await;
+            let _ = tx.send(());
+        });
+        rx
     }
 
     pub fn retry(&self, id: &ClusterId) {
@@ -257,7 +278,7 @@ impl ClusterManager {
             return rx;
         };
         let key = key.clone();
-        self.runtime.spawn(async move {
+        self.rt().spawn(async move {
             let result = async {
                 let api = dynamic_api(&session, key.kind, key.namespace.as_deref())?;
                 let obj = api.get(&key.name).await.map_err(|e| e.to_string())?;
@@ -290,7 +311,7 @@ impl ClusterManager {
             return rx;
         };
         let key = key.clone();
-        self.runtime.spawn(async move {
+        self.rt().spawn(async move {
             let result = async {
                 let ns = key.namespace.as_deref();
                 let owner = dynamic_api(&session, key.kind, ns)?
@@ -341,7 +362,7 @@ impl ClusterManager {
     /// Starts streaming logs. Dropping the session stops the streams.
     pub fn open_logs(&self, cluster: &ClusterId, req: LogRequest) -> LogSession {
         match self.session(cluster).and_then(|s| s.client()) {
-            Some(client) => LogSession::start(client, self.runtime.handle(), req, 50_000),
+            Some(client) => LogSession::start(client, self.rt().handle(), req, 50_000),
             None => LogSession::failed(format!("{cluster} is not connected")),
         }
     }
@@ -405,28 +426,23 @@ fn match_labels(owner: &serde_json::Value) -> Option<String> {
 
 impl Drop for ClusterManager {
     fn drop(&mut self) {
-        self.forwards.lock().unwrap().clear();
-        let sessions = self.sessions.clone();
-        let stop_all = async move {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(2),
-                futures::future::join_all(sessions.iter().map(|s| s.stop())),
-            )
-            .await;
+        let stop_all = self.begin_shutdown();
+        let Some(rt) = self.runtime.take() else {
+            return;
         };
-        let rt = std::mem::replace(
-            &mut self.runtime,
-            tokio::runtime::Builder::new_current_thread()
-                .build()
-                .expect("runtime"),
-        );
         if tokio::runtime::Handle::try_current().is_err() {
             rt.block_on(stop_all);
             // Don't block app shutdown on lingering in-flight requests.
             rt.shutdown_background();
         } else {
-            rt.spawn(stop_all);
-            rt.shutdown_timeout(Duration::from_secs(2));
+            // Tokio forbids dropping or blocking a runtime from inside another
+            // runtime; finish teardown on a short-lived helper thread.
+            let _ = std::thread::Builder::new()
+                .name("orrery-shutdown".into())
+                .spawn(move || {
+                    rt.block_on(stop_all);
+                    rt.shutdown_background();
+                });
         }
     }
 }

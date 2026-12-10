@@ -1,7 +1,10 @@
+use alacritty_terminal::index::Direction;
 use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::term::search::Match;
 use alacritty_terminal::vte::ansi::{CursorShape, Rgb};
 
 use super::input::{Os, key_bytes, mouse_report, paste_bytes, platform_types};
+use super::render::utf16_slice;
 use super::search::{
     MAX_COUNTED, anchor, follow, line_text, literal, most_scrolled, next_match, place_of,
     place_text,

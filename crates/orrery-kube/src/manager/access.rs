@@ -181,7 +181,7 @@ impl ClusterManager {
         if ask {
             let cache = self.access.clone();
             let shared = self.shared.clone();
-            self.runtime.spawn(async move {
+            self.rt().spawn(async move {
                 let answer = review(client, &q).await;
                 if let Answer::Unknown = answer {
                     tracing::debug!(

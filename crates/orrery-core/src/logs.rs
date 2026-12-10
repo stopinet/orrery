@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::kind::Kind;
 use crate::object::{Object, ObjectData};
+use crate::owners::pod_owner_uids;
 use crate::store::Store;
 
 /// Kinds whose pods' logs show together on their page (besides a Pod's own).
@@ -27,8 +28,6 @@ pub fn has_pod_logs(kind: Kind) -> bool {
             | Kind::Service
     )
 }
-
-pub use crate::owners::pod_owner_uids;
 
 /// The pods of `o`, sorted by name: what a workload created (through its
 /// ReplicaSets or Jobs) or what a Service selects.

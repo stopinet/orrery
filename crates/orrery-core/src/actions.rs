@@ -352,11 +352,8 @@ impl Action {
             return None;
         }
         let o = obj.owners.iter().find(|o| o.controller)?;
-        let kind = match (o.group.as_str(), o.kind.as_str()) {
-            ("apps", "ReplicaSet") => Kind::ReplicaSet,
-            ("apps", "StatefulSet") => Kind::StatefulSet,
-            ("apps", "DaemonSet") => Kind::DaemonSet,
-            ("batch", "Job") => Kind::Job,
+        let kind = match crate::owners::owner_kind(o)? {
+            k @ (Kind::ReplicaSet | Kind::StatefulSet | Kind::DaemonSet | Kind::Job) => k,
             _ => return None,
         };
         Some(ObjectKey::new(

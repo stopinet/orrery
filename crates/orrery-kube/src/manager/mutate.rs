@@ -54,7 +54,7 @@ impl ClusterManager {
             rows,
             attach: false,
         };
-        ShellSession::start(client, self.runtime.handle(), req)
+        ShellSession::start(client, self.rt().handle(), req)
     }
 
     /// Why a debug container cannot be added to pod `key` right now: changes
@@ -109,7 +109,7 @@ impl ClusterManager {
             image: image.to_string(),
         };
         let api: Api<Pod> = Api::namespaced(client, &req.namespace);
-        self.runtime.spawn(async move {
+        self.rt().spawn(async move {
             let result = crate::debug::start(api, &req).await;
             match &result {
                 Ok(name) => tracing::info!(
@@ -152,7 +152,7 @@ impl ClusterManager {
             rows,
             attach: true,
         };
-        ShellSession::start(client, self.runtime.handle(), req)
+        ShellSession::start(client, self.rt().handle(), req)
     }
 
     /// Why ports of pod or Service `key` cannot be forwarded right now: the
@@ -217,7 +217,7 @@ impl ClusterManager {
         let start = |local| {
             PortForward::start(
                 client.clone(),
-                self.runtime.handle(),
+                self.rt().handle(),
                 id,
                 key.clone(),
                 port,
@@ -319,7 +319,7 @@ impl ClusterManager {
             namespace = key.namespace(), name = %key.name, action = action.label(),
             "sending"
         );
-        self.runtime.spawn(async move {
+        self.rt().spawn(async move {
             let result = async {
                 let api = dynamic_api(&session, key.kind, key.namespace.as_deref())?;
                 match request {
@@ -427,7 +427,7 @@ impl ClusterManager {
                 namespace = key.namespace(), name = %key.name, "sending edit"
             );
         }
-        self.runtime.spawn(async move {
+        self.rt().spawn(async move {
             let result = async {
                 let api = dynamic_api(&session, key.kind, key.namespace.as_deref())?;
                 let obj: DynamicObject = serde_json::from_value(body)
@@ -486,7 +486,7 @@ impl ClusterManager {
                 return rx;
             }
         };
-        self.runtime.spawn(async move {
+        self.rt().spawn(async move {
             let checked = crate::apply::check(client, objects, &namespace, force).await;
             let _ = tx.send(Ok(checked));
         });
@@ -524,7 +524,7 @@ impl ClusterManager {
             target: "orrery::actions",
             cluster = %cluster, objects = sends, force, "applying a file"
         );
-        self.runtime.spawn(async move {
+        self.rt().spawn(async move {
             let sent = crate::apply::send(client, checked, &namespace, force).await;
             let _ = tx.send(Ok(sent));
         });
