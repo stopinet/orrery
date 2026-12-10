@@ -143,11 +143,18 @@ fn main() {
                 app_id: Some("dev.orrery.Orrery".into()),
                 ..titlebar::window_options()
             };
-            gpui_kit::open_window(options, cx, |window, cx| {
+            let open = gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| app::OrreryApp::new(state, window, cx))
+            });
+            cx.spawn(async move |cx| {
+                if let Err(err) = open.await {
+                    tracing::error!("failed to open the Orrery window: {err:#}");
+                    cx.update(|cx| cx.quit());
+                    return;
+                }
+                cx.update(|cx| cx.activate(true));
             })
-            .expect("failed to open the Orrery window");
-            cx.activate(true);
+            .detach();
         });
 }
 
