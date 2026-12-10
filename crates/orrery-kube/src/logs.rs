@@ -202,10 +202,10 @@ async fn stream_one(
             since_time: if first { None } else { resume.last },
             ..LogParams::default()
         };
-        first = false;
         let mut got_lines = false;
         match api.log_stream(&src.pod, &params).await {
             Ok(reader) => {
+                first = false;
                 last_error = None;
                 let mut skip_at_last = resume.at_last;
                 let mut chunks = std::pin::pin!(reader.lines().ready_chunks(1024));

@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::FutureExt as _;
+use futures::future::FusedFuture as _;
 use k8s_openapi::api::core::v1::{Pod, Service};
 use k8s_openapi::api::discovery::v1::EndpointSlice;
 use kube::Client;
@@ -178,6 +180,7 @@ async fn serve(
         Ok(l) => l,
         Err(e) => {
             *state.error.lock().unwrap() = Some(format!("Could not listen: {e}"));
+            (state.notify)();
             return;
         }
     };
@@ -190,8 +193,7 @@ async fn serve(
                     let (namespace, target, state) =
                         (namespace.clone(), target.clone(), state.clone());
                     connections.spawn(async move {
-                        state.connections.fetch_add(1, Ordering::Relaxed);
-                        (state.notify)();
+                        let _guard = ConnectionGuard::enter(state.clone());
                         let result = async {
                             let client = client.ok_or("The cluster is not connected")?;
                             let (pod, pod_port) = match &target {
@@ -205,6 +207,7 @@ async fn serve(
                                     // the failure is shown on its own.
                                     if let Ok((pod, _)) = &found {
                                         *state.via.lock().unwrap() = Some(pod.clone());
+                                        (state.notify)();
                                     }
                                     found?
                                 }
@@ -213,20 +216,40 @@ async fn serve(
                             forward(socket, &api, &pod, pod_port).await
                         }
                         .await;
-                        state.connections.fetch_sub(1, Ordering::Relaxed);
                         // The latest outcome: a working connection clears an
                         // older failure.
                         *state.error.lock().unwrap() = result.err();
-                        (state.notify)();
                     });
                 }
                 Err(e) => {
                     tracing::warn!(target: "orrery::forward", "accept failed: {e}");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
             },
             // Reaps finished connections so the set does not grow.
             Some(_) = connections.join_next(), if !connections.is_empty() => {}
         }
+    }
+}
+
+/// Keeps `state.connections` accurate even if a connection task panics or is
+/// aborted on shutdown.
+struct ConnectionGuard {
+    state: Arc<State>,
+}
+
+impl ConnectionGuard {
+    fn enter(state: Arc<State>) -> Self {
+        state.connections.fetch_add(1, Ordering::Relaxed);
+        (state.notify)();
+        Self { state }
+    }
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.state.connections.fetch_sub(1, Ordering::Relaxed);
+        (self.state.notify)();
     }
 }
 
@@ -304,7 +327,8 @@ async fn forward(
         .ok_or("The cluster opened no stream for the port")?;
     let errors = forwarder
         .take_error(port)
-        .ok_or("The cluster opened no error stream for the port")?;
+        .ok_or("The cluster opened no error stream for the port")?
+        .fuse();
     tokio::pin!(errors);
     let result = tokio::select! {
         copied = tokio::io::copy_bidirectional(&mut socket, &mut upstream) => {
@@ -312,10 +336,14 @@ async fn forward(
                 // A refused port also ends the copy, often first: its error
                 // follows on the error stream.
                 Ok((_, from_pod)) => {
-                    let grace = if from_pod == 0 { REFUSAL_GRACE } else { ERROR_GRACE };
-                    match tokio::time::timeout(grace, &mut errors).await {
-                        Ok(Some(message)) => Err(crate::manager::capitalized(&message)),
-                        _ => Ok(()),
+                    if errors.is_terminated() {
+                        Ok(())
+                    } else {
+                        let grace = if from_pod == 0 { REFUSAL_GRACE } else { ERROR_GRACE };
+                        match tokio::time::timeout(grace, &mut errors).await {
+                            Ok(Some(message)) => Err(crate::manager::capitalized(&message)),
+                            _ => Ok(()),
+                        }
                     }
                 }
                 Err(e) => Err(format!("The connection broke: {e}")),
@@ -323,8 +351,10 @@ async fn forward(
         }
         // The cluster reports a refused or unreachable port here ("connection
         // refused" when nothing listens on it in the pod). `None` means the
-        // stream ended without one: this branch is then skipped.
-        Some(message) = &mut errors => Err(crate::manager::capitalized(&message)),
+        // stream ended without one: this branch is then disabled.
+        Some(message) = &mut errors, if !errors.is_terminated() => {
+            Err(crate::manager::capitalized(&message))
+        }
     };
     forwarder.abort();
     result

@@ -468,6 +468,9 @@ impl ClusterManager {
         if let Some(why) = self.change_blocked(&key.cluster) {
             return ShellSession::failed(why.to_string());
         }
+        if key.kind != Kind::Pod {
+            return ShellSession::failed("Shells only open on pods".into());
+        }
         let Some(client) = self.session(&key.cluster).and_then(|s| s.client()) else {
             return ShellSession::failed("The cluster is not connected".into());
         };
@@ -507,15 +510,31 @@ impl ClusterManager {
             let _ = tx.send(Err(why.to_string()));
             return rx;
         }
+        if key.kind != Kind::Pod {
+            let _ = tx.send(Err("Debug containers can only be added to pods".into()));
+            return rx;
+        }
+        let image = image.trim();
+        if image.is_empty() {
+            let _ = tx.send(Err("The debug container needs an image".into()));
+            return rx;
+        }
         let Some(client) = self.session(&key.cluster).and_then(|s| s.client()) else {
             let _ = tx.send(Err("The cluster is not connected".into()));
             return rx;
         };
+        let expected_uid = self
+            .shared
+            .store
+            .get(key)
+            .map(|o| o.uid.clone())
+            .filter(|u| !u.is_empty());
         let req = crate::debug::DebugRequest {
             namespace: key.namespace.as_deref().unwrap_or_default().to_string(),
             pod: key.name.to_string(),
+            expected_uid,
             target: target.to_string(),
-            image: image.trim().to_string(),
+            image: image.to_string(),
         };
         let api: Api<Pod> = Api::namespaced(client, &req.namespace);
         self.runtime.spawn(async move {
@@ -547,6 +566,9 @@ impl ClusterManager {
         if let Some(why) = self.change_blocked(&key.cluster) {
             return ShellSession::failed(why.to_string());
         }
+        if key.kind != Kind::Pod {
+            return ShellSession::failed("Shells only open on pods".into());
+        }
         let Some(client) = self.session(&key.cluster).and_then(|s| s.client()) else {
             return ShellSession::failed("The cluster is not connected".into());
         };
@@ -568,6 +590,9 @@ impl ClusterManager {
     pub fn forward_blocked(&self, key: &ObjectKey) -> Option<String> {
         if self.is_synthetic(&key.cluster) {
             return Some("The performance test cluster has no ports to forward".into());
+        }
+        if !matches!(key.kind, Kind::Pod | Kind::Service) {
+            return Some("Only pods and Services can be forwarded".into());
         }
         match self.session(&key.cluster) {
             Some(s) if s.info().state.is_usable() => {}
@@ -602,12 +627,15 @@ impl ClusterManager {
         port: u16,
         local_port: Option<u16>,
     ) -> Result<ForwardInfo, String> {
-        if let Some(why) = self.forward_blocked(key) {
-            return Err(why);
+        if self.is_synthetic(&key.cluster) {
+            return Err("The performance test cluster has no ports to forward".into());
+        }
+        if !matches!(key.kind, Kind::Pod | Kind::Service) {
+            return Err("Only pods and Services can be forwarded".into());
         }
         let session = self
             .session(&key.cluster)
-            .filter(|s| s.client().is_some())
+            .filter(|s| s.info().state.is_usable() && s.client().is_some())
             .ok_or("The cluster is not connected")?
             .clone();
         let client: crate::forward::ClientSource = Arc::new(move || session.client());
@@ -720,6 +748,32 @@ impl ClusterManager {
     ) -> oneshot::Receiver<Result<(), String>> {
         let (tx, rx) = oneshot::channel();
         let key = obj.key.clone();
+        if !action.kinds().contains(&key.kind) {
+            let _ = tx.send(Err(format!(
+                "{} does not apply to {}",
+                action.label(),
+                key.kind.meta().kind
+            )));
+            return rx;
+        }
+        if let Some(why) = self.change_blocked(&key.cluster) {
+            let _ = tx.send(Err(why.to_string()));
+            return rx;
+        }
+        if obj.uid.trim().is_empty() {
+            let _ = tx.send(Err("The object has no uid; cannot guard the change".into()));
+            return rx;
+        }
+        if action == Action::Scale
+            && let Some(Arg::Replicas(n)) = &arg
+            && *n > orrery_core::actions::MAX_REPLICAS
+        {
+            let _ = tx.send(Err(format!(
+                "Replicas cannot exceed {}",
+                orrery_core::actions::MAX_REPLICAS
+            )));
+            return rx;
+        }
         let now = orrery_core::time::format_rfc3339(orrery_core::time::now_unix());
         let Some(request) = action.request(obj, &now, arg.as_ref()) else {
             let _ = tx.send(Err(format!(
@@ -860,6 +914,10 @@ impl ClusterManager {
             orrery_core::edit::not_editable(key.kind).or_else(|| self.change_blocked(&key.cluster));
         if let Some(why) = blocked {
             let _ = tx.send(Err(why.to_string()));
+            return rx;
+        }
+        if let Err(why) = validate_update_body(key, &body) {
+            let _ = tx.send(Err(why));
             return rx;
         }
         let Some(session) = self.session(&key.cluster).cloned() else {
@@ -1024,6 +1082,26 @@ impl ClusterManager {
             })
             .collect()
     }
+}
+
+/// Ensures an update payload carries its optimistic-concurrency guards and
+/// targets the expected object even if a caller bypassed `edit::prepare`.
+fn validate_update_body(key: &ObjectKey, body: &serde_json::Value) -> Result<(), String> {
+    let field = |p: &str| {
+        body.pointer(p)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+    };
+    if field("/metadata/uid").is_none() || field("/metadata/resourceVersion").is_none() {
+        return Err("The edited object is missing its uid or resourceVersion".into());
+    }
+    if field("/metadata/name") != Some(key.name.as_ref()) {
+        return Err("The edited object's name does not match the target".into());
+    }
+    if key.kind.meta().namespaced && field("/metadata/namespace") != key.namespace.as_deref() {
+        return Err("The edited object's namespace does not match the target".into());
+    }
+    Ok(())
 }
 
 /// A workload and the ReplicaSets or ControllerRevisions next to it.
@@ -1249,5 +1327,44 @@ mod tests {
         );
         assert_eq!(capitalized("éclair"), "Éclair");
         assert_eq!(capitalized(""), "");
+    }
+
+    #[test]
+    fn update_body_requires_uid_rv_and_matching_target() {
+        let key = ObjectKey::new(ClusterId::new("a"), Kind::ConfigMap, Some("default"), "cfg");
+        let ok = serde_json::json!({
+            "metadata": {
+                "name": "cfg",
+                "namespace": "default",
+                "uid": "u-1",
+                "resourceVersion": "42"
+            }
+        });
+        assert!(validate_update_body(&key, &ok).is_ok());
+
+        let missing_uid = serde_json::json!({
+            "metadata": {"name": "cfg", "namespace": "default", "resourceVersion": "42"}
+        });
+        assert!(validate_update_body(&key, &missing_uid).is_err());
+
+        let wrong_name = serde_json::json!({
+            "metadata": {
+                "name": "other",
+                "namespace": "default",
+                "uid": "u-1",
+                "resourceVersion": "42"
+            }
+        });
+        assert!(validate_update_body(&key, &wrong_name).is_err());
+
+        let wrong_ns = serde_json::json!({
+            "metadata": {
+                "name": "cfg",
+                "namespace": "other",
+                "uid": "u-1",
+                "resourceVersion": "42"
+            }
+        });
+        assert!(validate_update_body(&key, &wrong_ns).is_err());
     }
 }

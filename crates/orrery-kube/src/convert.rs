@@ -685,13 +685,13 @@ pub fn namespace(cluster: &ClusterId, n: &Namespace) -> Object {
 
 pub fn event(cluster: &ClusterId, e: &Event) -> Object {
     let last_seen = ts(&e.last_timestamp)
-        .or_else(|| e.event_time.as_ref().map(|t| t.0.as_second()))
         .or_else(|| {
             e.series
                 .as_ref()
                 .and_then(|s| s.last_observed_time.as_ref())
                 .map(|t| t.0.as_second())
         })
+        .or_else(|| e.event_time.as_ref().map(|t| t.0.as_second()))
         .or_else(|| ts(&e.first_timestamp))
         .or_else(|| ts(&e.metadata.creation_timestamp));
     let info = EventInfo {
@@ -1426,5 +1426,29 @@ mod tests {
             panic!("not an ingress");
         };
         assert_eq!(info.backends, ["fallback", "web", "api"]);
+    }
+
+    #[test]
+    fn repeating_events_prefer_series_last_observed_time() {
+        let e: Event = serde_json::from_value(json!({
+            "metadata": {"name": "ev-1", "namespace": "default"},
+            "involvedObject": {"kind": "Pod", "name": "web", "namespace": "default"},
+            "type": "Warning",
+            "reason": "BackOff",
+            "eventTime": "2025-01-01T00:00:00.000000Z",
+            "series": {
+                "count": 12,
+                "lastObservedTime": "2025-01-01T02:00:00.000000Z"
+            }
+        }))
+        .unwrap();
+        let ObjectData::Event(info) = event(&cid(), &e).data else {
+            panic!("not an event");
+        };
+        assert_eq!(info.count, 12);
+        assert_eq!(
+            info.last_seen,
+            orrery_core::time::parse_rfc3339("2025-01-01T02:00:00Z")
+        );
     }
 }
