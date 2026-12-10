@@ -1,0 +1,38 @@
+name: Release Please
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-please
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    name: Prepare release PR or draft release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # create release tags and draft GitHub releases
+      pull-requests: write # open and update release PRs
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - id: release
+        uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a # v5.0.2
+
+  build-and-attach:
+    name: Build installers and attach to draft release
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
+    permissions:
+      contents: write # upload installers to the draft GitHub release
+      id-token: write # mint OIDC token for build provenance attestations
+      attestations: write # publish artifact provenance attestations
+    uses: $/.github/workflows/release.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag_name }}
