@@ -14,6 +14,7 @@ pub enum Page {
     Connections,
     /// Apply a YAML file to a cluster.
     Apply,
+    Settings,
 }
 
 impl Page {
@@ -26,6 +27,7 @@ impl Page {
             Page::Detail(k) => k.name.to_string(),
             Page::Connections => "Connections".into(),
             Page::Apply => "Apply YAML".into(),
+            Page::Settings => "Settings".into(),
         }
     }
 
@@ -39,6 +41,7 @@ impl Page {
             Page::Detail(k) => SidebarItem::for_kind(k.kind),
             Page::Connections => SidebarItem::Connections,
             Page::Apply => SidebarItem::Apply,
+            Page::Settings => SidebarItem::Settings,
         }
     }
 }
@@ -53,6 +56,7 @@ pub enum SidebarItem {
     CustomGroup(u32),
     Connections,
     Apply,
+    Settings,
 }
 
 impl SidebarItem {

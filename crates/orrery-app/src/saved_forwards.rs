@@ -185,6 +185,27 @@ pub fn set_restore(on: bool, running: Vec<Saved>, cx: &mut App) {
     write(saved);
 }
 
+/// Toggles restoring port forwards on startup using `manager`'s active forwards
+/// and refreshes windows.
+pub fn toggle_restore(manager: &orrery_kube::ClusterManager, cx: &mut App) {
+    let next = !restoring(cx);
+    let running = if next {
+        manager
+            .forwards()
+            .into_iter()
+            .map(|f| Saved {
+                target: f.target,
+                port: f.port,
+                local: f.local.port(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    set_restore(next, running, cx);
+    cx.refresh_windows();
+}
+
 /// Remembered forwards that did not come back, and why.
 pub fn failed(cx: &App) -> Vec<(Saved, String)> {
     cx.try_global::<SavedForwards>()

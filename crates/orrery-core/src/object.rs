@@ -104,11 +104,38 @@ pub enum ContainerState {
     Unknown,
 }
 
+/// How a container runs within its pod.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContainerRole {
+    /// Regular application container (`spec.containers`).
+    App,
+    /// Native sidecar (`spec.initContainers` with `restartPolicy: Always`).
+    Sidecar,
+    /// One-shot init container (`spec.initContainers` without `restartPolicy: Always`).
+    Init,
+}
+
+impl ContainerRole {
+    /// Whether the container runs alongside the pod's main workload.
+    pub fn serves(self) -> bool {
+        !matches!(self, Self::Init)
+    }
+
+    /// Short UI badge label (`None` for regular app containers).
+    pub fn tag(self) -> Option<&'static str> {
+        match self {
+            Self::App => None,
+            Self::Sidecar => Some("sidecar"),
+            Self::Init => Some("init"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContainerInfo {
     pub name: String,
     pub image: String,
-    pub init: bool,
+    pub role: ContainerRole,
     pub ready: bool,
     pub restarts: u32,
     pub state: ContainerState,
@@ -121,11 +148,10 @@ pub struct ContainerInfo {
 }
 
 impl ContainerInfo {
-    /// Whether the container serves while the pod runs: an app container, or
-    /// an init container still running (a native sidecar, which has
-    /// `restartPolicy: Always`). Finished init containers do not.
+    /// Whether the container serves while the pod runs: an app container or
+    /// native sidecar, not a one-shot init container.
     pub fn serves(&self) -> bool {
-        !self.init || matches!(self.state, ContainerState::Running { .. })
+        self.role.serves()
     }
 }
 
@@ -734,11 +760,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn native_sidecars_serve_and_finished_init_containers_do_not() {
-        let container = |init, state| ContainerInfo {
+    fn native_sidecars_serve_and_regular_init_containers_do_not() {
+        let container = |role, state| ContainerInfo {
             name: "c".into(),
             image: String::new(),
-            init,
+            role,
             ready: true,
             restarts: 0,
             state,
@@ -753,13 +779,24 @@ mod tests {
             reason: "Completed".into(),
             finished_at: None,
         };
-        assert!(container(false, running()).serves());
+        assert!(container(ContainerRole::App, running()).serves());
         assert!(
-            container(false, done()).serves(),
+            container(ContainerRole::App, done()).serves(),
             "an app container, even stopped"
         );
-        assert!(container(true, running()).serves(), "a native sidecar");
-        assert!(!container(true, done()).serves());
+        assert!(
+            container(ContainerRole::Sidecar, running()).serves(),
+            "a native sidecar"
+        );
+        assert!(
+            container(ContainerRole::Sidecar, done()).serves(),
+            "a native sidecar, even while restarting"
+        );
+        assert!(!container(ContainerRole::Init, running()).serves());
+        assert!(!container(ContainerRole::Init, done()).serves());
+        assert_eq!(ContainerRole::App.tag(), None);
+        assert_eq!(ContainerRole::Sidecar.tag(), Some("sidecar"));
+        assert_eq!(ContainerRole::Init.tag(), Some("init"));
     }
 
     #[test]

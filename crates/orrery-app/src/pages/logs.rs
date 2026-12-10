@@ -19,7 +19,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orrery_core::logs::{LogBuffer, LogLevel, LogLine, LogQuery};
-use orrery_core::object::OwnerRef;
+use orrery_core::object::{ContainerRole, OwnerRef};
 use orrery_core::{Kind, Object, ObjectKey};
 use orrery_kube::{LogRequest, LogSession, LogSource};
 
@@ -43,11 +43,56 @@ struct Streamed {
     color: usize,
 }
 
+/// A container offered in the log viewer's container picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ContainerOption {
+    name: String,
+    role: ContainerRole,
+}
+
+impl ContainerOption {
+    fn tag(&self) -> Option<&'static str> {
+        self.role.tag()
+    }
+
+    fn serves(&self) -> bool {
+        self.role.serves()
+    }
+}
+
+/// Unique containers across `pods`: app containers first, then native sidecars,
+/// then regular init containers, keeping each group's spec order.
+fn collect_containers(pods: &[Arc<Object>]) -> Vec<ContainerOption> {
+    let mut app = Vec::new();
+    let mut sidecars = Vec::new();
+    let mut init = Vec::new();
+    let mut seen = HashSet::new();
+    for p in pods.iter().filter_map(|p| p.pod()) {
+        for c in &p.containers {
+            if !seen.insert(c.name.as_str()) {
+                continue;
+            }
+            let opt = ContainerOption {
+                name: c.name.clone(),
+                role: c.role,
+            };
+            match c.role {
+                ContainerRole::App => app.push(opt),
+                ContainerRole::Sidecar => sidecars.push(opt),
+                ContainerRole::Init => init.push(opt),
+            }
+        }
+    }
+    app.extend(sidecars);
+    app.extend(init);
+    app
+}
+
 pub struct LogsPanel {
     state: Entity<AppState>,
     /// A pod, or a workload / Service whose pods are shown.
     target: ObjectKey,
-    containers: Vec<String>,
+    containers: Vec<ContainerOption>,
     container: String,
     /// Every container of every pod (one stream each).
     all_containers: bool,
@@ -110,30 +155,34 @@ pub fn replica_pods(pods: &[Arc<Object>], pod: &Object) -> Vec<Arc<Object>> {
     out
 }
 
-/// Whether a stream from `pod` is wanted for `container`. A pod's own page
-/// streams the chosen container whatever happens; a workload's pods are
-/// skipped when they do not have it (mid-rollout to a renamed container).
+/// Whether a stream from `pod` is wanted for `container`. When `all` is set,
+/// streams every serving container (app containers and native sidecars). When a
+/// specific container is chosen (including an init container), a pod's own page
+/// asks for it directly and a workload's pods are skipped if they lack it.
 fn sources_for(pod: &Object, container: &str, all: bool, strict: bool) -> Vec<LogSource> {
-    let names: Vec<&str> = pod
-        .pod()
-        .map(|p| {
-            p.containers
-                .iter()
-                .filter(|c| !c.init)
-                .map(|c| c.name.as_str())
-                .collect()
-        })
-        .unwrap_or_default();
     let source = |c: &str| LogSource {
         pod: pod.name().to_string(),
         container: c.to_string(),
     };
     if all {
-        names.into_iter().map(source).collect()
-    } else if !strict || names.contains(&container) {
-        vec![source(container)]
+        pod.pod()
+            .map(|p| {
+                p.containers
+                    .iter()
+                    .filter(|c| c.serves())
+                    .map(|c| source(&c.name))
+                    .collect()
+            })
+            .unwrap_or_default()
     } else {
-        Vec::new()
+        let has = pod
+            .pod()
+            .is_some_and(|p| p.containers.iter().any(|c| c.name == container));
+        if !strict || has {
+            vec![source(container)]
+        } else {
+            Vec::new()
+        }
     }
 }
 
@@ -279,19 +328,17 @@ impl LogsPanel {
             // Not in the store yet (watch syncing): try again on the next poll.
             return;
         };
-        // Container names across the pods, in their order.
-        self.containers.clear();
-        for p in wanted.iter().filter_map(|p| p.pod()) {
-            for c in p.containers.iter().filter(|c| !c.init) {
-                if !self.containers.contains(&c.name) {
-                    self.containers.push(c.name.clone());
-                }
-            }
+        // Container names across the pods (app, then native sidecars, then init).
+        self.containers = collect_containers(&wanted);
+        if !self.containers.iter().any(|c| c.name == self.container) {
+            self.container = self
+                .containers
+                .first()
+                .map(|c| c.name.clone())
+                .unwrap_or_default();
         }
-        if !self.containers.contains(&self.container) {
-            self.container = self.containers.first().cloned().unwrap_or_default();
-        }
-        self.all_containers &= self.containers.len() > 1;
+        let serving_count = self.containers.iter().filter(|c| c.serves()).count();
+        self.all_containers &= serving_count > 1;
         self.total_pods = wanted.len();
         let streamed = &wanted[..wanted.len().min(MAX_PODS)];
         let strict = !self.is_pod();
@@ -417,8 +464,15 @@ impl LogsPanel {
                 self.next_color += 1;
             }
             for src in sources_for(p, &self.container, self.all_containers, strict) {
-                if !self.containers.contains(&src.container) {
-                    self.containers.push(src.container.clone());
+                if !self.containers.iter().any(|c| c.name == src.container) {
+                    let role = p
+                        .pod()
+                        .and_then(|pi| pi.containers.iter().find(|c| c.name == src.container))
+                        .map_or(ContainerRole::App, |c| c.role);
+                    self.containers.push(ContainerOption {
+                        name: src.container.clone(),
+                        role,
+                    });
                 }
                 session.add(src);
             }
@@ -654,6 +708,40 @@ impl LogsPanel {
             .into_any_element()
     }
 
+    fn export_text(&self) -> (String, usize) {
+        let Some(buf) = self.buffer.as_ref() else {
+            return (String::new(), 0);
+        };
+        let lines = if !self.filtering() {
+            buf.range(self.base_seq..buf.pushed())
+        } else {
+            buf.get_many(&self.matches)
+        };
+        let multi = self.pods.len() > 1 || self.all_containers;
+        let sources = self.session.as_ref().map(|s| s.sources.as_slice());
+        let mut out = String::new();
+        for line in &lines {
+            let src = if multi {
+                sources.and_then(|s| s.get(line.source as usize)).map(|s| {
+                    if self.all_containers {
+                        format!("{}/{}", s.pod, s.container)
+                    } else {
+                        s.pod.clone()
+                    }
+                })
+            } else {
+                None
+            };
+            out.push_str(&orrery_core::export::format_log_line(
+                line.timestamp.as_deref(),
+                src.as_deref(),
+                &line.text,
+            ));
+            out.push('\n');
+        }
+        (out, lines.len())
+    }
+
     fn toggle_btn(id: &'static str, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
         btn(id, label)
             .h(px(30.))
@@ -676,6 +764,21 @@ impl LogsPanel {
             0
         };
         let containers = self.containers.clone();
+        let selected_label = if self.all_containers {
+            "All containers".to_string()
+        } else if self.container.is_empty() {
+            "container".to_string()
+        } else {
+            match containers
+                .iter()
+                .find(|c| c.name == self.container)
+                .and_then(|c| c.tag())
+            {
+                Some(tag) => format!("{} ({tag})", self.container),
+                None => self.container.clone(),
+            }
+        };
+        let serving_count = containers.iter().filter(|c| c.serves()).count();
         let this = cx.entity();
         let picker = Popover::new("container-picker")
             .trigger(
@@ -688,16 +791,7 @@ impl LogsPanel {
                     .border_color(c(CONTROL_BORDER))
                     .bg(c(CONTROL_BG))
                     .text_size(px(13.))
-                    .label(format!(
-                        "{} ▾",
-                        if self.all_containers {
-                            "All containers"
-                        } else if self.container.is_empty() {
-                            "container"
-                        } else {
-                            &self.container
-                        }
-                    )),
+                    .label(format!("{selected_label} ▾")),
             )
             .open(self.container_open)
             .on_open_change(cx.listener(|this, open: &bool, _, cx| {
@@ -705,35 +799,58 @@ impl LogsPanel {
                 cx.notify();
             }))
             .p(px(6.))
-            .w(px(220.))
+            .w(px(240.))
             .content(move |_, _, _| {
                 let mut list = v_flex().gap(px(1.));
                 let entries = containers
                     .iter()
-                    .map(|n| Some(n.clone()))
-                    .chain((containers.len() > 1).then_some(None));
+                    .cloned()
+                    .map(Some)
+                    .chain((serving_count > 1).then_some(None));
                 for entry in entries {
                     let page = this.clone();
-                    let name = entry.clone().unwrap_or_else(|| "All containers".into());
+                    let name = entry
+                        .as_ref()
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "All containers".into());
+                    let tag = entry.as_ref().and_then(|c| c.tag());
                     list = list.child(
-                        div()
+                        h_flex()
                             .id(SharedString::from(format!("ctr-{name}")))
                             .h(px(26.))
                             .px(px(8.))
-                            .flex()
-                            .items_center()
+                            .gap(px(6.))
+                            .justify_between()
                             .rounded(px(6.))
                             .font_family(MONO_FONT)
                             .text_size(px(12.5))
                             .cursor_pointer()
                             .hover(|s| s.bg(c(SELECTED_BG)))
                             .when(entry.is_none(), |d| d.font_family(UI_FONT))
-                            .child(name.clone())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .whitespace_nowrap()
+                                    .child(name),
+                            )
+                            .when_some(tag, |d, tag| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .font_family(UI_FONT)
+                                        .text_size(px(11.))
+                                        .text_color(c(LABEL))
+                                        .child(tag),
+                                )
+                            })
                             .on_click(move |_, _, cx| {
                                 page.update(cx, |p, cx| {
                                     match &entry {
-                                        Some(n) => {
-                                            p.container = n.clone();
+                                        Some(c) => {
+                                            p.container = c.name.clone();
                                             p.all_containers = false;
                                         }
                                         None => p.all_containers = true,
@@ -806,6 +923,34 @@ impl LogsPanel {
                     },
                 )),
             )
+            .child(btn("logs-copy", "Copy").h(px(30.)).on_click(cx.listener(
+                |this, _, window, cx| {
+                    let (text, count) = this.export_text();
+                    let label = format!(
+                        "{} log {}",
+                        crate::pages::hub::fmt_count(count),
+                        if count == 1 { "line" } else { "lines" }
+                    );
+                    crate::export::copy_text(text, label, window, cx);
+                },
+            )))
+            .child(
+                btn("logs-export", "Export")
+                    .h(px(30.))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let (text, count) = this.export_text();
+                        let name = format!(
+                            "{}-logs.txt",
+                            orrery_core::export::sanitize_filename(&this.target.name)
+                        );
+                        let label = format!(
+                            "{} log {}",
+                            crate::pages::hub::fmt_count(count),
+                            if count == 1 { "line" } else { "lines" }
+                        );
+                        crate::export::save_text(name, label, text, window, cx);
+                    })),
+            )
             .child({
                 let following = self.follow && self.list.is_following_tail();
                 btn(
@@ -818,7 +963,7 @@ impl LogsPanel {
                 )
                 .h(px(30.))
                 .when(following, |b| {
-                    b.bg(c(OK_BG)).border_color(c(0x33503B)).text_color(c(OK))
+                    b.bg(c(OK_BG)).border_color(c(OK_BORDER)).text_color(c(OK))
                 })
                 .on_click(cx.listener(|this, _, _, cx| {
                     let following = this.follow && this.list.is_following_tail();
@@ -994,7 +1139,9 @@ impl Render for LogsPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{Changes, Streamed, changes, replica_pods, short_pod, sources_for};
+    use super::{
+        Changes, Streamed, changes, collect_containers, replica_pods, short_pod, sources_for,
+    };
     use orrery_core::object::OwnerRef;
     use orrery_core::{Kind, Object, ObjectKey};
     use std::collections::HashSet;
@@ -1069,14 +1216,21 @@ mod tests {
 
     #[test]
     fn sources_follow_the_container_choice() {
-        use orrery_core::object::{ContainerInfo, ContainerState, ObjectData, Resources};
+        use orrery_core::object::{
+            ContainerInfo, ContainerRole, ContainerState, ObjectData, Resources,
+        };
         let mut p = pod("web-1", Some("rs-a"));
         if let ObjectData::Pod(info) = &mut p.data {
-            for (name, init) in [("setup", true), ("web", false), ("proxy", false)] {
+            for (name, role) in [
+                ("setup", ContainerRole::Init),
+                ("envoy", ContainerRole::Sidecar),
+                ("web", ContainerRole::App),
+                ("proxy", ContainerRole::App),
+            ] {
                 info.containers.push(ContainerInfo {
                     name: name.into(),
                     image: String::new(),
-                    init,
+                    role,
                     ready: true,
                     restarts: 0,
                     state: ContainerState::Unknown,
@@ -1092,14 +1246,37 @@ mod tests {
                 .map(|s| format!("{}/{}", s.pod, s.container))
                 .collect::<Vec<_>>()
         };
-        // Every container but init ones.
+        // Picker orders app containers first, then native sidecars, then regular init containers.
+        let picked = collect_containers(&[Arc::new(p.clone())]);
+        assert_eq!(
+            picked
+                .iter()
+                .map(|c| (c.name.as_str(), c.tag()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("web", None),
+                ("proxy", None),
+                ("envoy", Some("sidecar")),
+                ("setup", Some("init")),
+            ]
+        );
+        // "All containers" streams app containers and native sidecars, excluding one-shot init.
         assert_eq!(
             names(sources_for(&p, "web", true, true)),
-            ["web-1/web", "web-1/proxy"]
+            ["web-1/envoy", "web-1/web", "web-1/proxy"]
         );
         assert_eq!(
             names(sources_for(&p, "proxy", false, true)),
             ["web-1/proxy"]
+        );
+        // An explicitly selected init container is reachable in both pod and workload views.
+        assert_eq!(
+            names(sources_for(&p, "setup", false, true)),
+            ["web-1/setup"]
+        );
+        assert_eq!(
+            names(sources_for(&p, "setup", false, false)),
+            ["web-1/setup"]
         );
         // A workload's pod without the container is skipped; a pod's own page asks anyway.
         assert!(sources_for(&p, "old", false, true).is_empty());

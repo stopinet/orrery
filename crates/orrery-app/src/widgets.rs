@@ -68,11 +68,18 @@ pub fn dot_pill(text: impl Into<SharedString>, fg: Hsla, bg: Hsla) -> Div {
 
 /// `.btn`: bordered dark button. Give it an id and click handler at the call site.
 pub fn btn(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
-    styled_btn(id, label, CONTROL_BG, 0x1C222B, CONTROL_BORDER, TEXT)
+    styled_btn(
+        id,
+        label,
+        CONTROL_BG,
+        CONTROL_HOVER_BG,
+        CONTROL_BORDER,
+        TEXT,
+    )
 }
 
 pub fn primary_btn(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
-    styled_btn(id, label, ACCENT, 0x5182C2, ACCENT, 0xFFFFFF)
+    styled_btn(id, label, ACCENT, ACCENT_HOVER, ACCENT, 0xFFFFFF)
 }
 
 /// A red button for a change that takes something away.

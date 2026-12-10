@@ -1208,12 +1208,12 @@ fn causes_follow_red_paths_to_the_culprits() {
 
 #[test]
 fn crash_loops_explain_themselves_by_the_last_exit() {
-    use crate::object::{ContainerInfo, Resources};
+    use crate::object::{ContainerInfo, ContainerRole, Resources};
     let c = ClusterId::new("a");
     let container = |state: ContainerState| ContainerInfo {
         name: "api".into(),
         image: "api:1".into(),
-        init: false,
+        role: ContainerRole::App,
         ready: false,
         restarts: 4,
         state,
@@ -1357,13 +1357,17 @@ fn nested_object_count_is_taken_before_grouping() {
 
 #[test]
 fn a_crashing_init_container_is_named() {
-    use crate::object::{ContainerInfo, Resources};
+    use crate::object::{ContainerInfo, ContainerRole, Resources};
     let c = ClusterId::new("a");
     let ctr = |name: &str, init: bool, state: ContainerState, last: Option<(i32, String)>| {
         ContainerInfo {
             name: name.into(),
             image: "img".into(),
-            init,
+            role: if init {
+                ContainerRole::Init
+            } else {
+                ContainerRole::App
+            },
             ready: false,
             restarts: 0,
             state,

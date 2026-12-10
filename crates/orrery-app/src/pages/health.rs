@@ -273,7 +273,7 @@ impl HealthPage {
                     .border_color(c(ROW_BORDER))
                     .text_size(px(13.))
                     .cursor_pointer()
-                    .hover(|s| s.bg(c(0x141A22)))
+                    .hover(|s| s.bg(c(ROW_HOVER_BG)))
                     .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                         let ns = ns.clone();
                         let scope_to = scope_to.clone();
@@ -352,7 +352,7 @@ impl HealthPage {
             .gap(px(10.))
             .rounded(px(6.))
             .when(target.is_some(), |d| {
-                d.cursor_pointer().hover(|s| s.bg(c(0x161C24)))
+                d.cursor_pointer().hover(|s| s.bg(c(ROW_HOVER_BG)))
             })
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                 if let Some(key) = target.clone() {

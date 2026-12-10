@@ -172,6 +172,7 @@ fn item_label(item: SidebarItem) -> &'static str {
         SidebarItem::Clusters => "Clusters",
         SidebarItem::Connections => "Connections",
         SidebarItem::Apply => "Apply YAML",
+        SidebarItem::Settings => "Settings",
         SidebarItem::Kind(k) => k.title(),
         SidebarItem::CustomGroup(g) => orrery_core::custom::group_name(g),
     }
@@ -184,6 +185,7 @@ fn item_page(item: SidebarItem, custom: &[(u32, Vec<Kind>)]) -> Option<Page> {
         SidebarItem::Clusters => Page::Clusters,
         SidebarItem::Connections => Page::Connections,
         SidebarItem::Apply => Page::Apply,
+        SidebarItem::Settings => Page::Settings,
         SidebarItem::Kind(k) => Page::Resources(k),
         SidebarItem::CustomGroup(g) => {
             let (_, kinds) = custom.iter().find(|(id, _)| *id == g)?;
@@ -286,11 +288,16 @@ impl Sidebar {
                             .cursor_pointer()
                             .hover(|s| s.bg(c(0x12171E)))
                             .tooltip(|window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(
-                                    "Add a cluster: add a context to your kubeconfig (KUBECONFIG)",
-                                )
-                                .build(window, cx)
+                                gpui_kit::component::tooltip::Tooltip::new("Add a kubeconfig file")
+                                    .build(window, cx)
                             })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                crate::settings::prompt_add_kubeconfig(
+                                    this.state.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
                             .child(Icon::new(IconName::Plus).with_size(px(14.))),
                     ),
             )
@@ -469,7 +476,7 @@ impl Sidebar {
                             } else {
                                 transparent_black()
                             })
-                            .text_color(if on { gpui_kit::white() } else { c(TEXT_SOFT) })
+                            .text_color(if on { c(TEXT) } else { c(TEXT_SOFT) })
                             .when(!on, |d| d.hover(|s| s.bg(c(0x12171E))))
                             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                                 let page = page.clone();
@@ -526,7 +533,7 @@ impl Sidebar {
                 } else {
                     transparent_black()
                 })
-                .text_color(if on { gpui_kit::white() } else { c(MUTED) })
+                .text_color(if on { c(TEXT) } else { c(MUTED) })
                 .when(!on, |d| d.hover(|s| s.bg(c(0x12171E))))
                 .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
                     let beside = e.modifiers().secondary(cx);
@@ -553,6 +560,13 @@ impl Sidebar {
                 SidebarItem::Connections,
                 Page::Connections,
                 IconName::Share2,
+                cx,
+            ))
+            .child(item(
+                "item-settings",
+                SidebarItem::Settings,
+                Page::Settings,
+                IconName::Settings,
                 cx,
             ))
     }

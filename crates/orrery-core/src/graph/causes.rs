@@ -95,10 +95,10 @@ pub(super) fn detail(n: &Node) -> String {
         }
         ObjectData::Pod(p) => {
             let mut parts = vec![p.status.to_string()];
-            // An init container that has not finished blocks the rest: name it
-            // first (a completed one is terminated with exit 0).
+            // A regular init container that has not finished blocks the rest:
+            // name it first (a completed one is terminated with exit 0).
             let unfinished_init = |c: &&crate::object::ContainerInfo| {
-                c.init
+                c.role == crate::object::ContainerRole::Init
                     && !c.ready
                     && !matches!(c.state, ContainerState::Terminated { exit_code: 0, .. })
             };
@@ -106,7 +106,7 @@ pub(super) fn detail(n: &Node) -> String {
                 .containers
                 .iter()
                 .find(unfinished_init)
-                .or_else(|| p.containers.iter().find(|c| !c.ready && !c.init))
+                .or_else(|| p.containers.iter().find(|c| !c.ready && c.serves()))
                 .or_else(|| p.containers.iter().find(|c| !c.ready))
             {
                 let mut s = format!("container {}", c.name);
