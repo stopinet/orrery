@@ -25,14 +25,14 @@
       "groupName": "Rust crates (non-major)"
     },
     {
-      "description": "The Linux packages are built in Ubuntu 22.04 on purpose: its older glibc lets them run on older distributions",
+      "description": "The Linux packages are built on Ubuntu 24.04 on purpose: its older glibc lets them run on older distributions",
       "matchManagers": [
         "github-actions"
       ],
-      "matchDepTypes": [
-        "container"
+      "matchDatasources": [
+        "github-runners"
       ],
-      "matchDepNames": [
+      "matchPackageNames": [
         "ubuntu"
       ],
       "enabled": false

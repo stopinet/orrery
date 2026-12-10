@@ -28,10 +28,10 @@ Prebuilt packages are published on [GitHub Releases](https://github.com/stopinet
 | Platform | Package |
 | --- | --- |
 | Windows 10/11 (x64) | `.msi` installer (per-user, no admin required) or `.zip` |
-| macOS 11+ (Apple Silicon) | `.dmg` disk image |
-| Ubuntu 22.04+ / Debian 12+ | `.deb` (`sudo apt install ./orrery_*.deb`) |
-| Fedora 36+ | `.rpm` (`sudo dnf install ./orrery-*.rpm`) |
-| Other Linux (x86_64, glibc 2.35+) | `.tar.gz` (requires Vulkan or EGL, `libxkbcommon`, `libxcb`) |
+| macOS 15+ (Apple Silicon) | `.dmg` disk image |
+| Ubuntu 24.04+ / Debian 13+ | `.deb` (`sudo apt install ./orrery_*.deb`) |
+| Fedora 40+ | `.rpm` (`sudo dnf install ./orrery-*.rpm`) |
+| Other Linux (x86_64, glibc 2.39+) | `.tar.gz` (requires Vulkan or EGL, `libxkbcommon`, `libxcb`) |
 
 ## Build from source
 
