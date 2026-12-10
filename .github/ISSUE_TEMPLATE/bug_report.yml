@@ -1,0 +1,65 @@
+name: Bug report
+description: Report a crash, rendering issue, or unexpected behavior in Orrery
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please make sure you redact any cluster URLs, tokens, or sensitive resource names before posting logs.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: How can we reproduce this issue?
+      placeholder: |
+        1. Connect to ...
+        2. Open ...
+        3. Click ...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Orrery version
+      description: Release version or commit SHA
+      placeholder: "v0.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Linux (Wayland)
+        - Linux (X11)
+        - macOS (Apple Silicon)
+        - Windows (x64)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Kubernetes & GPU environment
+      description: Kubernetes version/distribution (e.g., kind, EKS, GKE, k3s) and GPU/driver if reporting a UI or rendering issue
+      placeholder: "Kubernetes 1.33 (EKS), NVIDIA 570 / Intel Mesa / Apple M3"
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs
+      description: |
+        Attach relevant lines from `orrery.log` (`~/.local/state/orrery/`, `~/Library/Logs/Orrery/`, or `%LOCALAPPDATA%\Orrery\logs\`). Never paste kubeconfigs or secrets.
+      render: text

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability
+    url: https://github.com/stopinet/orrery/security/advisories/new
+    about: Report a security issue privately instead of opening a public issue.
