@@ -214,13 +214,24 @@ pub fn time_key(ts: &str) -> String {
     format!("{secs}.{frac:0<9}{zone}")
 }
 
+/// Default byte cap on retained log text + timestamps per [`LogBuffer`] (32 MiB),
+/// so pods emitting huge JSON/stack-trace lines cannot exhaust memory even below
+/// the line-count cap.
+pub const DEFAULT_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+fn line_bytes(line: &LogLine) -> usize {
+    line.text.len() + line.timestamp.as_ref().map_or(0, String::len)
+}
+
 struct Ring {
     lines: VecDeque<LogLine>,
+    bytes: usize,
 }
 
 pub struct LogBuffer {
     ring: Mutex<Ring>,
     capacity: usize,
+    max_bytes: usize,
     next_seq: AtomicU64,
     /// Number of lines evicted from the front (so index -> seq mapping works).
     evicted: AtomicU64,
@@ -228,11 +239,17 @@ pub struct LogBuffer {
 
 impl LogBuffer {
     pub fn new(capacity: usize) -> Self {
+        Self::with_max_bytes(capacity, DEFAULT_MAX_BYTES)
+    }
+
+    pub fn with_max_bytes(capacity: usize, max_bytes: usize) -> Self {
         Self {
             ring: Mutex::new(Ring {
                 lines: VecDeque::with_capacity(capacity.min(4096)),
+                bytes: 0,
             }),
             capacity,
+            max_bytes,
             next_seq: AtomicU64::new(0),
             evicted: AtomicU64::new(0),
         }
@@ -241,22 +258,55 @@ impl LogBuffer {
     /// Appends raw lines from one source.
     pub fn push_lines(&self, source: u16, raw: impl IntoIterator<Item = String>) {
         let mut ring = self.ring.lock().unwrap();
+        let base_seq = self.next_seq.load(Ordering::Relaxed);
+        let mut added = 0u64;
+        let mut popped = 0u64;
         for line in raw {
             let (ts, text) = split_timestamp(&line);
             let level = detect_level(text);
-            let seq = self.next_seq.fetch_add(1, Ordering::AcqRel);
-            ring.lines.push_back(LogLine {
+            let seq = base_seq + added;
+            added += 1;
+            let entry = LogLine {
                 seq,
                 source,
                 timestamp: ts.map(str::to_string),
                 text: text.to_string(),
                 level,
-            });
-            if ring.lines.len() > self.capacity {
-                ring.lines.pop_front();
-                self.evicted.fetch_add(1, Ordering::AcqRel);
+            };
+            ring.bytes += line_bytes(&entry);
+            ring.lines.push_back(entry);
+            // Keep at least the newest line when `capacity >= 1`, even if that
+            // single line exceeds `max_bytes`.
+            while ring.lines.len() > self.capacity
+                || (ring.lines.len() > 1 && ring.bytes > self.max_bytes)
+            {
+                if let Some(old) = ring.lines.pop_front() {
+                    ring.bytes = ring.bytes.saturating_sub(line_bytes(&old));
+                    popped += 1;
+                }
             }
         }
+        // Publish evicted count before/with next_seq under the ring lock so
+        // lock-free readers never see `next_seq` advance far ahead of `evicted`.
+        if popped > 0 {
+            self.evicted.fetch_add(popped, Ordering::AcqRel);
+        }
+        if added > 0 {
+            self.next_seq.store(base_seq + added, Ordering::Release);
+        }
+    }
+
+    /// Coherent `(first_seq, pushed)` snapshot under the ring lock.
+    pub fn bounds(&self) -> (u64, u64) {
+        let ring = self.ring.lock().unwrap();
+        let pushed = self.next_seq.load(Ordering::Acquire);
+        let first = ring.lines.front().map_or(pushed, |l| l.seq);
+        (first, pushed)
+    }
+
+    /// Total retained text + timestamp bytes.
+    pub fn bytes(&self) -> usize {
+        self.ring.lock().unwrap().bytes
     }
 
     /// Total number of lines ever pushed (a cheap change detector).
@@ -281,6 +331,7 @@ impl LogBuffer {
         let mut ring = self.ring.lock().unwrap();
         let n = ring.lines.len() as u64;
         ring.lines.clear();
+        ring.bytes = 0;
         self.evicted.fetch_add(n, Ordering::AcqRel);
     }
 
@@ -578,6 +629,41 @@ mod tests {
         );
         assert_eq!(buf.range(3..4)[0].text, "line 3");
         assert_eq!(buf.get_many(&[1, 4]).len(), 1);
+    }
+
+    #[test]
+    fn byte_budget_evicts_oldest_lines_and_keeps_newest() {
+        let buf = LogBuffer::with_max_bytes(100, 25);
+        buf.push_lines(
+            0,
+            ["1234567890", "abcdefghij", "klmnopqrst"]
+                .into_iter()
+                .map(String::from),
+        );
+        // 30 bytes exceeds 25 -> first line evicted, leaving 2 lines (20 bytes).
+        assert_eq!(buf.len(), 2);
+        assert_eq!(buf.bytes(), 20);
+        assert_eq!(buf.first_seq(), 1);
+        assert_eq!(buf.bounds(), (1, 3));
+        assert_eq!(
+            buf.range(0..10)
+                .iter()
+                .map(|l| (l.seq, l.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1, "abcdefghij"), (2, "klmnopqrst")]
+        );
+        // A single oversized line evicts everything before it, but is kept itself.
+        let huge = "x".repeat(40);
+        buf.push_lines(0, [huge.clone()]);
+        assert_eq!(buf.len(), 1);
+        assert_eq!(buf.bytes(), 40);
+        assert_eq!(buf.first_seq(), 3);
+        assert_eq!(buf.bounds(), (3, 4));
+        assert_eq!(buf.range(0..10)[0].text, huge);
+        buf.clear();
+        assert_eq!(buf.bytes(), 0);
+        assert_eq!(buf.first_seq(), 4);
+        assert_eq!(buf.bounds(), (4, 4));
     }
 
     #[test]

@@ -39,12 +39,15 @@ pub struct Usage {
     pub mem_bytes: u64,
 }
 
+type PodMap<T> = HashMap<Arc<str>, HashMap<Arc<str>, T>>;
+type ContainerMetrics = Vec<(String, Usage)>;
+
 #[derive(Default)]
 struct ClusterMetrics {
-    /// (namespace, pod) -> per container usage summed.
-    pods: HashMap<(Arc<str>, Arc<str>), Usage>,
-    /// (namespace, pod) -> container name -> usage.
-    containers: ContainerUsage,
+    /// namespace -> pod -> per container usage summed.
+    pods: PodMap<Usage>,
+    /// namespace -> pod -> container name -> usage.
+    containers: PodMap<ContainerMetrics>,
     nodes: HashMap<Arc<str>, Usage>,
     /// The last few minutes of readings.
     history: History,
@@ -416,8 +419,16 @@ impl Store {
                         .map(|(k, u)| (k.clone(), owners.get(k).cloned().unwrap_or_default(), *u)),
                 );
             }
-            m.pods = pods;
-            m.containers = containers;
+            let mut nested_pods: PodMap<Usage> = HashMap::new();
+            for ((ns, name), u) in pods {
+                nested_pods.entry(ns).or_default().insert(name, u);
+            }
+            let mut nested_containers: PodMap<ContainerMetrics> = HashMap::new();
+            for ((ns, name), cs) in containers {
+                nested_containers.entry(ns).or_default().insert(name, cs);
+            }
+            m.pods = nested_pods;
+            m.containers = nested_containers;
             m.rev = rev;
         }
         self.bump();
@@ -497,7 +508,8 @@ impl Store {
         metrics
             .get(cluster)?
             .pods
-            .get(&(Arc::from(namespace), Arc::from(name)))
+            .get(namespace)?
+            .get(name)
             .copied()
     }
 
@@ -510,7 +522,8 @@ impl Store {
         let metrics = self.metrics.read().unwrap();
         metrics
             .get(cluster)
-            .and_then(|m| m.containers.get(&(Arc::from(namespace), Arc::from(name))))
+            .and_then(|m| m.containers.get(namespace))
+            .and_then(|ns| ns.get(name))
             .cloned()
             .unwrap_or_default()
     }
@@ -553,8 +566,10 @@ impl Store {
         let mut out = HashMap::new();
         for c in clusters {
             if let Some(m) = metrics.get(c) {
-                for ((ns, name), u) in &m.pods {
-                    out.insert((c.clone(), ns.clone(), name.clone()), *u);
+                for (ns, by_name) in &m.pods {
+                    for (name, u) in by_name {
+                        out.insert((c.clone(), ns.clone(), name.clone()), *u);
+                    }
                 }
             }
         }
@@ -735,6 +750,20 @@ mod tests {
         assert_eq!(
             store.pod_usage(&a, "ns", "p"),
             Some(Usage {
+                cpu_milli: 15,
+                mem_bytes: 150
+            })
+        );
+        assert_eq!(store.container_usage(&a, "ns", "p").len(), 2);
+        assert_eq!(store.pod_usage(&a, "ns", "missing"), None);
+        assert_eq!(store.pod_usage(&a, "other", "p"), None);
+        assert_eq!(
+            store.pod_usage_map(std::slice::from_ref(&a)).get(&(
+                a.clone(),
+                Arc::from("ns"),
+                Arc::from("p")
+            )),
+            Some(&Usage {
                 cpu_milli: 15,
                 mem_bytes: 150
             })
