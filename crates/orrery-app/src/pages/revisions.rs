@@ -21,6 +21,7 @@ use crate::pace::{Pace, REFETCH_EVERY};
 use crate::pages::diffview::DiffView;
 use crate::state::{AppState, StoreTick};
 use crate::theme::*;
+use crate::tooltip::TooltipExt as _;
 use crate::widgets::*;
 
 /// Diff rows shown under a revision before the rest is cut off.
@@ -311,12 +312,7 @@ impl RevisionsPanel {
                     .aria_description(
                         "Same pod template as the current revision: nothing would change",
                     )
-                    .tooltip(|window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(
-                            "Same pod template as the current revision: nothing would change",
-                        )
-                        .build(window, cx)
-                    })
+                    .tooltip_text("Same pod template as the current revision: nothing would change")
             } else {
                 let arg = Arg::Revision(RollbackTo {
                     number: rev.number,

@@ -12,6 +12,7 @@ use orrery_core::{Kind, Object, ObjectKey};
 use super::summary::{kv, mono_v};
 use super::{CausesData, DetailPage, Tab};
 use crate::theme::*;
+use crate::tooltip::TooltipExt as _;
 use crate::widgets::*;
 
 impl DetailPage {
@@ -463,10 +464,7 @@ impl DetailPage {
                         .id(("inv-failed", i))
                         .text_color(c(MUTED))
                         .child("Couldn't load")
-                        .tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
-                                .build(window, cx)
-                        })
+                        .tooltip_text(tip)
                         .into_any_element()
                 }
                 EntryState::NotWatched => div()

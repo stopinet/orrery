@@ -26,6 +26,7 @@ use orrery_kube::{LogRequest, LogSession, LogSource};
 
 use crate::state::AppState;
 use crate::theme::*;
+use crate::tooltip::TooltipExt as _;
 use crate::widgets::*;
 
 /// Distinct, muted colours for merged replica streams.
@@ -1131,17 +1132,11 @@ impl LogsPanel {
                             .child(short_pod(pod).to_string()),
                     )
                     .when(gone, |d| d.child(div().text_color(c(FAINT)).child("gone")))
-                    .tooltip({
-                        let tip = format!(
-                            "{pod}{} · click to {}",
-                            if gone { " (deleted)" } else { "" },
-                            if hidden { "show" } else { "hide" }
-                        );
-                        move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
-                                .build(window, cx)
-                        }
-                    })
+                    .tooltip_text(format!(
+                        "{pod}{} · click to {}",
+                        if gone { " (deleted)" } else { "" },
+                        if hidden { "show" } else { "hide" }
+                    ))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !this.hidden.remove(&name) {
                             this.hidden.insert(name.clone());

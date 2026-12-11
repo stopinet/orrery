@@ -21,6 +21,7 @@ use crate::sidebar::Sidebar;
 use crate::state::AppState;
 use crate::theme::*;
 use crate::titlebar;
+use crate::tooltip::TooltipExt as _;
 use crate::{FocusOtherPane, GoBack, GoForward, OpenPalette, SplitPane};
 
 /// The divider between two panes.
@@ -365,10 +366,7 @@ impl OrreryApp {
                     .text_color(c(MUTED))
                     .hover(|d| d.bg(c(CONTROL_BG)).text_color(c(TEXT)))
                     .child("✕")
-                    .tooltip(|window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new("Close this pane")
-                            .build(window, cx)
-                    })
+                    .tooltip_text("Close this pane")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.state.update(cx, |s, cx| s.close_pane(i, cx));
                         window.focus(&this.focus, cx);

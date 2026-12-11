@@ -29,11 +29,12 @@ use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::vte::ansi;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::live_region::LiveRegion;
-use gpui_kit::component::{Sizable as _, h_flex, tooltip::Tooltip};
+use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::*;
 use orrery_kube::{ShellEvent, ShellEvents, ShellSession};
 
 use crate::theme::{CONTROL_BG, CONTROL_BORDER, MUTED, c};
+use crate::tooltip::TooltipExt as _;
 use crate::widgets::btn;
 
 use self::input::{Os, key_bytes, mouse_report, paste_bytes, platform_types};
@@ -489,21 +490,21 @@ impl TerminalView {
                     small(btn("find-up", "↑"))
                         .aria_label("Older match")
                         .aria_keyshortcuts("Enter")
-                        .tooltip(|w, cx| Tooltip::new("Older (Enter)").build(w, cx))
+                        .tooltip_text("Older (Enter)")
                         .on_click(cx.listener(|t, _, _, cx| t.step(true, cx))),
                 )
                 .child(
                     small(btn("find-down", "↓"))
                         .aria_label("Newer match")
                         .aria_keyshortcuts("Shift+Enter")
-                        .tooltip(|w, cx| Tooltip::new("Newer (Shift+Enter)").build(w, cx))
+                        .tooltip_text("Newer (Shift+Enter)")
                         .on_click(cx.listener(|t, _, _, cx| t.step(false, cx))),
                 )
                 .child(
                     small(btn("find-close", "✕"))
                         .aria_label("Close search")
                         .aria_keyshortcuts("Escape")
-                        .tooltip(|w, cx| Tooltip::new("Close (Esc)").build(w, cx))
+                        .tooltip_text("Close (Esc)")
                         .on_click(cx.listener(|t, _, w, cx| t.close_search(w, cx))),
                 )
                 .into_any_element(),

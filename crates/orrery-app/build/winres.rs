@@ -8,13 +8,56 @@
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
 const RT_VERSION: u16 = 16;
+const RT_MANIFEST: u16 = 24;
 /// Memory flags as resource compilers write them: MOVEABLE | DISCARDABLE for
-/// the icon images, plus PURE for the group; MOVEABLE | PURE for the version.
+/// the icon images, plus PURE for the group; MOVEABLE | PURE for the version
+/// and manifest.
 const ICON_FLAGS: u16 = 0x1010;
 const GROUP_FLAGS: u16 = 0x1030;
 const VERSION_FLAGS: u16 = 0x0030;
+const MANIFEST_FLAGS: u16 = 0x0030;
 const LANG_EN_US: u16 = 0x0409;
 const CODEPAGE_UNICODE: u16 = 1200;
+
+/// Application manifest matching GPUI's expectations (`gpui-kit` enables
+/// `gpui-fast/windows-manifest-provided-by-host`, so Orrery embeds this
+/// itself): PerMonitorV2 DPI awareness, Windows 10/11 compatibility, SegmentHeap,
+/// and Common Controls v6.
+const WINDOWS_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 and Windows 11 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+      <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
+    </windowsSettings>
+  </application>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity
+        type="win32"
+        name="Microsoft.Windows.Common-Controls"
+        version="6.0.0.0"
+        processorArchitecture="*"
+        publicKeyToken="6595b64144ccf1df"
+      />
+    </dependentAssembly>
+  </dependency>
+</assembly>
+"#;
 
 /// What Explorer shows under Properties › Details.
 pub struct VersionInfo<'a> {
@@ -64,6 +107,14 @@ pub fn res(ico: &[u8], version: &VersionInfo) -> Option<Vec<u8>> {
         VERSION_FLAGS,
         LANG_EN_US,
         &version_info(version),
+    );
+    resource(
+        &mut res,
+        RT_MANIFEST,
+        1,
+        MANIFEST_FLAGS,
+        LANG_EN_US,
+        WINDOWS_MANIFEST.as_bytes(),
     );
     Some(res)
 }
@@ -287,7 +338,7 @@ mod tests {
         let kinds: Vec<(u16, u16)> = entries.iter().map(|e| (e.0, e.1)).collect();
         let mut expected = vec![(0, 0)];
         expected.extend((1..=images as u16).map(|i| (RT_ICON, i)));
-        expected.extend([(RT_GROUP_ICON, 1), (RT_VERSION, 1)]);
+        expected.extend([(RT_GROUP_ICON, 1), (RT_VERSION, 1), (RT_MANIFEST, 1)]);
         assert_eq!(kinds, expected);
 
         // The group lists every image under its RT_ICON ID, with its size.
@@ -324,6 +375,15 @@ mod tests {
         let (key, translation, _) = parse_block(vars[0]);
         assert_eq!(key, "Translation");
         assert_eq!(translation, [0x09, 0x04, 0xB0, 0x04]);
+
+        let manifest = std::str::from_utf8(entries[images + 3].2).unwrap();
+        assert!(manifest.contains("<assembly "));
+        assert!(manifest.contains("</assembly>"));
+        assert!(manifest.contains("asInvoker"));
+        assert!(manifest.contains("PerMonitorV2"));
+        assert!(manifest.contains("SegmentHeap"));
+        assert!(manifest.contains("8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a"));
+        assert!(manifest.contains("Microsoft.Windows.Common-Controls"));
     }
 
     #[test]

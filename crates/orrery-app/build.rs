@@ -1,8 +1,10 @@
-//! Embeds the Orrery icon and version information in the Windows executable, so
-//! Explorer, the taskbar and Alt+Tab show the icon (gpui gives its window class
-//! the icon group with ID 1) and Properties › Details shows name, version and
-//! publisher. See `build/winres.rs`. Only for MSVC targets, whose linker takes
-//! `.res` files; other Windows toolchains build without them.
+//! Embeds the Orrery icon, version information, and application manifest in the
+//! Windows executable, so Explorer, the taskbar and Alt+Tab show the icon (gpui
+//! gives its window class the icon group with ID 1), Properties › Details shows
+//! name, version and publisher, and Windows applies PerMonitorV2 DPI awareness
+//! (`gpui-kit` enables `gpui-fast/windows-manifest-provided-by-host`). See
+//! `build/winres.rs`. Only for MSVC targets, whose linker takes `.res` files;
+//! other Windows toolchains build without them.
 
 use std::path::PathBuf;
 
