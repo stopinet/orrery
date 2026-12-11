@@ -618,7 +618,7 @@ mod tests {
             );
         };
         time("10k pods, default order", &q);
-        q.sort = Some((ColumnId::Cpu, true));
+        q.sort = vec![(ColumnId::Cpu, true)];
         time("10k pods, sort by CPU", &q);
         q.text = "svc-12 status!=Running".into();
         time("10k pods, text filter", &q);

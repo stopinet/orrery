@@ -24,6 +24,7 @@ pub const CONTROL_BG: u32 = 0x161B22;
 pub const CONTROL_HOVER_BG: u32 = 0x1C222B;
 pub const ROW_HOVER_BG: u32 = 0x161C24;
 pub const SELECTED_BG: u32 = 0x1A2230;
+pub const SORT_SECONDARY_BG: u32 = 0x141B25;
 pub const ACTIVE_ITEM_BG: u32 = 0x1F2733;
 pub const TRACK: u32 = 0x222A34;
 pub const TEXT: u32 = 0xE6EAF0;
@@ -86,6 +87,7 @@ fn light_hex(hex: u32) -> u32 {
         CONTROL_HOVER_BG => 0xF0F3F6,
         ROW_HOVER_BG => 0xF0F4F8,
         SELECTED_BG => 0xE6EEF8,
+        SORT_SECONDARY_BG => 0xEDF2F9,
         ACTIVE_ITEM_BG => 0xE2E8F0,
         TEXT => 0x1F2328,
         TEXT_SOFT => 0x32383F,
@@ -217,6 +219,7 @@ mod tests {
     fn light_hex_remaps_surface_tokens_and_preserves_cluster_colors() {
         assert_ne!(light_hex(WINDOW), WINDOW);
         assert_ne!(light_hex(TEXT), TEXT);
+        assert_ne!(light_hex(SORT_SECONDARY_BG), SORT_SECONDARY_BG);
         // Arbitrary cluster colour passes through unchanged.
         assert_eq!(light_hex(0xB07A98), 0xB07A98);
     }
