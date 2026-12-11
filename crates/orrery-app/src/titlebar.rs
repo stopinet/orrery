@@ -34,9 +34,16 @@ pub fn title_bar(state: &Entity<AppState>, cx: &App) -> TitleBar {
     let state = state.read(cx);
     let can_back = state.history().can_back();
     let can_forward = state.history().can_forward();
-    let nav_btn = |id: &'static str, icon: IconName, enabled: bool| {
+    let nav_btn = |id: &'static str,
+                   label: &'static str,
+                   shortcut: &'static str,
+                   icon: IconName,
+                   enabled: bool| {
         div()
             .id(id)
+            .role(Role::Button)
+            .aria_label(label)
+            .aria_keyshortcuts(shortcut)
             // Takes the press from the bar: on Windows the bar is the caption, and
             // a press reaching it would move the window instead of clicking.
             .occlude()
@@ -80,12 +87,36 @@ pub fn title_bar(state: &Entity<AppState>, cx: &App) -> TitleBar {
                         .child("Orrery"),
                 )
                 .child(
-                    nav_btn("nav-back", IconName::ArrowLeft, can_back)
-                        .on_click(|_, window, cx| window.dispatch_action(Box::new(GoBack), cx)),
+                    nav_btn(
+                        "nav-back",
+                        "Back",
+                        if cfg!(target_os = "macos") {
+                            "Meta+["
+                        } else {
+                            "Alt+Left"
+                        },
+                        IconName::ArrowLeft,
+                        can_back,
+                    )
+                    .when(can_back, |d| {
+                        d.on_click(|_, window, cx| window.dispatch_action(Box::new(GoBack), cx))
+                    }),
                 )
                 .child(
-                    nav_btn("nav-forward", IconName::ArrowRight, can_forward)
-                        .on_click(|_, window, cx| window.dispatch_action(Box::new(GoForward), cx)),
+                    nav_btn(
+                        "nav-forward",
+                        "Forward",
+                        if cfg!(target_os = "macos") {
+                            "Meta+]"
+                        } else {
+                            "Alt+Right"
+                        },
+                        IconName::ArrowRight,
+                        can_forward,
+                    )
+                    .when(can_forward, |d| {
+                        d.on_click(|_, window, cx| window.dispatch_action(Box::new(GoForward), cx))
+                    }),
                 ),
         )
         .child(div().flex_1().h_full())

@@ -12,7 +12,9 @@
 
 use std::cell::Cell;
 
+use gpui_kit::component::dialog::DialogId;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
@@ -116,6 +118,8 @@ pub fn ports_card(state: &Entity<AppState>, obj: &Object, cx: &App) -> Option<Di
                         SharedString::from(format!("fwd-{port}")),
                         "Forward",
                     ))
+                    .aria_label(format!("Forward port {port}"))
+                    .aria_description(why.clone())
                     .tooltip(move |window, cx| Tooltip::new(why.clone()).build(window, cx)),
                 )
             }
@@ -126,6 +130,7 @@ pub fn ports_card(state: &Entity<AppState>, obj: &Object, cx: &App) -> Option<Di
                     .gap(px(4.))
                     .child(
                         small(btn(SharedString::from(format!("fwd-{port}")), "Forward"))
+                            .aria_label(format!("Forward port {port}"))
                             .tooltip(move |window, cx| {
                                 Tooltip::new(format!(
                                     "Forward from local port {port} (another if it is taken)"
@@ -143,6 +148,7 @@ pub fn ports_card(state: &Entity<AppState>, obj: &Object, cx: &App) -> Option<Di
                     )
                     .child(
                         small(btn(SharedString::from(format!("fwd-at-{port}")), "…"))
+                            .aria_label(format!("Forward port {port} from a chosen local port"))
                             .tooltip(|window, cx| {
                                 Tooltip::new("Forward from a local port you choose")
                                     .build(window, cx)
@@ -233,12 +239,15 @@ pub fn forward_row(state: &Entity<AppState>, f: &ForwardInfo, with_target: bool)
     let mut row = h_flex().gap(px(8.)).flex_wrap().text_size(px(12.5));
     if with_target {
         let (state, key) = (state.clone(), f.target.clone());
+        let label = target_label(&f.target);
         row = row.child(
             div()
                 .id(SharedString::from(format!("fwd-target-{}", f.id)))
+                .role(Role::Link)
+                .aria_label(label.clone())
                 .text_color(c(LINK))
                 .cursor_pointer()
-                .child(target_label(&f.target))
+                .child(label)
                 .on_click(move |e: &ClickEvent, _, cx| {
                     let page = Page::Detail(key.clone());
                     let beside = e.modifiers().secondary(cx);
@@ -279,22 +288,26 @@ fn forward_controls(state: &Entity<AppState>, f: &ForwardInfo, with_port: bool) 
                 .rounded_full()
                 .bg(c(if f.error.is_some() { WARNING } else { OK })),
         )
-        .child(mono().child(target))
+        .child(mono().child(target.clone()))
         .child(div().text_color(c(MUTED)).child(connections))
         .when_some(f.via.clone(), |d, pod| {
             d.child(div().text_color(c(MUTED)).child(format!("via {pod}")))
         })
         .child(
             small(btn(SharedString::from(format!("fwd-open-{id}")), "Open"))
+                .aria_label(format!("Open forward {address}"))
                 .on_click(move |_, _, cx| cx.open_url(&url)),
         )
         .child(
-            small(btn(SharedString::from(format!("fwd-copy-{id}")), "Copy")).on_click(
-                move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(address.clone())),
-            ),
+            small(btn(SharedString::from(format!("fwd-copy-{id}")), "Copy"))
+                .aria_label(format!("Copy forward address {address}"))
+                .on_click(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(address.clone()))
+                }),
         )
         .child(
             small(btn(SharedString::from(format!("fwd-stop-{id}")), "Stop"))
+                .aria_label(format!("Stop forward {target}"))
                 .on_click(move |_, _, cx| stop(&state, &f, cx)),
         )
 }
@@ -329,17 +342,21 @@ fn open_local_port(
 ) {
     let form = cx.new(|cx| LocalPortForm::new(state, key, port, window, cx));
     let first = Cell::new(true);
-    window.open_dialog(cx, move |dialog, window, cx| {
-        if first.replace(false) {
-            let input = form.read(cx).input.clone();
-            input.update(cx, |i, cx| i.focus(window, cx));
+    let id = window.open_dialog(cx, {
+        let form = form.clone();
+        move |dialog, window, cx| {
+            if first.replace(false) {
+                let input = form.read(cx).input.clone();
+                input.update(cx, |i, cx| i.focus(window, cx));
+            }
+            dialog
+                .title(format!("Forward port {port}"))
+                .w(px(420.))
+                .on_ok(|_, _, _| false)
+                .child(form.clone())
         }
-        dialog
-            .title(format!("Forward port {port}"))
-            .w(px(420.))
-            .on_ok(|_, _, _| false)
-            .child(form.clone())
     });
+    form.update(cx, |f, _| f.dialog_id = Some(id));
 }
 
 struct LocalPortForm {
@@ -348,6 +365,7 @@ struct LocalPortForm {
     port: u16,
     input: Entity<InputState>,
     error: Option<String>,
+    dialog_id: Option<DialogId>,
     _sub: Subscription,
 }
 
@@ -382,7 +400,14 @@ impl LocalPortForm {
             port,
             input,
             error: None,
+            dialog_id: None,
             _sub: sub,
+        }
+    }
+
+    fn close(&self, window: &mut Window, cx: &mut App) {
+        if let Some(id) = self.dialog_id {
+            window.close_dialog_by_id(id, cx);
         }
     }
 
@@ -390,7 +415,7 @@ impl LocalPortForm {
         let result = parse_local_port(&self.input.read(cx).value())
             .and_then(|local| start(&self.state, &self.key, self.port, Some(local), cx));
         match result {
-            Ok(_) => window.close_dialog(cx),
+            Ok(_) => self.close(window, cx),
             Err(e) => {
                 self.error = Some(e);
                 cx.notify();
@@ -416,16 +441,22 @@ impl Render for LocalPortForm {
             .child(caption("Local port"))
             .child(Input::new(&self.input))
             .when_some(self.error.clone(), |d, e| {
-                d.child(div().text_size(px(12.)).text_color(c(WARNING)).child(e))
+                d.child(
+                    LiveRegion::new(("fwd-error", cx.entity_id()), e)
+                        .assertive()
+                        .text_size(px(12.))
+                        .text_color(c(WARNING)),
+                )
             })
             .child(
                 h_flex()
                     .w_full()
                     .justify_end()
                     .gap(px(8.))
-                    .child(btn("fwd-cancel", "Cancel").on_click(|_, window, cx| {
-                        window.close_dialog(cx);
-                    }))
+                    .child(
+                        btn("fwd-cancel", "Cancel")
+                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+                    )
                     .child(
                         primary_btn("fwd-ok", "Forward")
                             .on_click(cx.listener(|this, _, window, cx| this.forward(window, cx))),

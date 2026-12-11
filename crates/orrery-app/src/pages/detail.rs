@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use gpui_kit::component::diff::DiffMode;
 use gpui_kit::component::input::{Editor, EditorState, InputEvent, LineDecorationCollection};
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -83,6 +84,8 @@ pub struct DetailPage {
     diff_mode: DiffMode,
     /// The YAML being edited, while it is.
     edit: Option<yaml_edit::Editing>,
+    /// Last save outcome, announced once on return to the read-only YAML tab.
+    yaml_saved_notice: Option<String>,
     _edit_task: Option<Task<()>>,
     _syntax_task: Option<Task<()>>,
     /// Keyed by the cluster's served signature (discovery does not bump the
@@ -140,6 +143,7 @@ impl DetailPage {
             error_decorations,
             diff_mode: DiffMode::Unified,
             edit: None,
+            yaml_saved_notice: None,
             _edit_task: None,
             _syntax_task: None,
             causes: RefCell::new(Throttled::new(REBUILD_EVERY)),
@@ -268,6 +272,9 @@ impl DetailPage {
                     if let Some(compare) = &self.compare {
                         compare.update(cx, |p, cx| p.set_active(false, cx));
                     }
+                }
+                Tab::Yaml => {
+                    self.yaml_saved_notice = None;
                 }
                 _ => {}
             }
@@ -564,7 +571,10 @@ impl DetailPage {
             .child(
                 btn("yaml-reload", "Reload")
                     .h(px(30.))
-                    .on_click(cx.listener(|this, _, window, cx| this.fetch_yaml(window, cx))),
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.yaml_saved_notice = None;
+                        this.fetch_yaml(window, cx);
+                    })),
             )
             .when(matches!(self.yaml, YamlState::Loaded(_)), |d| {
                 d.child(btn("yaml-copy", "Copy").h(px(30.)).on_click(cx.listener(
@@ -602,10 +612,32 @@ impl DetailPage {
             }
             YamlState::Loaded(_) => self.yaml_editor(true),
         };
+        let yaml_error = match &self.yaml {
+            YamlState::Failed(e) => Some(format!("Could not load YAML: {e}")),
+            _ => None,
+        };
         v_flex()
+            .relative()
             .size_full()
             .gap(px(10.))
             .child(toolbar)
+            .when_some(self.yaml_saved_notice.clone(), |d, notice| {
+                d.child(
+                    LiveRegion::new(("yaml-saved-status", self.pane), notice)
+                        .absolute()
+                        .size_0()
+                        .overflow_hidden(),
+                )
+            })
+            .when_some(yaml_error, |d, err| {
+                d.child(
+                    LiveRegion::new(("yaml-load-error", self.pane), err)
+                        .assertive()
+                        .absolute()
+                        .size_0()
+                        .overflow_hidden(),
+                )
+            })
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
     }
@@ -662,6 +694,9 @@ impl Render for DetailPage {
         let kind = self.key.kind.page_kind();
 
         let mut tabs = h_flex()
+            .id(("detail-tabs", self.pane))
+            .role(Role::TabList)
+            .aria_label("Object detail tabs")
             // A narrow page (a pane) puts the tabs on two rows.
             .flex_wrap()
             .gap_x(px(22.))
@@ -693,9 +728,21 @@ impl Render for DetailPage {
         tab_list.push((Tab::Events, "Events"));
         for (tab, label) in tab_list {
             let on = self.tab == tab;
+            let tab_label: SharedString = if tab == Tab::Events && event_count > 0 {
+                format!(
+                    "{label}, {event_count} warning{}",
+                    if event_count == 1 { "" } else { "s" }
+                )
+                .into()
+            } else {
+                label.into()
+            };
             tabs = tabs.child(
                 h_flex()
                     .id(SharedString::from(format!("dtab-{label}")))
+                    .role(Role::Tab)
+                    .aria_label(tab_label)
+                    .aria_selected(on)
                     .gap(px(6.))
                     .py(px(10.))
                     .px(px(2.))
@@ -794,6 +841,8 @@ impl Render for DetailPage {
                         d.child("/").child(
                             div()
                                 .id("crumb-namespace")
+                                .role(Role::Link)
+                                .aria_label(format!("Namespace {ns}"))
                                 .text_color(c(LINK))
                                 .cursor_pointer()
                                 .hover(|s| s.text_color(c(LINK_HOVER)))
@@ -810,6 +859,8 @@ impl Render for DetailPage {
                     .child(
                         div()
                             .id("crumb-kind")
+                            .role(Role::Link)
+                            .aria_label(kind.title())
                             .text_color(c(LINK))
                             .cursor_pointer()
                             .child(kind.title())

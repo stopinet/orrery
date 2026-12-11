@@ -35,6 +35,13 @@ impl ConnectionsPage {
         // Whether the forwards come back at the next start.
         let restore = h_flex()
             .id("fwd-restore")
+            .role(Role::Switch)
+            .aria_label("Restore port forwards at start")
+            .aria_toggled(if restoring {
+                accesskit::Toggled::True
+            } else {
+                accesskit::Toggled::False
+            })
             .h(px(24.))
             .px(px(8.))
             .gap(px(6.))
@@ -178,6 +185,8 @@ impl Render for ConnectionsPage {
                             .children(action.map(|a| {
                                 div()
                                     .id(SharedString::from(format!("conn-{id}")))
+                                    .role(Role::Button)
+                                    .aria_label(format!("{a} {id}"))
                                     .text_size(px(12.))
                                     .text_color(c(LINK))
                                     .cursor_pointer()

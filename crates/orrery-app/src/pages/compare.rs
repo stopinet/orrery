@@ -190,6 +190,9 @@ impl ComparePanel {
             chips = chips.child(
                 h_flex()
                     .id(SharedString::from(format!("cmp-{id}")))
+                    .role(Role::Button)
+                    .aria_label(id.to_string())
+                    .aria_selected(on)
                     .gap(px(6.))
                     .h(px(28.))
                     .px(px(10.))

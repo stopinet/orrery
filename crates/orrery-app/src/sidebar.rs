@@ -242,6 +242,13 @@ impl Sidebar {
                     .child(
                         h_flex()
                             .id("sidebar-search")
+                            .role(Role::Button)
+                            .aria_label("Search")
+                            .aria_keyshortcuts(if cfg!(target_os = "macos") {
+                                "Meta+K"
+                            } else {
+                                "Control+K"
+                            })
                             .flex_1()
                             .gap(px(8.))
                             .h(px(28.))
@@ -277,6 +284,8 @@ impl Sidebar {
                     .child(
                         div()
                             .id("sidebar-add")
+                            .role(Role::Button)
+                            .aria_label("Add a kubeconfig file")
                             .size(px(28.))
                             .flex()
                             .items_center()
@@ -338,6 +347,8 @@ impl Sidebar {
 
         let trigger = Button::new("cluster-switcher")
             .ghost()
+            .accessibility_label(format!("Cluster scope: {label}"))
+            .aria_expanded(self.switcher_open)
             .w_full()
             .h(px(38.))
             .px(px(10.))
@@ -401,6 +412,8 @@ impl Sidebar {
         let custom = state.custom_groups();
         let mut nav = v_flex()
             .id("sidebar-nav")
+            .role(Role::Navigation)
+            .aria_label("Main navigation")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -421,6 +434,10 @@ impl Sidebar {
             let gid = group.id;
             let header = h_flex()
                 .id(SharedString::from(format!("group-{}", group.title)))
+                .role(Role::Button)
+                .aria_label(group.title)
+                .aria_expanded(is_open)
+                .when(alert, |d| d.aria_description("Contains failing resources"))
                 .gap(px(8.))
                 .h(px(24.))
                 .px(px(6.))
@@ -461,6 +478,12 @@ impl Sidebar {
                     items = items.child(
                         h_flex()
                             .id(SharedString::from(format!("item-{}", item_label(item))))
+                            .role(Role::Button)
+                            .aria_label(item_label(item))
+                            .aria_selected(on)
+                            .when(failing > 0, |d| {
+                                d.aria_description(format!("{failing} failing"))
+                            })
                             .gap(px(8.))
                             .h(px(24.))
                             .ml(px(-1.))
@@ -522,6 +545,9 @@ impl Sidebar {
             let on = current == target;
             h_flex()
                 .id(id)
+                .role(Role::Button)
+                .aria_label(item_label(target))
+                .aria_selected(on)
                 .gap(px(8.))
                 .h(px(26.))
                 .px(px(6.))
@@ -589,6 +615,8 @@ fn render_switcher_list(state: &Entity<AppState>, cx: &mut App) -> AnyElement {
                 let state = state.clone();
                 div()
                     .id("select-all")
+                    .role(Role::Button)
+                    .aria_label("Select all clusters")
                     .text_color(c(LINK))
                     .cursor_pointer()
                     .child("Select all")
@@ -615,6 +643,14 @@ fn render_switcher_list(state: &Entity<AppState>, cx: &mut App) -> AnyElement {
         list = list.child(
             h_flex()
                 .id(SharedString::from(format!("switch-{}", id)))
+                .role(Role::CheckBox)
+                .aria_label(id.to_string())
+                .aria_toggled(if checked {
+                    accesskit::Toggled::True
+                } else {
+                    accesskit::Toggled::False
+                })
+                .aria_description(info.state.label())
                 .gap(px(8.))
                 .h(px(30.))
                 .px(px(8.))
@@ -660,6 +696,8 @@ fn render_switcher_list(state: &Entity<AppState>, cx: &mut App) -> AnyElement {
                 .child(
                     div()
                         .id(SharedString::from(format!("only-{}", id)))
+                        .role(Role::Button)
+                        .aria_label(format!("Select only {id}"))
                         .text_size(px(11.))
                         .text_color(c(LINK))
                         .px(px(4.))

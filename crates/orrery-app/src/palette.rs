@@ -978,6 +978,8 @@ impl Render for Palette {
                         d.child(
                             div()
                                 .id(SharedString::from(format!("notice-{id}")))
+                                .role(Role::Button)
+                                .aria_label(format!("{action} {id}"))
                                 .text_color(c(MATCH_TEXT))
                                 .underline()
                                 .cursor_pointer()
@@ -1008,6 +1010,8 @@ impl Render for Palette {
             .child(
                 v_flex()
                     .id("palette")
+                    .role(Role::Dialog)
+                    .aria_label("Command palette")
                     .absolute()
                     .top(px(96.))
                     .left_0()

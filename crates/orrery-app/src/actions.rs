@@ -12,7 +12,9 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
+use gpui_kit::component::dialog::DialogId;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -113,9 +115,11 @@ pub fn arg_btn(
     cx: &App,
 ) -> Stateful<Div> {
     match why_not(state, obj, action, cx) {
-        Some(why) => disabled_btn(id, label).tooltip(move |window, cx| {
-            gpui_kit::component::tooltip::Tooltip::new(why.clone()).build(window, cx)
-        }),
+        Some(why) => disabled_btn(id, label)
+            .aria_description(why.clone())
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(why.clone()).build(window, cx)
+            }),
         None => {
             let state = state.clone();
             let obj = obj.clone();
@@ -178,20 +182,24 @@ pub fn open_confirm(
 ) {
     let form = cx.new(|cx| ConfirmForm::new(state, obj, action, arg, window, cx));
     let first = Cell::new(true);
-    window.open_dialog(cx, move |dialog, window, cx| {
-        if first.replace(false)
-            && let Some(input) = form.read(cx).replicas.clone()
-        {
-            input.update(cx, |i, cx| i.focus(window, cx));
+    let id = window.open_dialog(cx, {
+        let form = form.clone();
+        move |dialog, window, cx| {
+            if first.replace(false)
+                && let Some(input) = form.read(cx).replicas.clone()
+            {
+                input.update(cx, |i, cx| i.focus(window, cx));
+            }
+            let title = form.read(cx).title(cx);
+            dialog
+                .title(title)
+                .w(px(560.))
+                // Only a click on the button sends; Enter does not close it either.
+                .on_ok(|_, _, _| false)
+                .child(form.clone())
         }
-        let title = form.read(cx).title(cx);
-        dialog
-            .title(title)
-            .w(px(560.))
-            // Only a click on the button sends; Enter does not close it either.
-            .on_ok(|_, _, _| false)
-            .child(form.clone())
     });
+    form.update(cx, |f, _| f.dialog_id = Some(id));
 }
 
 /// The confirm dialog's body, redrawn as a scale's count is typed.
@@ -207,6 +215,7 @@ struct ConfirmForm {
     /// The time shown is the time of the dialog; the request takes the time
     /// it is sent.
     now: String,
+    dialog_id: Option<DialogId>,
     _sub: Option<Subscription>,
 }
 
@@ -249,7 +258,14 @@ impl ConfirmForm {
             replicas,
             owner,
             now: format_rfc3339(now_unix()),
+            dialog_id: None,
             _sub: sub,
+        }
+    }
+
+    fn close(&self, window: &mut Window, cx: &mut App) {
+        if let Some(id) = self.dialog_id {
+            window.close_dialog_by_id(id, cx);
         }
     }
 
@@ -275,7 +291,7 @@ impl ConfirmForm {
         {
             return;
         }
-        window.close_dialog(cx);
+        self.close(window, cx);
         send(&self.state, &self.obj, self.action, arg, window, cx);
     }
 }
@@ -332,13 +348,12 @@ impl Render for ConfirmForm {
                     .child(Input::new(&input))
                     .when(arg.is_none(), |d| {
                         d.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(c(DANGER_TEXT))
-                                .child(format!(
-                                    "A whole number from 0 to {}",
-                                    actions::MAX_REPLICAS
-                                )),
+                            LiveRegion::new(
+                                ("act-replicas-err", cx.entity_id()),
+                                format!("A whole number from 0 to {}", actions::MAX_REPLICAS),
+                            )
+                            .text_size(px(12.))
+                            .text_color(c(DANGER_TEXT)),
                         )
                     })
             })
@@ -372,9 +387,10 @@ impl Render for ConfirmForm {
                     .w_full()
                     .justify_end()
                     .gap(px(8.))
-                    .child(btn("act-cancel", "Cancel").on_click(|_, window, cx| {
-                        window.close_dialog(cx);
-                    }))
+                    .child(
+                        btn("act-cancel", "Cancel")
+                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+                    )
                     .child(confirm),
             )
     }
@@ -416,25 +432,30 @@ fn send(
 pub fn open_unlock(state: Entity<AppState>, cluster: ClusterId, window: &mut Window, cx: &mut App) {
     let form = cx.new(|cx| UnlockForm::new(state, cluster, window, cx));
     let first = Cell::new(true);
-    window.open_dialog(cx, move |dialog, window, cx| {
-        if first.replace(false) {
-            let input = form.read(cx).input.clone();
-            input.update(cx, |i, cx| i.focus(window, cx));
+    let id = window.open_dialog(cx, {
+        let form = form.clone();
+        move |dialog, window, cx| {
+            if first.replace(false) {
+                let input = form.read(cx).input.clone();
+                input.update(cx, |i, cx| i.focus(window, cx));
+            }
+            dialog
+                .title("Allow changes to a production cluster?")
+                .w(px(520.))
+                // Enter allows only when the name matches (see `UnlockForm`), so
+                // the dialog's own confirm must not close it.
+                .on_ok(|_, _, _| false)
+                .child(form.clone())
         }
-        dialog
-            .title("Allow changes to a production cluster?")
-            .w(px(520.))
-            // Enter allows only when the name matches (see `UnlockForm`), so
-            // the dialog's own confirm must not close it.
-            .on_ok(|_, _, _| false)
-            .child(form.clone())
     });
+    form.update(cx, |f, _| f.dialog_id = Some(id));
 }
 
 struct UnlockForm {
     state: Entity<AppState>,
     cluster: ClusterId,
     input: Entity<InputState>,
+    dialog_id: Option<DialogId>,
     _sub: Subscription,
 }
 
@@ -459,7 +480,14 @@ impl UnlockForm {
             state,
             cluster,
             input,
+            dialog_id: None,
             _sub: sub,
+        }
+    }
+
+    fn close(&self, window: &mut Window, cx: &mut App) {
+        if let Some(id) = self.dialog_id {
+            window.close_dialog_by_id(id, cx);
         }
     }
 
@@ -471,7 +499,7 @@ impl UnlockForm {
         if self.matches(cx) {
             let id = self.cluster.clone();
             self.state.update(cx, |s, cx| s.allow_changes(&id, cx));
-            window.close_dialog(cx);
+            self.close(window, cx);
         }
     }
 }
@@ -506,9 +534,10 @@ impl Render for UnlockForm {
                     .w_full()
                     .justify_end()
                     .gap(px(8.))
-                    .child(btn("unlock-cancel", "Cancel").on_click(|_, window, cx| {
-                        window.close_dialog(cx);
-                    }))
+                    .child(
+                        btn("unlock-cancel", "Cancel")
+                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+                    )
                     .child(if ok {
                         danger_btn("unlock-ok", "Allow changes")
                             .on_click(cx.listener(|this, _, window, cx| this.allow(window, cx)))

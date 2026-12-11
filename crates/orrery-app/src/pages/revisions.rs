@@ -253,6 +253,8 @@ impl RevisionsPanel {
             );
             div()
                 .id(SharedString::from(format!("rev-link-{}", rev.name)))
+                .role(Role::Link)
+                .aria_label(rev.name.clone())
                 .text_color(c(LINK))
                 .cursor_pointer()
                 .hover(|s| s.text_color(c(0xB2C8E3)))
@@ -305,12 +307,16 @@ impl RevisionsPanel {
                 .any(|e| e.revision.current && e.revision.template == rev.template);
             let btn = if same {
                 // As kubectl, which skips such a roll back.
-                disabled_btn(id, "Roll back to this").tooltip(|window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(
+                disabled_btn(id, "Roll back to this")
+                    .aria_description(
                         "Same pod template as the current revision: nothing would change",
                     )
-                    .build(window, cx)
-                })
+                    .tooltip(|window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(
+                            "Same pod template as the current revision: nothing would change",
+                        )
+                        .build(window, cx)
+                    })
             } else {
                 let arg = Arg::Revision(RollbackTo {
                     number: rev.number,
@@ -415,6 +421,9 @@ impl RevisionsPanel {
                         .child(
                             div()
                                 .id(SharedString::from(format!("rev-diff-{name}")))
+                                .role(Role::Button)
+                                .aria_label(if open { "Hide diff" } else { "Show diff" })
+                                .aria_expanded(open)
                                 .flex_none()
                                 .text_size(px(12.))
                                 .text_color(c(LINK))

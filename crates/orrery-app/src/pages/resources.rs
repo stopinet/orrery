@@ -7,6 +7,7 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::table::{
@@ -805,6 +806,8 @@ impl ResourcesPage {
                     .child(
                         div()
                             .id(SharedString::from(format!("scope-x-{id}")))
+                            .role(Role::Button)
+                            .aria_label(format!("Remove cluster {id} from scope"))
                             .text_color(c(FAINT))
                             .cursor_pointer()
                             .hover(|s| s.text_color(c(TEXT)))
@@ -830,6 +833,8 @@ impl ResourcesPage {
                     .trigger(
                         Button::new("scope-add-btn")
                             .ghost()
+                            .accessibility_label("Add cluster to scope")
+                            .aria_expanded(self.add_open)
                             .h(px(28.))
                             .px(px(10.))
                             .rounded(px(8.))
@@ -861,6 +866,8 @@ impl ResourcesPage {
                             list = list.child(
                                 h_flex()
                                     .id(SharedString::from(format!("add-{id}")))
+                                    .role(Role::Button)
+                                    .aria_label(format!("Add cluster {id} to scope"))
                                     .gap(px(8.))
                                     .h(px(28.))
                                     .px(px(8.))
@@ -918,11 +925,14 @@ impl ResourcesPage {
             Some(ns) => ns.clone(),
         };
         let namespaces = self.table.read(cx).delegate().view.namespaces.clone();
+        let current_ns = self.namespace.clone();
         let this = cx.entity();
         Popover::new("ns-picker")
             .trigger(
                 Button::new("ns-picker-btn")
                     .ghost()
+                    .accessibility_label(format!("Namespace filter: {label}"))
+                    .aria_expanded(self.ns_open)
                     .h(px(32.))
                     .px(px(12.))
                     .rounded(px(8.))
@@ -951,9 +961,13 @@ impl ResourcesPage {
                 for ns in items {
                     let page = this.clone();
                     let label = ns.clone().unwrap_or_else(|| "All namespaces".into());
+                    let selected = current_ns == ns;
                     list = list.child(
                         div()
                             .id(SharedString::from(format!("ns-{label}")))
+                            .role(Role::Button)
+                            .aria_label(label.clone())
+                            .aria_selected(selected)
                             .h(px(26.))
                             .px(px(8.))
                             .flex()
@@ -989,6 +1003,9 @@ impl ResourcesPage {
         debug_assert_eq!(StatusTab::ALL[1], StatusTab::Problems);
         let problem_count = counts[1];
         let mut row = h_flex()
+            .id(("status-tabs", self.pane))
+            .role(Role::TabList)
+            .aria_label("Status filter")
             .items_center()
             .gap(px(22.))
             .border_b_1()
@@ -1002,9 +1019,13 @@ impl ResourcesPage {
                 LABEL
             };
             let t = *tab;
+            let count_text = crate::pages::hub::fmt_count(n);
             row = row.child(
                 h_flex()
                     .id(SharedString::from(format!("tab-{}", tab.label())))
+                    .role(Role::Tab)
+                    .aria_label(format!("{}, {count_text}", tab.label()))
+                    .aria_selected(on)
                     .gap(px(6.))
                     .py(px(10.))
                     .px(px(2.))
@@ -1017,11 +1038,7 @@ impl ResourcesPage {
                     .hover(|s| s.text_color(c(TEXT)))
                     .on_click(cx.listener(move |this, _, _, cx| this.set_tab(t, cx)))
                     .child(tab.label())
-                    .child(
-                        div()
-                            .text_color(c(count_color))
-                            .child(crate::pages::hub::fmt_count(n)),
-                    ),
+                    .child(div().text_color(c(count_color)).child(count_text)),
             );
         }
 
@@ -1042,6 +1059,13 @@ impl ResourcesPage {
                 controls = controls.child(
                     h_flex()
                         .id("pin-selected-row")
+                        .role(Role::Button)
+                        .aria_label(if is_pinned {
+                            "Unpin selected row"
+                        } else {
+                            "Pin selected row"
+                        })
+                        .aria_description(tip.clone())
                         .gap(px(6.))
                         .h(px(24.))
                         .px(px(9.))
@@ -1079,6 +1103,11 @@ impl ResourcesPage {
                 controls = controls.child(
                     h_flex()
                         .id("clear-pinned-rows")
+                        .role(Role::Button)
+                        .aria_label(format!(
+                            "Clear {n} pinned {}",
+                            if n == 1 { "row" } else { "rows" }
+                        ))
                         .gap(px(6.))
                         .h(px(24.))
                         .px(px(9.))
@@ -1114,6 +1143,13 @@ impl ResourcesPage {
                 controls = controls.child(
                     h_flex()
                         .id("toggle-pin-problems")
+                        .role(Role::Button)
+                        .aria_label(label.clone())
+                        .aria_toggled(if on {
+                            accesskit::Toggled::True
+                        } else {
+                            accesskit::Toggled::False
+                        })
                         .gap(px(6.))
                         .h(px(24.))
                         .px(px(9.))
@@ -1153,6 +1189,9 @@ impl ResourcesPage {
             .map(|(_, k)| k)
             .unwrap_or_else(|| vec![self.kind]);
         let mut row = h_flex()
+            .id(("kind-tabs", self.pane))
+            .role(Role::TabList)
+            .aria_label("Resource kinds")
             .flex_wrap()
             .gap(px(4.))
             .p(px(3.))
@@ -1166,6 +1205,9 @@ impl ResourcesPage {
             row = row.child(
                 div()
                     .id(SharedString::from(format!("kind-tab-{}", k.slug())))
+                    .role(Role::Tab)
+                    .aria_label(k.title())
+                    .aria_selected(on)
                     .px(px(10.))
                     .py(px(4.))
                     .rounded(px(6.))
@@ -1215,14 +1257,14 @@ impl ResourcesPage {
                     .any(|k| !self.store.status(c, *k).is_some_and(|b| b.synced))
             })
             .count();
-        let errors: Vec<String> = scope
+        let errors: Vec<(String, String)> = scope
             .iter()
             .flat_map(|c| kinds.iter().map(move |k| (c, k)))
             .filter_map(|(c, k)| {
                 self.store
                     .status(c, *k)
                     .and_then(|b| b.error)
-                    .map(|e| format!("{c}: {e}"))
+                    .map(|e| (format!("{c}-{}", k.slug()), format!("{c}: {e}")))
             })
             .collect();
         let since = self.store.elapsed_ms().saturating_sub(self.last_change_ms) as f64 / 1000.0;
@@ -1252,19 +1294,24 @@ impl ResourcesPage {
                         if live == 1 { "cluster" } else { "clusters" }
                     )),
             )
-            .child(format!(
-                "Showing {} of {}",
-                crate::pages::hub::fmt_count(shown),
-                crate::pages::hub::fmt_count(total)
+            .child(LiveRegion::new(
+                ("resources-count", self.pane),
+                format!(
+                    "Showing {} of {}",
+                    crate::pages::hub::fmt_count(shown),
+                    crate::pages::hub::fmt_count(total)
+                ),
             ))
             .when(self.last_change_ms > 0, |d| {
                 d.child(format!("Last event {since:.1} s ago"))
             })
             .when(syncing > 0 && live > 0, |d| {
                 d.child(
-                    div()
-                        .text_color(c(INFO))
-                        .child(format!("Loading {syncing}…")),
+                    LiveRegion::new(
+                        ("resources-syncing", self.pane),
+                        format!("Loading {syncing}…"),
+                    )
+                    .text_color(c(INFO)),
                 )
             })
             .when(!not_serving.is_empty(), |d| {
@@ -1284,11 +1331,14 @@ impl ResourcesPage {
                     .text_color(c(WARNING))
                     .child(format!("{id} not shown: {why}"))
             }))
-            .children(
-                errors
-                    .into_iter()
-                    .map(|e| div().text_color(c(DANGER_TEXT)).child(e)),
-            )
+            .children(errors.into_iter().map(|(key, e)| {
+                LiveRegion::new(
+                    SharedString::from(format!("resources-error-{}-{key}", self.pane)),
+                    e,
+                )
+                .assertive()
+                .text_color(c(DANGER_TEXT))
+            }))
             .child(div().flex_1())
             .when(gauges, |d| {
                 d.child(legend(18., 6., INFO, "usage"))
