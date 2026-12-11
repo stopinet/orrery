@@ -1,7 +1,8 @@
 //! A unified line diff of two YAML texts, highlighted like the YAML tab, with
-//! long unchanged runs collapsed into a row that opens them. Used by the
-//! Compare tab (one object in two clusters) and the Revisions tab (a
-//! workload's pod template between two revisions).
+//! long unchanged runs collapsed into a row that opens them. Used by inline
+//! expandable diff cards on the Apply review page and the Revisions tab (where
+//! full-pane `gpui-kit` `Diff` surfaces would trap wheel scrolling inside an
+//! outer scroll container).
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -22,7 +23,7 @@ pub type DiffTheme = Arc<HighlightTheme>;
 
 /// Unchanged lines kept around each change.
 const CONTEXT: usize = 3;
-pub const ROW_H: f32 = 20.;
+const ROW_H: f32 = 20.;
 
 type Styles = Vec<(Range<usize>, HighlightStyle)>;
 
@@ -64,14 +65,6 @@ impl DiffView {
 
     pub fn rows(&self) -> &[Row] {
         &self.rows
-    }
-
-    /// Keeps the runs opened in `old`, the view this one replaces after a
-    /// refetch, when the text is the same (see
-    /// [`orrery_core::compare::carry_expanded`]).
-    pub fn carry_from(&mut self, old: &DiffView) {
-        self.expanded = orrery_core::compare::carry_expanded(&old.diff, &old.expanded, &self.diff);
-        self.rebuild();
     }
 
     /// Opens the collapsed run starting at old line `old`.

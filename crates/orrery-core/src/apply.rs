@@ -14,7 +14,7 @@ use serde_json::Value;
 use yaml_rust2::{Yaml, YamlLoader};
 
 use crate::compare::{TextDiff, fingerprint_secret};
-use crate::edit::{editable, to_json};
+use crate::edit::{ParseError, editable, to_json};
 use crate::yaml::{REDACTED, SECRET_FIELDS, map_secret_field, map_secret_values, redact_secret};
 
 /// More objects than this in one file are refused (each is a request, two
@@ -24,19 +24,19 @@ pub const MAX_OBJECTS: usize = 500;
 /// Reads every object of `text`: YAML documents separated by `---`, empty
 /// ones skipped, and the items of a `List`. Each needs an apiVersion, a
 /// kind and a name; the same object twice is refused.
-pub fn parse(text: &str) -> Result<Vec<Value>, String> {
-    let docs = YamlLoader::load_from_str(text).map_err(|e| format!("Not valid YAML: {e}"))?;
+pub fn parse(text: &str) -> Result<Vec<Value>, ParseError> {
+    let docs = YamlLoader::load_from_str(text).map_err(ParseError::from_scan_error)?;
     let mut out = Vec::new();
     for (i, doc) in docs.into_iter().enumerate() {
         let n = i + 1;
         if matches!(doc, Yaml::Null) {
             continue;
         }
-        let v = to_json(doc).map_err(|e| format!("Document {n}: {e}"))?;
+        let v = to_json(doc).map_err(|e| ParseError::new(format!("Document {n}: {e}")))?;
         if !v.is_object() {
-            return Err(format!(
+            return Err(ParseError::new(format!(
                 "Document {n} is not an object (a mapping at the top)"
-            ));
+            )));
         }
         let is_list = str_at(&v, "/kind").is_some_and(|k| k.ends_with("List"))
             && v.get("items").is_some_and(Value::is_array);
@@ -46,27 +46,31 @@ pub fn parse(text: &str) -> Result<Vec<Value>, String> {
             };
             for (j, item) in items.into_iter().enumerate() {
                 if !item.is_object() {
-                    return Err(format!("Document {n}, item {}: not an object", j + 1));
+                    return Err(ParseError::new(format!(
+                        "Document {n}, item {}: not an object",
+                        j + 1
+                    )));
                 }
-                checked(&item).map_err(|e| format!("Document {n}, item {}: {e}", j + 1))?;
+                checked(&item)
+                    .map_err(|e| ParseError::new(format!("Document {n}, item {}: {e}", j + 1)))?;
                 out.push(item);
             }
         } else {
-            checked(&v).map_err(|e| format!("Document {n}: {e}"))?;
+            checked(&v).map_err(|e| ParseError::new(format!("Document {n}: {e}")))?;
             out.push(v);
         }
         if out.len() > MAX_OBJECTS {
-            return Err(format!(
+            return Err(ParseError::new(format!(
                 "More than {MAX_OBJECTS} objects; apply the file in parts"
-            ));
+            )));
         }
     }
     if out.is_empty() {
-        return Err("The YAML holds no objects".into());
+        return Err(ParseError::new("The YAML holds no objects"));
     }
     for (i, a) in out.iter().enumerate() {
         if out[..i].iter().any(|b| same_object(a, b)) {
-            return Err(format!("{} appears twice", label(a)));
+            return Err(ParseError::new(format!("{} appears twice", label(a))));
         }
     }
     Ok(out)
@@ -474,10 +478,12 @@ items:
 
     #[test]
     fn what_cannot_be_applied_is_refused_by_document() {
-        let err = |t: &str| parse(t).unwrap_err();
+        let err = |t: &str| parse(t).unwrap_err().message;
         assert_eq!(err(""), "The YAML holds no objects");
         assert_eq!(err("---\n---\n"), "The YAML holds no objects");
         assert!(err("a: [").starts_with("Not valid YAML"));
+        let syntax = parse("apiVersion: v1\n  bad: indent\n").unwrap_err();
+        assert_eq!(syntax.location.map(|l| l.line), Some(2));
         let cm = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: a\n";
         assert_eq!(
             err(&format!("{cm}---\n- x\n")),

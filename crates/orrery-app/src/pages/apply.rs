@@ -13,15 +13,22 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_kit::component::input::{
+    Editor, EditorState, Input, InputEvent, InputState, LineDecorationCollection,
+};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orrery_core::ClusterId;
 use orrery_core::apply::{self, Checked, Outcome};
+use orrery_core::edit;
 
 use crate::actions::open_unlock;
 use crate::pages::diffview::DiffView;
+use crate::pages::yaml_editor::{
+    SYNTAX_CHECK_DEBOUNCE, SavedSelections, configure_yaml_editor, create_error_decorations,
+    set_error_location,
+};
 use crate::state::AppState;
 use crate::theme::*;
 use crate::widgets::*;
@@ -42,6 +49,7 @@ const MAX_ROWS: usize = 400;
 #[derive(Clone, Debug, Default)]
 pub struct ApplyDraft {
     text: String,
+    selections: SavedSelections,
     namespace: String,
     cluster: Option<ClusterId>,
     file: Option<String>,
@@ -51,16 +59,20 @@ pub struct ApplyPage {
     pane: u64,
     state: Entity<AppState>,
     editor: Entity<EditorState>,
+    error_decorations: LineDecorationCollection,
     namespace: Entity<InputState>,
     /// The cluster picked; until one is, the first usable one in the
     /// pane's selection (see [`Self::target`]).
     cluster: Option<ClusterId>,
     /// The name of the file opened, while its text is unchanged.
     file: Option<String>,
+    /// Caret/selection snapshot kept across Typing ↔ Checked/Done transitions.
+    saved_selections: SavedSelections,
     stage: Stage,
     /// Why the last step was refused.
     error: Option<String>,
     _task: Option<Task<()>>,
+    _syntax_task: Option<Task<()>>,
     /// Redraws once Apply takes clicks (see [`SETTLE`]).
     _settle: Option<Task<()>>,
     _subs: Vec<Subscription>,
@@ -126,25 +138,35 @@ impl ApplyPage {
     ) -> Self {
         let draft = state.read(cx).apply_draft.borrow().clone();
         let editor = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("yaml")
-                .line_number(true)
-                .searchable(true)
+            configure_yaml_editor(EditorState::new(window, cx))
                 .placeholder("Paste YAML here, or open a file. Separate objects with ---")
                 .default_value(draft.text.clone())
         });
+        if !draft.selections.is_empty() {
+            let selections = draft.selections.clone();
+            editor.update(cx, |e, cx| e.set_selections(selections, cx));
+        }
+        let error_decorations = create_error_decorations(&editor, cx);
         let namespace = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("default")
                 .default_value(draft.namespace.clone())
         });
         let subs = vec![
-            cx.subscribe(&editor, |this: &mut Self, _, ev: &InputEvent, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.file = None;
-                    this.save_draft(cx);
-                }
-            }),
+            cx.subscribe(
+                &editor,
+                |this: &mut Self, _, ev: &InputEvent, cx| match ev {
+                    InputEvent::Change => {
+                        this.file = None;
+                        this.save_draft(cx);
+                        if this.typing() {
+                            this.schedule_syntax_check(cx);
+                        }
+                    }
+                    InputEvent::Blur => this.save_draft(cx),
+                    _ => {}
+                },
+            ),
             cx.subscribe(&namespace, |this: &mut Self, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
                     this.save_draft(cx);
@@ -153,28 +175,79 @@ impl ApplyPage {
             }),
             cx.observe(&state, |_, _, cx| cx.notify()),
         ];
-        Self {
+        let mut this = Self {
             pane,
             state,
             editor,
+            error_decorations,
             namespace,
             cluster: draft.cluster,
             file: draft.file,
+            saved_selections: draft.selections,
             stage: Stage::Typing,
             error: None,
             _task: None,
+            _syntax_task: None,
             _settle: None,
             _subs: subs,
+        };
+        if !draft.text.trim().is_empty() {
+            this.schedule_syntax_check(cx);
         }
+        this
     }
 
     fn save_draft(&self, cx: &App) {
+        let editor = self.editor.read(cx);
         *self.state.read(cx).apply_draft.borrow_mut() = ApplyDraft {
-            text: self.editor.read(cx).value().to_string(),
+            text: editor.value().to_string(),
+            selections: editor.selections(),
             namespace: self.namespace.read(cx).value().to_string(),
             cluster: self.cluster.clone(),
             file: self.file.clone(),
         };
+    }
+
+    fn schedule_syntax_check(&mut self, cx: &mut Context<Self>) {
+        set_error_location(&self.error_decorations, &self.editor, None, cx);
+        self._syntax_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SYNTAX_CHECK_DEBOUNCE).await;
+            let text = this
+                .read_with(cx, |p, cx| {
+                    p.typing().then(|| p.editor.read(cx).value().to_string())
+                })
+                .ok()
+                .flatten();
+            let Some(text) = text else {
+                return;
+            };
+            if text.trim().is_empty() {
+                return;
+            }
+            let checked_text = text.clone();
+            let location = cx
+                .background_executor()
+                .spawn(async move {
+                    edit::check_syntax(&checked_text)
+                        .err()
+                        .and_then(|e| e.location)
+                })
+                .await;
+            let _ = this.update(cx, |p, cx| {
+                if p.typing() && p.editor.read(cx).value().as_ref() == text.as_str() {
+                    set_error_location(&p.error_decorations, &p.editor, location, cx);
+                }
+            });
+        }));
+    }
+
+    fn restore_saved_selections(&self, cx: &mut Context<Self>) {
+        if self.saved_selections.is_empty() {
+            return;
+        }
+        let selections = self.saved_selections.clone();
+        self.editor
+            .update(cx, |e, cx| e.set_selections(selections, cx));
     }
 
     /// The namespace for objects that name none.
@@ -241,12 +314,19 @@ impl ApplyPage {
             let _ = this.update_in(cx, |p, window, cx| {
                 match read {
                     Ok(text) => {
+                        let has_text = !text.trim().is_empty();
+                        p._syntax_task = None;
+                        p.saved_selections.clear();
+                        set_error_location(&p.error_decorations, &p.editor, None, cx);
                         p.editor.update(cx, |e, cx| e.set_value(text, window, cx));
                         // After set_value: its change event clears the name.
                         p.file = path.file_name().map(|n| n.to_string_lossy().into_owned());
                         p.error = None;
                         p.stage = Stage::Typing;
                         p.save_draft(cx);
+                        if has_text {
+                            p.schedule_syntax_check(cx);
+                        }
                     }
                     Err(why) => p.error = Some(why),
                 }
@@ -262,16 +342,25 @@ impl ApplyPage {
             cx.notify();
             return;
         };
-        let text = self.editor.read(cx).value().to_string();
+        let (text, selections) = {
+            let editor = self.editor.read(cx);
+            (editor.value().to_string(), editor.selections())
+        };
+        if self.typing() {
+            self.saved_selections = selections;
+        }
+        self._syntax_task = None;
         let objects = match apply::parse(&text) {
             Ok(o) => o,
-            Err(why) => {
-                self.error = Some(why);
+            Err(err) => {
+                set_error_location(&self.error_decorations, &self.editor, err.location, cx);
+                self.error = Some(err.message);
                 self.stage = Stage::Typing;
                 cx.notify();
                 return;
             }
         };
+        set_error_location(&self.error_decorations, &self.editor, None, cx);
         let namespace = self.default_namespace(cx);
         let rx =
             self.state
@@ -331,6 +420,7 @@ impl ApplyPage {
                     Err(why) => {
                         p.error = Some(why);
                         p.stage = Stage::Typing;
+                        p.restore_saved_selections(cx);
                     }
                 }
                 cx.notify();
@@ -339,13 +429,16 @@ impl ApplyPage {
         cx.notify();
     }
 
-    fn back_to_typing(&mut self, cx: &mut Context<Self>) {
+    fn back_to_typing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(
             self.stage,
             Stage::Checked(_) | Stage::Done(_) | Stage::Typing
         ) {
             self.stage = Stage::Typing;
             self.error = None;
+            self.restore_saved_selections(cx);
+            let focus = self.editor.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
         }
         cx.notify();
     }
@@ -527,11 +620,9 @@ impl ApplyPage {
                     "Asking the cluster to try each object without storing it".into()
                 }
                 Stage::Checked(r) => {
-                    bar = bar.child(
-                        btn("apply-back", "Back to editing")
-                            .h(px(30.))
-                            .on_click(cx.listener(|this, _, _, cx| this.back_to_typing(cx))),
-                    );
+                    bar = bar.child(btn("apply-back", "Back to editing").h(px(30.)).on_click(
+                        cx.listener(|this, _, window, cx| this.back_to_typing(window, cx)),
+                    ));
                     if r.conflicts() && !r.force {
                         bar = bar.child(
                             btn("apply-force", "Take over the fields and check again")
@@ -595,11 +686,9 @@ impl ApplyPage {
                     String::new()
                 }
                 Stage::Done(results) => {
-                    bar = bar.child(
-                        btn("apply-back", "Back to editing")
-                            .h(px(30.))
-                            .on_click(cx.listener(|this, _, _, cx| this.back_to_typing(cx))),
-                    );
+                    bar = bar.child(btn("apply-back", "Back to editing").h(px(30.)).on_click(
+                        cx.listener(|this, _, window, cx| this.back_to_typing(window, cx)),
+                    ));
                     let failed = results.iter().filter(|(_, r)| r.is_err()).count();
                     let ok = results.len() - failed;
                     if failed == 0 {

@@ -10,11 +10,78 @@
 //! The diff shown before sending is between the two editable texts, so it is
 //! exactly what the user changed.
 
+use std::fmt;
+
 use serde_json::{Map, Number, Value};
-use yaml_rust2::{Yaml, YamlLoader};
+use yaml_rust2::{ScanError, Yaml, YamlLoader};
 
 use crate::compare::TextDiff;
 use crate::{Kind, ObjectKey};
+
+/// A 1-based line and column in YAML source text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceLocation {
+    /// 1-based line number.
+    pub line: usize,
+    /// 1-based column number.
+    pub column: usize,
+}
+
+impl SourceLocation {
+    /// Converts the 1-based line number to a 0-based editor buffer row.
+    pub fn row(self) -> usize {
+        self.line.saturating_sub(1)
+    }
+}
+
+/// An error returned while parsing or validating edited YAML, with optional
+/// source location for syntax errors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseError {
+    pub message: String,
+    pub location: Option<SourceLocation>,
+}
+
+impl ParseError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            location: None,
+        }
+    }
+
+    pub(crate) fn from_scan_error(err: ScanError) -> Self {
+        let marker = err.marker();
+        let location = SourceLocation {
+            line: marker.line().max(1),
+            column: marker.col() + 1,
+        };
+        Self {
+            message: format!("Not valid YAML: {err}"),
+            location: Some(location),
+        }
+    }
+}
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+impl From<String> for ParseError {
+    fn from(message: String) -> Self {
+        Self::new(message)
+    }
+}
+
+impl From<&str> for ParseError {
+    fn from(message: &str) -> Self {
+        Self::new(message)
+    }
+}
 
 /// Server-owned metadata, hidden while editing and put back before sending.
 const SERVER_METADATA: [&str; 7] = [
@@ -66,18 +133,30 @@ pub fn start(full: &Value) -> Result<String, String> {
     }
 }
 
+/// Checks YAML syntax only and returns the failing line and column on error.
+pub fn check_syntax(text: &str) -> Result<(), ParseError> {
+    YamlLoader::load_from_str(text).map_err(ParseError::from_scan_error)?;
+    Ok(())
+}
+
 /// Reads the editor's text: one YAML document holding a mapping.
-pub fn parse(text: &str) -> Result<Value, String> {
-    let docs = YamlLoader::load_from_str(text).map_err(|e| format!("Not valid YAML: {e}"))?;
+pub fn parse(text: &str) -> Result<Value, ParseError> {
+    let docs = YamlLoader::load_from_str(text).map_err(ParseError::from_scan_error)?;
     let mut docs = docs.into_iter();
     let doc = match (docs.next(), docs.next()) {
         (Some(doc), None) => doc,
-        (None, _) => return Err("The YAML is empty".into()),
-        (Some(_), Some(_)) => return Err("Only one object (one YAML document) can be saved".into()),
+        (None, _) => return Err(ParseError::new("The YAML is empty")),
+        (Some(_), Some(_)) => {
+            return Err(ParseError::new(
+                "Only one object (one YAML document) can be saved",
+            ));
+        }
     };
-    let v = to_json(doc)?;
+    let v = to_json(doc).map_err(ParseError::new)?;
     if !v.is_object() {
-        return Err("The YAML must be an object (a mapping at the top)".into());
+        return Err(ParseError::new(
+            "The YAML must be an object (a mapping at the top)",
+        ));
     }
     Ok(v)
 }
@@ -165,30 +244,33 @@ pub struct Prepared {
 /// Checks the typed `text` against `base`, the object the edit started
 /// from, and builds what is sent. Refused when it is not YAML, names
 /// another object, or changes nothing.
-pub fn prepare(key: &ObjectKey, base: &Value, text: &str) -> Result<Prepared, String> {
+pub fn prepare(key: &ObjectKey, base: &Value, text: &str) -> Result<Prepared, ParseError> {
     let edited = parse(text)?;
     let str_at = |v: &Value, p: &str| v.pointer(p).and_then(Value::as_str).map(str::to_string);
     for (path, what) in [("/apiVersion", "apiVersion"), ("/kind", "kind")] {
         if str_at(&edited, path) != str_at(base, path) {
-            return Err(format!(
+            return Err(ParseError::new(format!(
                 "The {what} cannot change (it is {})",
                 str_at(base, path).unwrap_or_default()
-            ));
+            )));
         }
     }
     if str_at(&edited, "/metadata/name").as_deref() != Some(&*key.name) {
-        return Err(format!("The name cannot change (it is {})", key.name));
+        return Err(ParseError::new(format!(
+            "The name cannot change (it is {})",
+            key.name
+        )));
     }
     let namespace = str_at(&edited, "/metadata/namespace");
     if namespace.as_deref() != key.namespace.as_deref() {
-        return Err(match key.namespace.as_deref() {
+        return Err(ParseError::new(match key.namespace.as_deref() {
             Some(ns) => format!("The namespace cannot change (it is {ns})"),
             None => "This object has no namespace".into(),
-        });
+        }));
     }
     let diff = TextDiff::of(&editable(base), &editable(&edited));
     if diff.changes() == 0 {
-        return Err("Nothing changed".into());
+        return Err(ParseError::new("Nothing changed"));
     }
     let mut body = edited;
     restore_server_fields(&mut body, base);
@@ -289,7 +371,7 @@ mod tests {
     fn an_edit_cannot_move_or_rename_the_object() {
         let base = deployment();
         let text = start(&base).unwrap();
-        let err = |t: String| prepare(&key(), &base, &t).unwrap_err();
+        let err = |t: String| prepare(&key(), &base, &t).unwrap_err().message;
         assert_eq!(err(text.clone()), "Nothing changed");
         assert!(err(text.replace("name: web\n", "name: api\n")).starts_with("The name"));
         assert!(err(text.replace("namespace: shop", "namespace: x")).starts_with("The namespace"));
@@ -303,8 +385,39 @@ mod tests {
         let node = json!({"apiVersion": "v1", "kind": "Node", "metadata": {"name": "web"}});
         let t = "apiVersion: v1\nkind: Node\nmetadata:\n  name: web\n  namespace: shop\n";
         assert_eq!(
-            prepare(&cluster_wide, &node, t).unwrap_err(),
+            prepare(&cluster_wide, &node, t).unwrap_err().message,
             "This object has no namespace"
+        );
+    }
+
+    #[test]
+    fn syntax_errors_report_line_and_column() {
+        let err =
+            parse("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: [unclosed\n").unwrap_err();
+        assert!(err.message.starts_with("Not valid YAML"));
+        let loc = err.location.expect("syntax error carries location");
+        assert!(loc.line >= 4, "expected line >= 4, got {loc:?}");
+        assert!(loc.column >= 1, "expected 1-based column, got {loc:?}");
+        assert_eq!(loc.row(), loc.line - 1);
+
+        // Indentation error on an exact line reports that line.
+        let indent_err = parse("apiVersion: v1\nkind: ConfigMap\n  bad: indent\n").unwrap_err();
+        let loc = indent_err.location.expect("indent error carries location");
+        assert_eq!(loc.line, 3);
+        assert_eq!(loc.row(), 2);
+
+        // Non-syntax validation errors have no syntax location.
+        assert_eq!(parse("").unwrap_err().location, None);
+        assert_eq!(parse("- item\n").unwrap_err().location, None);
+
+        // check_syntax succeeds on valid multi-doc YAML and reports locations on invalid YAML.
+        assert!(check_syntax("a: 1\n---\nb: 2\n").is_ok());
+        assert_eq!(
+            check_syntax("a: 1\n  b: 2\n")
+                .unwrap_err()
+                .location
+                .map(|l| l.line),
+            Some(2)
         );
     }
 
@@ -341,6 +454,7 @@ mod tests {
         assert!(
             parse("x: 99999999999999999999\n")
                 .unwrap_err()
+                .message
                 .contains("too large")
         );
         assert!(parse("x: .inf\n").is_err());

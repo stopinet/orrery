@@ -3,8 +3,7 @@
 //! YAML (see `orrery_core::compare`). Secrets are compared key by key, by
 //! fingerprints taken where they were fetched; their values are never shown.
 
-use std::ops::Range;
-
+use gpui_kit::component::diff::DiffState;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::*;
 use orrery_core::compare::{Comparison, KeyState};
@@ -13,7 +12,7 @@ use orrery_core::view::Tone;
 use orrery_core::{ClusterId, Kind, ObjectKey};
 
 use crate::pace::{Pace, REFETCH_EVERY};
-use crate::pages::diffview::{DiffView, ROW_H};
+use crate::pages::yaml_editor::{diff_file_from_text_diff, diff_mode_toggle, render_diff_surface};
 use crate::state::{AppState, StoreTick};
 use crate::theme::*;
 use crate::widgets::*;
@@ -34,11 +33,6 @@ pub fn other_clusters(state: &AppState, this: &ClusterId) -> Vec<ClusterId> {
         .collect()
 }
 
-struct Compared {
-    comparison: Comparison,
-    view: DiffView,
-}
-
 /// What a finished fetch was for: the other cluster and both objects'
 /// resource versions, so a change on either side fetches again.
 type FetchKey = (ClusterId, String, String);
@@ -48,7 +42,10 @@ pub struct ComparePanel {
     state: Entity<AppState>,
     /// The cluster picked by the user; otherwise the default.
     picked: Option<ClusterId>,
-    result: Option<(FetchKey, Result<Compared, String>)>,
+    result: Option<(FetchKey, Result<Comparison, String>)>,
+    /// Retained diff surface: preserves mode, scroll, selection, and expanded
+    /// folds when status-only refetches produce identical normalized YAML.
+    diff_state: Entity<DiffState>,
     loading: Option<FetchKey>,
     /// Refetches after either object changed, at most every two seconds.
     pace: Pace,
@@ -61,6 +58,7 @@ pub struct ComparePanel {
 impl ComparePanel {
     pub fn new(key: ObjectKey, state: Entity<AppState>, cx: &mut Context<Self>) -> Self {
         let tick = state.read(cx).tick.clone();
+        let diff_state = cx.new(|cx| DiffState::new([], cx));
         let subs = vec![
             cx.observe(&tick, |this: &mut Self, _: Entity<StoreTick>, cx| {
                 if this.active {
@@ -78,6 +76,7 @@ impl ComparePanel {
             state,
             picked: None,
             result: None,
+            diff_state,
             loading: None,
             pace: Pace::new(REFETCH_EVERY),
             active: true,
@@ -140,7 +139,10 @@ impl ComparePanel {
         let kind = self.key.kind;
         let other = key.0.clone();
         let this_cluster = self.key.cluster.clone();
-        let theme = DiffView::theme(cx);
+        let path = format!(
+            "{}.yaml",
+            orrery_core::export::sanitize_filename(&self.key.name)
+        );
         self._fetch = Some(cx.spawn(async move |this, cx| {
             let cancelled = || Err::<serde_json::Value, String>("request cancelled".into());
             let l = left.await.unwrap_or_else(|_| cancelled());
@@ -151,8 +153,8 @@ impl ComparePanel {
                         .background_executor()
                         .spawn(async move {
                             let comparison = Comparison::new(kind, &l, &r);
-                            let view = DiffView::with_theme(comparison.diff.clone(), &theme);
-                            Compared { comparison, view }
+                            let file = diff_file_from_text_diff(&path, &comparison.diff);
+                            (comparison, file)
                         })
                         .await;
                     Ok(compared)
@@ -161,15 +163,16 @@ impl ComparePanel {
                 (_, Err(e)) => Err(format!("{other}: {e}")),
             };
             let _ = this.update(cx, |p, cx| {
-                let result = built.map(|mut compared| {
+                let result = built.map(|(comparison, file)| {
                     // Most refetches follow a status write and leave the
-                    // text alone: keep the runs the user opened.
-                    if let Some((k, Ok(old))) = &p.result
-                        && k.0 == other
-                    {
-                        compared.view.carry_from(&old.view);
+                    // normalized YAML alone: skip reinstalling files to keep
+                    // expanded context, scroll position, and selection.
+                    let unchanged = matches!(&p.result, Some((k, Ok(old)))
+                        if k.0 == other && old.diff.same_text(&comparison.diff));
+                    if !unchanged {
+                        p.diff_state.update(cx, |s, cx| s.set_files([file], cx));
                     }
-                    compared
+                    comparison
                 });
                 p.result = Some((key, result));
                 p.loading = None;
@@ -367,16 +370,17 @@ impl Render for ComparePanel {
                 format!("Fetching {what} from both clusters."),
             ));
         };
-        let compared = match result {
+        let cmp = match result {
             Ok(c) => c,
             Err(e) => return col.child(note("Couldn't load", Tone::Warning, e.clone())),
         };
-        let cmp = &compared.comparison;
         let tone = if cmp.identical() {
             Tone::Ok
         } else {
             Tone::Warning
         };
+        let entity = cx.entity().downgrade();
+        let diff_mode = self.diff_state.read(cx).mode();
         col = col.child(
             h_flex()
                 .gap(px(12.))
@@ -401,6 +405,16 @@ impl Render for ComparePanel {
                                 .child(other.to_string()),
                         ),
                 )
+                .child(diff_mode_toggle(
+                    "cmp-diff-mode",
+                    diff_mode,
+                    move |mode, _, cx| {
+                        let _ = entity.update(cx, |p, cx| {
+                            p.diff_state.update(cx, |s, cx| s.set_mode(mode, cx));
+                            cx.notify();
+                        });
+                    },
+                ))
                 .child(div().flex_1())
                 .child(caption(
                     "Status, server-set metadata and per-cluster IPs and node ports are ignored",
@@ -409,45 +423,11 @@ impl Render for ComparePanel {
         if let Some(keys) = &cmp.secret_keys {
             col = col.child(self.render_secret_keys(keys, &other));
         }
-        let rows = compared.view.rows().len();
-        let entity = cx.entity().downgrade();
-        let list = uniform_list(
-            "compare-diff",
-            rows,
-            cx.processor(move |this, range: Range<usize>, _window, _cx| {
-                let Some((_, Ok(compared))) = &this.result else {
-                    return Vec::new();
-                };
-                range
-                    .map(|ix| {
-                        let entity = entity.clone();
-                        compared.view.render_row("cmp", ix, move |old, _, cx| {
-                            let _ = entity.update(cx, |p, cx| {
-                                if let Some((_, Ok(c))) = &mut p.result {
-                                    c.view.expand(old);
-                                }
-                                cx.notify();
-                            });
-                        })
-                    })
-                    .collect()
-            }),
-        )
-        .size_full();
-        // As tall as its rows, up to the space left.
-        let height = ROW_H * rows as f32 + 14.;
         col.child(
             div()
-                .flex_shrink_1()
-                .min_h(px(ROW_H * 2.))
-                .h(px(height))
-                .border_1()
-                .border_color(c(BORDER))
-                .rounded(px(10.))
-                .overflow_hidden()
-                .bg(c(CODE))
-                .py(px(6.))
-                .child(list),
+                .flex_1()
+                .min_h(px(120.))
+                .child(render_diff_surface(&self.diff_state)),
         )
     }
 }
