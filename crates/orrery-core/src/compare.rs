@@ -315,6 +315,58 @@ impl TextDiff {
     pub fn same_text(&self, other: &TextDiff) -> bool {
         self.left == other.left && self.right == other.right
     }
+
+    /// Formats this diff as a single-hunk unified patch for `path`, preserving
+    /// every line so a diff viewer can collapse unchanged context interactively.
+    pub fn to_unified_patch(&self, path: &str) -> String {
+        use std::fmt::Write as _;
+
+        if self.left.is_empty() && self.right.is_empty() {
+            return String::new();
+        }
+        let clean_path: String = path
+            .chars()
+            .map(|ch| {
+                if matches!(ch, '\r' | '\n' | '\t') {
+                    ' '
+                } else {
+                    ch
+                }
+            })
+            .collect();
+        let old_header = if self.left.is_empty() {
+            "/dev/null".to_string()
+        } else {
+            format!("a/{clean_path}")
+        };
+        let new_header = if self.right.is_empty() {
+            "/dev/null".to_string()
+        } else {
+            format!("b/{clean_path}")
+        };
+        let old_start = usize::from(!self.left.is_empty());
+        let new_start = usize::from(!self.right.is_empty());
+        let mut out = String::new();
+        let _ = writeln!(out, "--- {old_header}");
+        let _ = writeln!(out, "+++ {new_header}");
+        let _ = writeln!(
+            out,
+            "@@ -{old_start},{} +{new_start},{} @@",
+            self.left.len(),
+            self.right.len()
+        );
+        for &edit in &self.edits {
+            let (prefix, line) = match edit {
+                Edit::Equal(i, _) => (' ', self.left[i].as_str()),
+                Edit::Delete(i) => ('-', self.left[i].as_str()),
+                Edit::Insert(j) => ('+', self.right[j].as_str()),
+            };
+            out.push(prefix);
+            out.push_str(line);
+            out.push('\n');
+        }
+        out
+    }
 }
 
 /// The collapsed runs to keep open in `new` after a refetch: the ones open
@@ -645,5 +697,39 @@ mod tests {
         fingerprint_secret(&mut num);
         fingerprint_secret(&mut txt);
         assert_ne!(num["data"]["k"], txt["data"]["k"]);
+    }
+
+    #[test]
+    fn unified_patch_covers_modified_created_deleted_and_empty_diffs() {
+        let modified = TextDiff::of(
+            &json!({"kind": "ConfigMap", "data": {"a": "1"}}),
+            &json!({"kind": "ConfigMap", "data": {"a": "2", "b": "3"}}),
+        );
+        let patch = modified.to_unified_patch("cm.yaml");
+        assert!(patch.starts_with("--- a/cm.yaml\n+++ b/cm.yaml\n@@ -1,"));
+        assert!(patch.contains("-  a: \"1\"\n") || patch.contains("-  a: '1'\n"));
+        assert!(patch.contains("+  b: \"3\"\n") || patch.contains("+  b: '3'\n"));
+
+        let created = TextDiff {
+            left: Vec::new(),
+            right: vec!["apiVersion: v1".into(), "kind: Namespace".into()],
+            edits: vec![Edit::Insert(0), Edit::Insert(1)],
+        };
+        assert_eq!(
+            created.to_unified_patch("ns.yaml"),
+            "--- /dev/null\n+++ b/ns.yaml\n@@ -0,0 +1,2 @@\n+apiVersion: v1\n+kind: Namespace\n"
+        );
+
+        let deleted = TextDiff {
+            left: vec!["apiVersion: v1".into()],
+            right: Vec::new(),
+            edits: vec![Edit::Delete(0)],
+        };
+        assert_eq!(
+            deleted.to_unified_patch("old.yaml"),
+            "--- a/old.yaml\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-apiVersion: v1\n"
+        );
+
+        assert_eq!(TextDiff::default().to_unified_patch("empty.yaml"), "");
     }
 }

@@ -15,3 +15,4 @@ pub mod resources;
 pub mod revisions;
 pub mod settings;
 pub mod shell;
+pub mod yaml_editor;

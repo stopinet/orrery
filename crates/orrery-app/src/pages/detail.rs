@@ -5,7 +5,8 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::diff::DiffMode;
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, LineDecorationCollection};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -24,6 +25,9 @@ use crate::pages::graph::GraphPanel;
 use crate::pages::logs::LogsPanel;
 use crate::pages::revisions::RevisionsPanel;
 use crate::pages::shell::ShellPanel;
+use crate::pages::yaml_editor::{
+    configure_yaml_editor, create_error_decorations, set_value_preserving_selections,
+};
 use crate::rewatch::Rewatch;
 use crate::state::{AppState, StoreTick};
 use crate::theme::*;
@@ -75,9 +79,12 @@ pub struct DetailPage {
     yaml: YamlState,
     show_managed: bool,
     editor: Entity<EditorState>,
+    error_decorations: LineDecorationCollection,
+    diff_mode: DiffMode,
     /// The YAML being edited, while it is.
     edit: Option<yaml_edit::Editing>,
     _edit_task: Option<Task<()>>,
+    _syntax_task: Option<Task<()>>,
     /// Keyed by the cluster's served signature (discovery does not bump the
     /// store revision).
     causes: RefCell<Throttled<u64, Option<Arc<CausesData>>>>,
@@ -96,12 +103,8 @@ impl DetailPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let editor = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("yaml")
-                .line_number(true)
-                .searchable(true)
-        });
+        let editor = cx.new(|cx| configure_yaml_editor(EditorState::new(window, cx)));
+        let error_decorations = create_error_decorations(&editor, cx);
         let tick = state.read(cx).tick.clone();
         let subs = vec![
             cx.observe(&tick, |this: &mut Self, tick: Entity<StoreTick>, cx| {
@@ -109,6 +112,13 @@ impl DetailPage {
                 cx.notify();
             }),
             cx.observe(&state, |_, _, cx| cx.notify()),
+            cx.subscribe(&editor, |this: &mut Self, _, ev: &InputEvent, cx| {
+                if matches!(ev, InputEvent::Change)
+                    && this.edit.as_ref().is_some_and(yaml_edit::Editing::typing)
+                {
+                    this.schedule_yaml_syntax_check(cx);
+                }
+            }),
         ];
         let is_pod = key.kind == Kind::Pod;
         let mut this = Self {
@@ -127,8 +137,11 @@ impl DetailPage {
             yaml: YamlState::Idle,
             show_managed: false,
             editor,
+            error_decorations,
+            diff_mode: DiffMode::Unified,
             edit: None,
             _edit_task: None,
+            _syntax_task: None,
             causes: RefCell::new(Throttled::new(REBUILD_EVERY)),
             events_cache: None,
             rewatch: Rewatch::default(),
@@ -341,8 +354,7 @@ impl DetailPage {
             return;
         }
         if let Some(text) = self.rendered_yaml() {
-            self.editor
-                .update(cx, |e, cx| e.set_value(text, window, cx));
+            set_value_preserving_selections(&self.editor, text, window, cx);
         }
     }
 

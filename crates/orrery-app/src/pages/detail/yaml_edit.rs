@@ -13,10 +13,9 @@
 //! Production clusters stay read-only until changes are allowed, as for
 //! every other change.
 
-use std::ops::Range;
-
+use gpui_kit::component::diff::{DiffMode, DiffState};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
+use gpui_kit::component::{WindowExt as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orrery_core::edit;
@@ -24,7 +23,10 @@ use serde_json::Value;
 
 use super::DetailPage;
 use crate::actions::open_unlock;
-use crate::pages::diffview::DiffView;
+use crate::pages::yaml_editor::{
+    SYNTAX_CHECK_DEBOUNCE, SavedSelections, diff_file_from_text_diff, diff_mode_toggle,
+    render_diff_surface, set_error_location,
+};
 use crate::theme::*;
 use crate::widgets::*;
 
@@ -37,6 +39,8 @@ pub(super) struct Editing {
     error: Option<String>,
     /// The refusal was a change made meanwhile (offer to rebase).
     stale: bool,
+    /// Caret/selection snapshot kept across Review and Reload transitions.
+    selections: SavedSelections,
 }
 
 enum Stage {
@@ -53,7 +57,8 @@ enum Stage {
 
 struct Reviewed {
     body: Value,
-    view: DiffView,
+    diff_state: Entity<DiffState>,
+    changed_lines: usize,
 }
 
 impl Editing {
@@ -77,6 +82,64 @@ impl Editing {
 }
 
 impl DetailPage {
+    /// Runs a debounced background YAML syntax check while the user is typing
+    /// and updates the inline line decoration on the failing row.
+    pub(super) fn schedule_yaml_syntax_check(&mut self, cx: &mut Context<Self>) {
+        set_error_location(&self.error_decorations, &self.editor, None, cx);
+        self._syntax_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SYNTAX_CHECK_DEBOUNCE).await;
+            let text = this
+                .read_with(cx, |p, cx| {
+                    p.edit
+                        .as_ref()
+                        .is_some_and(Editing::typing)
+                        .then(|| p.editor.read(cx).value().to_string())
+                })
+                .ok()
+                .flatten();
+            let Some(text) = text else {
+                return;
+            };
+            let checked_text = text.clone();
+            let location = cx
+                .background_executor()
+                .spawn(async move {
+                    edit::check_syntax(&checked_text)
+                        .err()
+                        .and_then(|e| e.location)
+                })
+                .await;
+            let _ = this.update(cx, |p, cx| {
+                if p.edit.as_ref().is_some_and(Editing::typing)
+                    && p.editor.read(cx).value().as_ref() == text.as_str()
+                {
+                    set_error_location(&p.error_decorations, &p.editor, location, cx);
+                }
+            });
+        }));
+    }
+
+    fn restore_edit_selections(&self, cx: &mut Context<Self>) {
+        let Some(selections) = self
+            .edit
+            .as_ref()
+            .map(|e| e.selections.clone())
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        self.editor
+            .update(cx, |ed, cx| ed.set_selections(selections, cx));
+    }
+
+    fn set_diff_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
+        self.diff_mode = mode;
+        if let Some(reviewed) = self.edit.as_ref().and_then(Editing::reviewed) {
+            reviewed.diff_state.update(cx, |s, cx| s.set_mode(mode, cx));
+        }
+        cx.notify();
+    }
+
     /// The view toolbar's Edit button: greyed out with the reason when the
     /// object cannot be edited now, or *Allow changes…* on a production
     /// cluster that is still read-only.
@@ -111,11 +174,14 @@ impl DetailPage {
     }
 
     fn start_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._syntax_task = None;
+        set_error_location(&self.error_decorations, &self.editor, None, cx);
         self.edit = Some(Editing {
             base: Value::Null,
             stage: Stage::Starting,
             error: None,
             stale: false,
+            selections: Vec::new(),
         });
         let rx = self.state.read(cx).manager.fetch_object(&self.key);
         self._edit_task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -129,6 +195,8 @@ impl DetailPage {
                             e.base = base;
                             e.stage = Stage::Typing;
                         }
+                        let focus = p.editor.read(cx).focus_handle(cx);
+                        window.focus(&focus, cx);
                     }
                     Err(why) => {
                         p.edit = None;
@@ -149,23 +217,36 @@ impl DetailPage {
     fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.edit = None;
         self._edit_task = None;
+        self._syntax_task = None;
+        set_error_location(&self.error_decorations, &self.editor, None, cx);
         self.sync_editor(window, cx);
         cx.notify();
     }
 
     /// Checks the text and asks the cluster to try it (a dry run).
     fn review_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.editor.read(cx).value().to_string();
+        let (text, selections) = {
+            let editor = self.editor.read(cx);
+            (editor.value().to_string(), editor.selections())
+        };
+        self._syntax_task = None;
         let Some(e) = &mut self.edit else {
             return;
         };
+        e.selections = selections;
         let prepared = match edit::prepare(&self.key, &e.base, &text) {
             Ok(p) => p,
-            Err(why) => {
-                e.refused(why);
+            Err(err) => {
+                let loc = err.location;
+                e.refused(err.message);
+                set_error_location(&self.error_decorations, &self.editor, loc, cx);
                 cx.notify();
                 return;
             }
+        };
+        set_error_location(&self.error_decorations, &self.editor, None, cx);
+        let Some(e) = &mut self.edit else {
+            return;
         };
         e.error = None;
         e.stage = Stage::Checking;
@@ -174,33 +255,51 @@ impl DetailPage {
             .read(cx)
             .manager
             .update_object(&self.key, prepared.body.clone(), true);
-        let theme = DiffView::theme(cx);
+        let path = format!(
+            "{}.yaml",
+            orrery_core::export::sanitize_filename(&self.key.name)
+        );
         self._edit_task = Some(cx.spawn_in(window, async move |this, cx| {
             let checked = rx.await.unwrap_or_else(|_| Err("request cancelled".into()));
-            let highlighted = match checked {
+            let built = match checked {
                 Ok(()) => {
                     let diff = prepared.diff;
-                    let view = cx
+                    let (file, changed_lines) = cx
                         .background_executor()
-                        .spawn(async move { DiffView::with_theme(diff, &theme) })
+                        .spawn(async move {
+                            let changed = orrery_core::diff::changed_lines(&diff.edits);
+                            let file = diff_file_from_text_diff(&path, &diff);
+                            (file, changed)
+                        })
                         .await;
-                    Ok(view)
+                    Ok((file, changed_lines))
                 }
                 Err(why) => Err(why),
             };
             let _ = this.update(cx, |p, cx| {
+                let mut should_restore = false;
                 if let Some(e) = &mut p.edit
                     && matches!(e.stage, Stage::Checking)
                 {
-                    match highlighted {
-                        Ok(view) => {
+                    match built {
+                        Ok((file, changed_lines)) => {
+                            let mode = p.diff_mode;
+                            let diff_state =
+                                cx.new(|cx| DiffState::new([file], cx).with_mode(mode));
                             e.stage = Stage::Review(Reviewed {
                                 body: prepared.body,
-                                view,
-                            })
+                                diff_state,
+                                changed_lines,
+                            });
                         }
-                        Err(why) => e.refused(why),
+                        Err(why) => {
+                            e.refused(why);
+                            should_restore = true;
+                        }
                     }
+                }
+                if should_restore {
+                    p.restore_edit_selections(cx);
                 }
                 cx.notify();
             });
@@ -208,10 +307,13 @@ impl DetailPage {
         cx.notify();
     }
 
-    fn back_to_typing(&mut self, cx: &mut Context<Self>) {
+    fn back_to_typing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(e) = &mut self.edit {
             e.stage = Stage::Typing;
         }
+        self.restore_edit_selections(cx);
+        let focus = self.editor.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
         cx.notify();
     }
 
@@ -240,6 +342,8 @@ impl DetailPage {
                 match saved {
                     Ok(()) => {
                         p.edit = None;
+                        p._syntax_task = None;
+                        set_error_location(&p.error_decorations, &p.editor, None, cx);
                         window.push_notification(Notification::success(what).title("Saved"), cx);
                         p.fetch_yaml(window, cx);
                     }
@@ -247,6 +351,7 @@ impl DetailPage {
                         if let Some(e) = &mut p.edit {
                             e.refused(why);
                         }
+                        p.restore_edit_selections(cx);
                     }
                 }
                 cx.notify();
@@ -257,15 +362,20 @@ impl DetailPage {
 
     /// Takes the object as it is now as the edit's base, keeping the text.
     fn rebase_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selections = self.editor.read(cx).selections();
         let rx = self.state.read(cx).manager.fetch_object(&self.key);
+        self._syntax_task = None;
+        set_error_location(&self.error_decorations, &self.editor, None, cx);
         if let Some(e) = &mut self.edit {
+            e.selections = selections;
             e.stage = Stage::Reloading;
             e.error = None;
             e.stale = false;
         }
         self._edit_task = Some(cx.spawn_in(window, async move |this, cx| {
             let fetched = rx.await.unwrap_or_else(|_| Err("request cancelled".into()));
-            let _ = this.update(cx, |p, cx| {
+            let _ = this.update_in(cx, |p, window, cx| {
+                let mut returned_to_typing = false;
                 if let Some(e) = &mut p.edit
                     && matches!(e.stage, Stage::Reloading)
                 {
@@ -278,6 +388,13 @@ impl DetailPage {
                         }
                         Err(why) => e.refused(why),
                     }
+                    returned_to_typing = true;
+                }
+                if returned_to_typing {
+                    p.restore_edit_selections(cx);
+                    p.schedule_yaml_syntax_check(cx);
+                    let focus = p.editor.read(cx).focus_handle(cx);
+                    window.focus(&focus, cx);
                 }
                 cx.notify();
             });
@@ -326,18 +443,24 @@ impl DetailPage {
                 } else {
                     primary_btn("yaml-save", "Save")
                 };
+                let entity = cx.entity().downgrade();
                 bar = bar
-                    .child(
-                        btn("yaml-back", "Back to editing")
-                            .h(px(30.))
-                            .on_click(cx.listener(|this, _, _, cx| this.back_to_typing(cx))),
-                    )
+                    .child(btn("yaml-back", "Back to editing").h(px(30.)).on_click(
+                        cx.listener(|this, _, window, cx| this.back_to_typing(window, cx)),
+                    ))
                     .child(
                         save.h(px(30.)).on_click(
                             cx.listener(|this, _, window, cx| this.save_edit(window, cx)),
                         ),
-                    );
-                let n = orrery_core::diff::changed_lines(&r.view.diff.edits);
+                    )
+                    .child(diff_mode_toggle(
+                        "yaml-diff-mode",
+                        self.diff_mode,
+                        move |mode, _, cx| {
+                            let _ = entity.update(cx, |p, cx| p.set_diff_mode(mode, cx));
+                        },
+                    ));
+                let n = r.changed_lines;
                 format!(
                     "{n} line{} changed · the cluster accepted it in a dry run",
                     if n == 1 { "" } else { "s" }
@@ -405,48 +528,9 @@ impl DetailPage {
     }
 
     /// The diff under review, if that is what the tab shows.
-    pub(super) fn edit_diff(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let rows = self.edit.as_ref()?.reviewed()?.view.rows().len();
-        let entity = cx.entity().downgrade();
-        let list = uniform_list(
-            "yaml-diff",
-            rows,
-            cx.processor(move |this, range: Range<usize>, _window, _cx| {
-                let Some(r) = this.edit.as_ref().and_then(Editing::reviewed) else {
-                    return Vec::new();
-                };
-                range
-                    .map(|ix| {
-                        let entity = entity.clone();
-                        r.view.render_row("yaml-diff", ix, move |old, _, cx| {
-                            let _ = entity.update(cx, |p, cx| {
-                                if let Some(Editing {
-                                    stage: Stage::Review(r) | Stage::Saving(r),
-                                    ..
-                                }) = &mut p.edit
-                                {
-                                    r.view.expand(old);
-                                }
-                                cx.notify();
-                            });
-                        })
-                    })
-                    .collect()
-            }),
-        )
-        .size_full();
-        Some(
-            v_flex()
-                .size_full()
-                .border_1()
-                .border_color(c(BORDER))
-                .rounded(px(10.))
-                .overflow_hidden()
-                .bg(c(CODE))
-                .py(px(6.))
-                .child(list)
-                .into_any_element(),
-        )
+    pub(super) fn edit_diff(&self, _cx: &mut Context<Self>) -> Option<AnyElement> {
+        let reviewed = self.edit.as_ref()?.reviewed()?;
+        Some(render_diff_surface(&reviewed.diff_state))
     }
 
     /// Whether the object to edit is still being fetched.
