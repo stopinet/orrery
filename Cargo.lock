@@ -5314,7 +5314,7 @@ dependencies = [
 
 [[package]]
 name = "orrery-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "alacritty_terminal",
  "gpui-kit",
@@ -5327,7 +5327,7 @@ dependencies = [
 
 [[package]]
 name = "orrery-connect"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "thiserror 2.0.21",
  "tokio",
@@ -5335,7 +5335,7 @@ dependencies = [
 
 [[package]]
 name = "orrery-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleo-matcher",
  "serde_json",
@@ -5345,7 +5345,7 @@ dependencies = [
 
 [[package]]
 name = "orrery-kube"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "flate2",
  "futures",
