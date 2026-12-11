@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.1.1](https://github.com/stopinet/orrery/compare/v0.1.0...v0.1.1) (2026-12-11)
+
+
+### Features
+
+* **app:** adopt gpui-kit 0.13 DataTable enhancements ([#20](https://github.com/stopinet/orrery/issues/20)) ([7165dca](https://github.com/stopinet/orrery/commit/7165dcab61e5d3b8fbe0601406e21287e0354464))
+* **app:** harden stacked dialogs with DialogId and add LiveRegion announcements ([#22](https://github.com/stopinet/orrery/issues/22)) ([daf8bfb](https://github.com/stopinet/orrery/commit/daf8bfb0cfcaf84bed2291e5a7a16eb649f2868b))
+* **app:** improve yaml editing and diff review with gpui-kit 0.13 APIs ([#21](https://github.com/stopinet/orrery/issues/21)) ([19cff36](https://github.com/stopinet/orrery/commit/19cff36b492ae0f3ecf1312fa604ddc10857d4cf)), closes [#15](https://github.com/stopinet/orrery/issues/15)
+* improve pod diagnostics, kubeconfig hot-reload, export, themes, and settings ([#10](https://github.com/stopinet/orrery/issues/10)) ([06f62d3](https://github.com/stopinet/orrery/commit/06f62d3961689c8b9d90525319f5915c4aa87790))
+
+
+### Bug Fixes
+
+* **ci:** skip duplicate release PR on draft release and omit wixpdb ([#3](https://github.com/stopinet/orrery/issues/3)) ([95bc7a7](https://github.com/stopinet/orrery/commit/95bc7a7f8685cdfdde9008f6e5492e2073680260))
+* harden secret redaction, Debug hygiene, log timestamps, and jsonpath ([#9](https://github.com/stopinet/orrery/issues/9)) ([85a3ae1](https://github.com/stopinet/orrery/commit/85a3ae1b1fe0264156e63cb0e02456e2203c9544))
+* harden watch lifecycle, mutation guards, and safety checks ([#6](https://github.com/stopinet/orrery/issues/6)) ([77eb2cd](https://github.com/stopinet/orrery/commit/77eb2cd0761b2b1d3edd741bc990f0a224e2b1b9))
+
+
+### Performance Improvements
+
+* **app:** switch gpui-kit backend to gpui-fast for beyond-window popovers ([#23](https://github.com/stopinet/orrery/issues/23)) ([7e00ebb](https://github.com/stopinet/orrery/commit/7e00ebb274309c8b2b507b42d49680a14dcbc71b))
+* eliminate rendering and backend performance hotspots ([#11](https://github.com/stopinet/orrery/issues/11)) ([cc68607](https://github.com/stopinet/orrery/commit/cc68607554eb05cfe7883cf613be65d175b66bf2))
+
 ## 0.1.0 (2026-12-10)
 
 
