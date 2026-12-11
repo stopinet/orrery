@@ -11,7 +11,7 @@ use crate::cluster::ClusterId;
 use crate::gauge::{Gauge, gauge};
 use crate::generic::{self, FieldValue};
 use crate::kind::Kind;
-use crate::object::{Object, ObjectData, StatusClass};
+use crate::object::{Object, ObjectData, ObjectKey, StatusClass};
 use crate::quantity::{format_cpu, format_mem};
 use crate::store::{Store, Usage};
 use crate::time::{age_since, format_age};
@@ -759,6 +759,10 @@ fn contains_ci(hay: &str, needle_lower: &str) -> bool {
     hay.to_lowercase().contains(needle_lower)
 }
 
+/// Maximum number of leading rows kept frozen below the table header so pinned
+/// problems or rows never crowd out the scrollable table body.
+pub const MAX_PINNED_ROWS: usize = 5;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TableQuery {
     pub kind: Kind,
@@ -767,7 +771,15 @@ pub struct TableQuery {
     pub namespace: Option<String>,
     pub text: String,
     pub tab: StatusTab,
-    pub sort: Option<(ColumnId, bool)>,
+    /// Active sort columns in priority order (highest priority first);
+    /// `(col, true)` sorts descending. Empty = default order.
+    pub sort: Vec<(ColumnId, bool)>,
+    /// Keep problem rows (`StatusClass::Problem`) pinned at the top of the
+    /// `All` tab (up to [`MAX_PINNED_ROWS`] frozen while scrolling).
+    pub pin_problems: bool,
+    /// Explicitly pinned objects, kept at the very top in pin order (up to
+    /// [`MAX_PINNED_ROWS`] frozen) when present in the filtered rows.
+    pub pinned: Vec<ObjectKey>,
 }
 
 impl TableQuery {
@@ -778,7 +790,9 @@ impl TableQuery {
             namespace: None,
             text: String::new(),
             tab: StatusTab::All,
-            sort: None,
+            sort: Vec::new(),
+            pin_problems: false,
+            pinned: Vec::new(),
         }
     }
 }
@@ -790,6 +804,9 @@ pub struct TableView {
     pub total: usize,
     pub tab_counts: [usize; 4],
     pub namespaces: Vec<String>,
+    /// Number of leading rows in `rows` that should stay frozen below the
+    /// header while scrolling.
+    pub pinned_count: usize,
 }
 
 pub fn run_query(
@@ -839,36 +856,98 @@ pub fn run_query(
             .then_with(|| a.key.namespace.cmp(&b.key.namespace))
             .then_with(|| a.key.name.cmp(&b.key.name))
     };
-    match query.sort {
-        Some((col, desc)) => {
-            let mut keyed: Vec<(SortKey, Arc<Object>)> = rows
-                .into_iter()
-                .map(|o| (sort_key(&o, col, ctx), o))
-                .collect();
-            keyed.sort_by(|(ka, a), (kb, b)| {
-                let ord = ka.cmp(kb);
-                let ord = if desc { ord.reverse() } else { ord };
-                ord.then_with(|| default_order(a, b))
+    if query.sort.is_empty() {
+        if query.kind == Kind::Event {
+            rows.sort_by(|a, b| {
+                let la = a.event().and_then(|e| e.last_seen).unwrap_or(0);
+                let lb = b.event().and_then(|e| e.last_seen).unwrap_or(0);
+                lb.cmp(&la).then_with(|| default_order(a, b))
             });
-            rows = keyed.into_iter().map(|(_, o)| o).collect();
+        } else {
+            rows.sort_by(default_order);
         }
-        None => {
-            if query.kind == Kind::Event {
-                rows.sort_by(|a, b| {
-                    let la = a.event().and_then(|e| e.last_seen).unwrap_or(0);
-                    let lb = b.event().and_then(|e| e.last_seen).unwrap_or(0);
-                    lb.cmp(&la).then_with(|| default_order(a, b))
-                });
-            } else {
-                rows.sort_by(default_order);
+    } else if let &[(col, desc)] = query.sort.as_slice() {
+        let mut keyed: Vec<(SortKey, Arc<Object>)> = rows
+            .into_iter()
+            .map(|o| (sort_key(&o, col, ctx), o))
+            .collect();
+        keyed.sort_by(|(ka, a), (kb, b)| {
+            let ord = ka.cmp(kb);
+            let ord = if desc { ord.reverse() } else { ord };
+            ord.then_with(|| default_order(a, b))
+        });
+        rows = keyed.into_iter().map(|(_, o)| o).collect();
+    } else {
+        let cols = &query.sort;
+        let stride = cols.len();
+        let mut keys = Vec::with_capacity(rows.len() * stride);
+        for o in &rows {
+            for &(col, _) in cols {
+                keys.push(sort_key(o, col, ctx));
             }
         }
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_by(|&ia, &ib| {
+            let ka = &keys[ia * stride..(ia + 1) * stride];
+            let kb = &keys[ib * stride..(ib + 1) * stride];
+            for ((a_key, b_key), &(_, desc)) in ka.iter().zip(kb).zip(cols) {
+                let ord = a_key.cmp(b_key);
+                let ord = if desc { ord.reverse() } else { ord };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            default_order(&rows[ia], &rows[ib])
+        });
+        rows = order.into_iter().map(|i| Arc::clone(&rows[i])).collect();
     }
+
+    let pin_problems = query.pin_problems && query.tab == StatusTab::All;
+    let pinned_count = if query.pinned.is_empty() && !pin_problems {
+        0
+    } else {
+        let mut pin_rank: HashMap<&ObjectKey, usize> = HashMap::with_capacity(query.pinned.len());
+        for (i, key) in query.pinned.iter().enumerate() {
+            pin_rank.entry(key).or_insert(i);
+        }
+        let mut manual: Vec<(usize, Arc<Object>)> = Vec::new();
+        let mut problems: Vec<Arc<Object>> = Vec::new();
+        let mut rest: Vec<Arc<Object>> = Vec::with_capacity(rows.len());
+        for o in rows {
+            if let Some(&rank) = pin_rank.get(&o.key) {
+                manual.push((rank, o));
+            } else if pin_problems && o.status_class() == StatusClass::Problem {
+                problems.push(o);
+            } else {
+                rest.push(o);
+            }
+        }
+        manual.sort_by_key(|(rank, _)| *rank);
+        let manual_len = manual.len();
+        let problems_len = problems.len();
+        let rest_empty = rest.is_empty();
+        let mut ordered = Vec::with_capacity(manual_len + problems_len + rest.len());
+        ordered.extend(manual.into_iter().map(|(_, o)| o));
+        ordered.extend(problems);
+        ordered.extend(rest);
+        rows = ordered;
+        if rest_empty {
+            if manual_len > 0 && problems_len > 0 {
+                manual_len.min(MAX_PINNED_ROWS)
+            } else {
+                0
+            }
+        } else {
+            (manual_len + problems_len).min(MAX_PINNED_ROWS)
+        }
+    };
+
     TableView {
         rows,
         total,
         tab_counts,
         namespaces: namespaces.into_iter().collect(),
+        pinned_count,
     }
 }
 
@@ -1059,12 +1138,12 @@ mod tests {
         let n = HashMap::new();
         let ctx = ctx_empty(&usage, &n);
         let mut q = TableQuery::new(Kind::Pod, vec![]);
-        q.sort = Some((ColumnId::Name, true));
+        q.sort = vec![(ColumnId::Name, true)];
         let v = run_query(sample(), &q, &ctx);
         assert_eq!(v.rows[0].name(), "payment-api-x2k4q");
         assert_eq!(v.rows[4].name(), "checkout-web-qq2hn");
 
-        q.sort = Some((ColumnId::Cpu, true));
+        q.sort = vec![(ColumnId::Cpu, true)];
         let v = run_query(sample(), &q, &ctx);
         assert_eq!(v.rows[0].name(), "indexer-0");
         assert_eq!(v.rows[1].name(), "payment-api-x2k4q");
@@ -1141,7 +1220,7 @@ mod tests {
             Cell::Text("–".into(), Tone::Muted)
         );
         let mut q = TableQuery::new(Kind::PersistentVolumeClaim, vec![]);
-        q.sort = Some((ColumnId::Field(1), true));
+        q.sort = vec![(ColumnId::Field(1), true)];
         let v = run_query(rows.clone(), &q, &ctx);
         assert_eq!(v.rows[0].name(), "big");
         assert_eq!(v.tab_counts, [2, 0, 1, 0]);
@@ -1235,13 +1314,158 @@ mod tests {
         let (u, n) = (HashMap::new(), HashMap::new());
         let ctx = ctx_empty(&u, &n);
         let mut q = TableQuery::new(Kind::Deployment, vec![]);
-        q.sort = Some((ColumnId::Ready, false));
+        q.sort = vec![(ColumnId::Ready, false)];
         let v = run_query(vec![dep("one", 1, 1), dep("big", 0, 2000)], &q, &ctx);
         let names: Vec<_> = v.rows.iter().map(|r| r.name().to_string()).collect();
         assert_eq!(names, vec!["big", "one"]);
-        q.sort = Some((ColumnId::Ready, true));
+        q.sort = vec![(ColumnId::Ready, true)];
         let v = run_query(vec![dep("big", 0, 2000), dep("one", 1, 1)], &q, &ctx);
         let names: Vec<_> = v.rows.iter().map(|r| r.name().to_string()).collect();
         assert_eq!(names, vec!["one", "big"]);
+    }
+
+    #[test]
+    fn multi_column_sort_orders_by_priority_then_default() {
+        let pod_with = |cluster: &str, ns: &str, name: &str, status: &str, restarts: u32| {
+            let mut o = pod(cluster, ns, name, status);
+            if let ObjectData::Pod(ref mut p) = o.data {
+                p.restarts = restarts;
+            }
+            Arc::new(o)
+        };
+        let rows = vec![
+            pod_with("prod", "app", "a", "Running", 1),
+            pod_with("prod", "app", "b", "CrashLoopBackOff", 2),
+            pod_with("prod", "app", "c", "CrashLoopBackOff", 9),
+            pod_with("staging", "app", "d", "Running", 5),
+            pod_with("prod", "app", "e", "CrashLoopBackOff", 9),
+        ];
+        let (u, n) = (HashMap::new(), HashMap::new());
+        let ctx = ctx_empty(&u, &n);
+        let mut q = TableQuery::new(Kind::Pod, vec![]);
+        // Primary: Status asc ("CrashLoopBackOff" < "Running")
+        // Secondary: Restarts desc
+        // Tie-breaker: default order (cluster, ns, name) -> "c" before "e"
+        q.sort = vec![(ColumnId::Status, false), (ColumnId::Restarts, true)];
+        let v = run_query(rows.clone(), &q, &ctx);
+        let names: Vec<_> = v.rows.iter().map(|r| r.name().to_string()).collect();
+        assert_eq!(names, vec!["c", "e", "b", "d", "a"]);
+
+        // Three-column sort: Cluster desc -> Namespace asc -> Status asc
+        q.sort = vec![
+            (ColumnId::Cluster, true),
+            (ColumnId::Namespace, false),
+            (ColumnId::Status, false),
+        ];
+        let v = run_query(rows, &q, &ctx);
+        let names: Vec<_> = v.rows.iter().map(|r| r.name().to_string()).collect();
+        assert_eq!(names, vec!["d", "b", "c", "e", "a"]);
+    }
+
+    #[test]
+    fn pin_problems_keeps_failing_rows_at_top_and_caps_frozen_count() {
+        let (u, n) = (HashMap::new(), HashMap::new());
+        let ctx = ctx_empty(&u, &n);
+        let mut q = TableQuery::new(Kind::Pod, vec![]);
+        q.pin_problems = true;
+        q.sort = vec![(ColumnId::Name, true)];
+
+        // Two CrashLoopBackOff pods out of five -> both pinned at top in active sort order.
+        let v = run_query(sample(), &q, &ctx);
+        assert_eq!(v.pinned_count, 2);
+        assert_eq!(v.rows[0].name(), "payment-api-x2k4q");
+        assert_eq!(v.rows[1].name(), "payment-api-pl9zd");
+        assert_eq!(v.rows[2].name(), "nightly-report-4hbtx");
+
+        // When no problem rows exist, pinned_count is 0.
+        let only_ok = vec![
+            Arc::new(pod("c", "ns", "a", "Running")),
+            Arc::new(pod("c", "ns", "b", "Running")),
+        ];
+        let v = run_query(only_ok, &q, &ctx);
+        assert_eq!(v.pinned_count, 0);
+
+        // On the Problems tab every row is a problem, so nothing is frozen.
+        q.tab = StatusTab::Problems;
+        let v = run_query(sample(), &q, &ctx);
+        assert_eq!(v.pinned_count, 0);
+        assert_eq!(v.rows.len(), 2);
+
+        // When more than MAX_PINNED_ROWS problems exist alongside healthy rows,
+        // all problems stay grouped first and frozen count caps at MAX_PINNED_ROWS.
+        q.tab = StatusTab::All;
+        let mut many: Vec<Arc<Object>> = (0..8)
+            .map(|i| Arc::new(pod("c", "ns", &format!("bad-{i}"), "CrashLoopBackOff")))
+            .collect();
+        many.push(Arc::new(pod("c", "ns", "good-0", "Running")));
+        let v = run_query(many, &q, &ctx);
+        assert_eq!(v.pinned_count, MAX_PINNED_ROWS);
+        assert!(
+            v.rows[..8]
+                .iter()
+                .all(|o| o.status_class() == StatusClass::Problem)
+        );
+        assert_eq!(v.rows[8].name(), "good-0");
+
+        // If every visible row on All is a problem, pinned_count is 0.
+        let all_bad: Vec<Arc<Object>> = (0..3)
+            .map(|i| Arc::new(pod("c", "ns", &format!("bad-{i}"), "CrashLoopBackOff")))
+            .collect();
+        let v = run_query(all_bad, &q, &ctx);
+        assert_eq!(v.pinned_count, 0);
+    }
+
+    #[test]
+    fn explicit_pinned_rows_precede_problems_and_respect_pin_order() {
+        let (u, n) = (HashMap::new(), HashMap::new());
+        let ctx = ctx_empty(&u, &n);
+        let rows = sample();
+        let k_completed = rows[4].key.clone();
+        let k_running = rows[2].key.clone();
+        let k_missing = ObjectKey::new(ClusterId::new("gone"), Kind::Pod, Some("ns"), "missing");
+
+        let mut q = TableQuery::new(Kind::Pod, vec![]);
+        q.pin_problems = true;
+        q.pinned = vec![
+            k_completed.clone(),
+            k_missing,
+            k_running.clone(),
+            k_completed.clone(),
+        ];
+
+        let v = run_query(rows, &q, &ctx);
+        // 2 manual + 2 problems = 4 pinned; 1 Pending row remains scrollable.
+        assert_eq!(v.pinned_count, 4);
+        assert_eq!(v.rows[0].key, k_completed);
+        assert_eq!(v.rows[1].key, k_running);
+        assert_eq!(v.rows[2].status_class(), StatusClass::Problem);
+        assert_eq!(v.rows[3].status_class(), StatusClass::Problem);
+        assert_eq!(v.rows[4].status_text(), "Pending");
+
+        // When pin_problems is true and all non-manual rows are problems,
+        // only the manually pinned row is frozen.
+        let mut only_bad = vec![
+            Arc::new(pod("c", "ns", "bad-1", "CrashLoopBackOff")),
+            Arc::new(pod("c", "ns", "bad-2", "CrashLoopBackOff")),
+            Arc::new(pod("c", "ns", "bad-3", "CrashLoopBackOff")),
+        ];
+        let k_manual_bad = only_bad[1].key.clone();
+        q.pinned = vec![k_manual_bad.clone()];
+        let v = run_query(std::mem::take(&mut only_bad), &q, &ctx);
+        assert_eq!(v.pinned_count, 1);
+        assert_eq!(v.rows[0].key, k_manual_bad);
+
+        // When every visible row is manually pinned, pin order is preserved
+        // and pinned_count is 0 (no scrollable rows remain).
+        let two = vec![
+            Arc::new(pod("c", "ns", "a", "Running")),
+            Arc::new(pod("c", "ns", "b", "Running")),
+        ];
+        q.pin_problems = false;
+        q.pinned = vec![two[1].key.clone(), two[0].key.clone()];
+        let v = run_query(two, &q, &ctx);
+        assert_eq!(v.pinned_count, 0);
+        assert_eq!(v.rows[0].name(), "b");
+        assert_eq!(v.rows[1].name(), "a");
     }
 }

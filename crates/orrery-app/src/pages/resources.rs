@@ -7,25 +7,79 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::table::{
     Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState,
 };
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use orrery_core::object::StatusClass;
 use orrery_core::store::Usage;
 use orrery_core::view::{
-    Cell, CellContext, ColumnId, StatusTab, TableQuery, TableView, cell, column_title,
-    column_width, columns, list_page, run_query,
+    Cell, CellContext, ColumnId, MAX_PINNED_ROWS, StatusTab, TableQuery, TableView, cell,
+    column_title, column_width, columns, list_page, run_query,
 };
-use orrery_core::{ClusterId, Kind, Object, Store};
+use orrery_core::{ClusterId, Kind, Object, ObjectKey, Store};
 
 use crate::nav::Page;
 use crate::state::{AppState, StoreTick, TableMemory};
 use crate::theme::*;
 use crate::widgets::*;
+
+enum PinAction {
+    Toggle(ObjectKey),
+    ClearAll,
+}
+
+fn column_key(col: ColumnId) -> SharedString {
+    SharedString::from(format!("{col:?}"))
+}
+
+/// Aligns a restored multi-column sort with `TableState::multi_sort(true)`,
+/// which initializes sort priorities left-to-right from `TableDelegate::column`,
+/// and drops any columns no longer present (e.g. changed CRD printer columns).
+fn normalize_initial_sort(
+    columns: &[ColumnId],
+    sort: &[(ColumnId, bool)],
+) -> Vec<(ColumnId, bool)> {
+    columns
+        .iter()
+        .filter_map(|col| {
+            sort.iter()
+                .find(|(s, _)| s == col)
+                .map(|&(_, desc)| (*col, desc))
+        })
+        .collect()
+}
+
+fn parse_multi_sort(
+    columns: &[ColumnId],
+    sort_cols: &[(SharedString, ColumnSort)],
+) -> Vec<(ColumnId, bool)> {
+    sort_cols
+        .iter()
+        .filter_map(|(key, sort)| {
+            let desc = match sort {
+                ColumnSort::Ascending => false,
+                ColumnSort::Descending => true,
+                ColumnSort::Default => return None,
+            };
+            let col = columns.iter().copied().find(|c| column_key(*c) == *key)?;
+            Some((col, desc))
+        })
+        .collect()
+}
+
+fn header_bg_token(priority: Option<usize>) -> Option<u32> {
+    match priority {
+        Some(0) => Some(SELECTED_BG),
+        Some(_) => Some(SORT_SECONDARY_BG),
+        None => None,
+    }
+}
 
 pub struct ResourceTable {
     kind: Kind,
@@ -36,24 +90,38 @@ pub struct ResourceTable {
     usage: HashMap<(ClusterId, Arc<str>, Arc<str>), Usage>,
     node_usage: HashMap<(ClusterId, Arc<str>), Usage>,
     now: i64,
-    sort: Option<(ColumnId, bool)>,
+    sort: Vec<(ColumnId, bool)>,
     /// Set when the user changes the sort; the page re-runs the query.
     sort_changed: bool,
+    /// Explicitly pinned rows, mirrored from [`ResourcesPage`] for row styling
+    /// and context menu labels.
+    pinned: Vec<ObjectKey>,
+    /// Set by the row context menu; consumed by [`ResourcesPage`].
+    pin_action: Option<PinAction>,
 }
 
 impl ResourceTable {
-    fn new(kind: Kind, sort: Option<(ColumnId, bool)>) -> Self {
+    fn new(kind: Kind, sort: Vec<(ColumnId, bool)>, pinned: Vec<ObjectKey>) -> Self {
+        let cols = columns(kind);
+        let sort = normalize_initial_sort(&cols, &sort);
         Self {
             kind,
             unserved: false,
-            columns: columns(kind),
+            columns: cols,
             view: TableView::default(),
             usage: HashMap::new(),
             node_usage: HashMap::new(),
             now: orrery_core::time::now_unix(),
             sort,
             sort_changed: false,
+            pinned,
+            pin_action: None,
         }
+    }
+
+    fn sort_priority(&self, col_ix: usize) -> Option<usize> {
+        let col = *self.columns.get(col_ix)?;
+        self.sort.iter().position(|(c, _)| *c == col)
     }
 
     fn ctx(&self) -> CellContext<'_> {
@@ -127,15 +195,10 @@ impl TableDelegate for ResourceTable {
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
         let col = self.columns[col_ix];
-        let mut c = Column::new(
-            SharedString::from(format!("{col:?}")),
-            column_title(self.kind, col),
-        )
-        .width(px(column_width(self.kind, col)))
-        .sortable();
-        if let Some((sorted, desc)) = self.sort
-            && sorted == col
-        {
+        let mut c = Column::new(column_key(col), column_title(self.kind, col))
+            .width(px(column_width(self.kind, col)))
+            .sortable();
+        if let Some(&(_, desc)) = self.sort.iter().find(|(sorted, _)| *sorted == col) {
             c = c.sort(if desc {
                 ColumnSort::Descending
             } else {
@@ -145,21 +208,19 @@ impl TableDelegate for ResourceTable {
         c
     }
 
-    fn perform_sort(
+    fn perform_multi_sort(
         &mut self,
-        col_ix: usize,
-        sort: ColumnSort,
+        columns: &[(SharedString, ColumnSort)],
         _: &mut Window,
         cx: &mut Context<TableState<Self>>,
     ) {
-        let col = self.columns[col_ix];
-        self.sort = match sort {
-            ColumnSort::Default => None,
-            ColumnSort::Ascending => Some((col, false)),
-            ColumnSort::Descending => Some((col, true)),
-        };
+        self.sort = parse_multi_sort(&self.columns, columns);
         self.sort_changed = true;
         cx.notify();
+    }
+
+    fn th_bg(&self, col_ix: usize, _: &App) -> Option<Background> {
+        header_bg_token(self.sort_priority(col_ix)).map(|hex| c(hex).into())
     }
 
     fn render_th(
@@ -168,10 +229,19 @@ impl TableDelegate for ResourceTable {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let color = match self.sort_priority(col_ix) {
+            Some(0) => TEXT,
+            Some(_) => TEXT_SOFT,
+            None => LABEL,
+        };
         div()
+            .min_w_0()
+            .overflow_hidden()
+            .text_ellipsis()
+            .whitespace_nowrap()
             .text_size(px(11.5))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(c(LABEL))
+            .text_color(c(color))
             .child(column_title(self.kind, self.columns[col_ix]))
     }
 
@@ -181,14 +251,84 @@ impl TableDelegate for ResourceTable {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> Stateful<Div> {
-        let problem =
-            self.view.rows.get(row_ix).is_some_and(|o| {
-                o.key.kind == Kind::Pod && o.status_class() == StatusClass::Problem
-            });
+        let obj = self.view.rows.get(row_ix);
+        let is_frozen = row_ix < self.view.pinned_count;
+        let is_last_frozen = self.view.pinned_count > 0 && row_ix + 1 == self.view.pinned_count;
+        let is_manual = obj.is_some_and(|o| self.pinned.contains(&o.key));
+        let is_problem = obj.is_some_and(|o| o.status_class() == StatusClass::Problem);
+        let problem_bg = obj.is_some_and(|o| (o.key.kind == Kind::Pod || is_frozen) && is_problem);
+        let pin_bar = if is_manual {
+            Some(ACCENT)
+        } else if is_frozen {
+            Some(DANGER)
+        } else {
+            None
+        };
         div()
             .id(("row", row_ix))
-            .when(problem, |d| d.bg(c(PROBLEM_ROW_BG)))
+            .relative()
+            .when(problem_bg, |d| d.bg(c(PROBLEM_ROW_BG)))
+            .when(is_last_frozen, |d| {
+                d.border_b_1().border_color(c(CONTROL_BORDER))
+            })
+            .when_some(pin_bar, |d, color| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(2.))
+                        .bg(c(color)),
+                )
+            })
             .cursor_pointer()
+    }
+
+    fn context_menu(
+        &mut self,
+        row_ix: usize,
+        mut menu: PopupMenu,
+        _: &mut Window,
+        cx: &mut Context<TableState<Self>>,
+    ) -> PopupMenu {
+        let Some(obj) = self.view.rows.get(row_ix) else {
+            return menu;
+        };
+        let key = obj.key.clone();
+        let is_pinned = self.pinned.contains(&key);
+        let at_limit = !is_pinned && self.pinned.len() >= MAX_PINNED_ROWS;
+        let label = if is_pinned {
+            "Unpin row".to_string()
+        } else if at_limit {
+            format!("Pin row to top (max {MAX_PINNED_ROWS})")
+        } else {
+            "Pin row to top".to_string()
+        };
+        let table = cx.entity();
+        menu = menu.item(
+            PopupMenuItem::new(label)
+                .disabled(at_limit)
+                .on_click(move |_, _, cx| {
+                    let key = key.clone();
+                    table.update(cx, |t, cx| {
+                        t.delegate_mut().pin_action = Some(PinAction::Toggle(key));
+                        cx.notify();
+                    });
+                }),
+        );
+        if !self.pinned.is_empty() {
+            let table = cx.entity();
+            menu = menu.item(
+                PopupMenuItem::new("Unpin all rows").on_click(move |_, _, cx| {
+                    table.update(cx, |t, cx| {
+                        t.delegate_mut().pin_action = Some(PinAction::ClearAll);
+                        cx.notify();
+                    });
+                }),
+            );
+        }
+        menu
     }
 
     fn render_td(
@@ -251,7 +391,9 @@ type QueryKey = (
     Option<String>,
     String,
     StatusTab,
-    Option<(ColumnId, bool)>,
+    Vec<(ColumnId, bool)>,
+    bool,
+    Vec<ObjectKey>,
 );
 
 pub struct ResourcesPage {
@@ -264,6 +406,8 @@ pub struct ResourcesPage {
     filter: Entity<InputState>,
     namespace: Option<String>,
     tab: StatusTab,
+    pin_problems: bool,
+    pinned: Vec<ObjectKey>,
     ns_open: bool,
     add_open: bool,
     fingerprint: u64,
@@ -304,10 +448,17 @@ impl ResourcesPage {
         let namespace = state
             .update(cx, |s, _| take_namespace(s, pane, kind))
             .or(remembered.namespace);
+        let mut pinned = remembered.pinned;
+        pinned.truncate(MAX_PINNED_ROWS);
         let table = cx.new(|cx| {
-            TableState::new(ResourceTable::new(kind, remembered.sort), window, cx)
-                .col_movable(false)
-                .row_selectable(true)
+            TableState::new(
+                ResourceTable::new(kind, remembered.sort, pinned.clone()),
+                window,
+                cx,
+            )
+            .col_movable(false)
+            .row_selectable(true)
+            .multi_sort(true)
         });
         let initial_filter = remembered.filter;
         let filter = cx.new(|cx| {
@@ -341,16 +492,32 @@ impl ResourcesPage {
             cx.subscribe_in(
                 &table,
                 window,
-                |this: &mut Self, table, ev: &TableEvent, _, cx| {
-                    if let TableEvent::DoubleClickedRow(ix) = ev {
+                |this: &mut Self, table, ev: &TableEvent, _, cx| match ev {
+                    TableEvent::DoubleClickedRow(ix) => {
                         let beside = std::mem::take(&mut this.press_beside);
                         this.open_row(table, *ix, beside, cx);
                     }
+                    TableEvent::SelectRow(_) | TableEvent::ClearSelection => {
+                        cx.notify();
+                    }
+                    _ => {}
                 },
             ),
             cx.observe(&table, |this: &mut Self, table, cx| {
-                if table.read(cx).delegate().sort_changed {
-                    table.update(cx, |t, _| t.delegate_mut().sort_changed = false);
+                let sort_changed = table.read(cx).delegate().sort_changed;
+                let has_pin_action = table.read(cx).delegate().pin_action.is_some();
+                if sort_changed || has_pin_action {
+                    let pin_action = table.update(cx, |t, _| {
+                        let d = t.delegate_mut();
+                        d.sort_changed = false;
+                        d.pin_action.take()
+                    });
+                    if let Some(action) = pin_action {
+                        match action {
+                            PinAction::Toggle(key) => this.apply_toggle_pin(key),
+                            PinAction::ClearAll => this.pinned.clear(),
+                        }
+                    }
                     this.refresh(true, cx);
                 }
             }),
@@ -364,6 +531,8 @@ impl ResourcesPage {
             filter,
             namespace,
             tab: remembered.tab,
+            pin_problems: remembered.pin_problems,
+            pinned,
             ns_open: false,
             add_open: false,
             fingerprint: 0,
@@ -424,10 +593,37 @@ impl ResourcesPage {
         let cols = columns(self.kind);
         self.table.update(cx, |t, cx| {
             if t.delegate().columns != cols {
-                t.delegate_mut().columns = cols;
+                let d = t.delegate_mut();
+                d.columns = cols;
+                d.sort.retain(|(c, _)| d.columns.contains(c));
                 t.refresh(cx);
             }
         });
+    }
+
+    fn apply_toggle_pin(&mut self, key: ObjectKey) {
+        if let Some(pos) = self.pinned.iter().position(|k| *k == key) {
+            self.pinned.remove(pos);
+        } else if self.pinned.len() < MAX_PINNED_ROWS {
+            self.pinned.push(key);
+        }
+    }
+
+    fn toggle_pin(&mut self, key: ObjectKey, cx: &mut Context<Self>) {
+        self.apply_toggle_pin(key);
+        self.refresh(true, cx);
+    }
+
+    fn clear_pins(&mut self, cx: &mut Context<Self>) {
+        if !self.pinned.is_empty() {
+            self.pinned.clear();
+            self.refresh(true, cx);
+        }
+    }
+
+    fn toggle_pin_problems(&mut self, cx: &mut Context<Self>) {
+        self.pin_problems = !self.pin_problems;
+        self.refresh(true, cx);
     }
 
     /// Re-runs the query when the store, scope or filters changed.
@@ -436,7 +632,7 @@ impl ResourcesPage {
         let scope = self.state.read(cx).scope_in(self.pane);
         let fp = self.fingerprint(&scope);
         let text = self.filter.read(cx).value().to_string();
-        let sort = self.table.read(cx).delegate().sort;
+        let sort = self.table.read(cx).delegate().sort.clone();
         self.state.read(cx).remember_table(
             self.pane,
             self.kind,
@@ -444,7 +640,9 @@ impl ResourcesPage {
                 namespace: self.namespace.clone(),
                 filter: text.clone(),
                 tab: self.tab,
-                sort,
+                sort: sort.clone(),
+                pin_problems: self.pin_problems,
+                pinned: self.pinned.clone(),
             },
         );
         let key = (
@@ -452,7 +650,9 @@ impl ResourcesPage {
             self.namespace.clone(),
             text.clone(),
             self.tab,
-            sort,
+            sort.clone(),
+            self.pin_problems,
+            self.pinned.clone(),
         );
         if !force && fp == self.fingerprint && self.query_key.as_ref() == Some(&key) {
             // Only ages may have changed.
@@ -489,6 +689,12 @@ impl ResourcesPage {
         self.fingerprint = fp;
         self.query_key = Some(key);
 
+        let selected_key = {
+            let t = self.table.read(cx);
+            t.selected_row()
+                .and_then(|ix| t.delegate().row(ix).map(|o| o.key.clone()))
+        };
+
         let query = TableQuery {
             kind: self.kind,
             clusters: scope.clone(),
@@ -496,6 +702,8 @@ impl ResourcesPage {
             text,
             tab: self.tab,
             sort,
+            pin_problems: self.pin_problems,
+            pinned: self.pinned.clone(),
         };
         let usage = if self.kind == Kind::Pod {
             self.store.pod_usage_map(&scope)
@@ -519,13 +727,26 @@ impl ResourcesPage {
                 node_usage: &node_usage,
             },
         );
+        let pinned_count = view.pinned_count;
+        let pinned = self.pinned.clone();
         self.table.update(cx, |t, cx| {
             let d = t.delegate_mut();
             d.view = view;
+            d.pinned = pinned;
             d.unserved = unserved;
             d.usage = usage;
             d.node_usage = node_usage;
             d.now = now;
+            t.set_frozen_rows(pinned_count, cx);
+            if let Some(ref sel) = selected_key {
+                match t.delegate().view.rows.iter().position(|o| &o.key == sel) {
+                    Some(new_ix) if t.selected_row() != Some(new_ix) => {
+                        t.set_selected_row(new_ix, cx);
+                    }
+                    None => t.clear_selection(cx),
+                    _ => {}
+                }
+            }
             cx.notify();
         });
         cx.notify();
@@ -757,8 +978,18 @@ impl ResourcesPage {
     }
 
     fn render_tabs(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let counts = self.table.read(cx).delegate().view.tab_counts;
+        let (counts, selected_key) = {
+            let t = self.table.read(cx);
+            let counts = t.delegate().view.tab_counts;
+            let selected = t
+                .selected_row()
+                .and_then(|ix| t.delegate().row(ix).map(|o| o.key.clone()));
+            (counts, selected)
+        };
+        debug_assert_eq!(StatusTab::ALL[1], StatusTab::Problems);
+        let problem_count = counts[1];
         let mut row = h_flex()
+            .items_center()
             .gap(px(22.))
             .border_b_1()
             .border_color(c(BORDER_SOFT));
@@ -792,6 +1023,120 @@ impl ResourcesPage {
                             .child(crate::pages::hub::fmt_count(n)),
                     ),
             );
+        }
+
+        let show_pin_problems =
+            self.tab == StatusTab::All && (problem_count > 0 || self.pin_problems);
+        if selected_key.is_some() || !self.pinned.is_empty() || show_pin_problems {
+            let mut controls = h_flex().items_center().gap(px(8.)).pb(px(4.));
+            if let Some(key) = selected_key {
+                let is_pinned = self.pinned.contains(&key);
+                let at_limit = !is_pinned && self.pinned.len() >= MAX_PINNED_ROWS;
+                let tip = if is_pinned {
+                    "Unpin selected row from the top of the table".to_string()
+                } else if at_limit {
+                    format!("At most {MAX_PINNED_ROWS} rows can be pinned at once")
+                } else {
+                    "Keep the selected row frozen at the top while scrolling".to_string()
+                };
+                controls = controls.child(
+                    h_flex()
+                        .id("pin-selected-row")
+                        .gap(px(6.))
+                        .h(px(24.))
+                        .px(px(9.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(c(if is_pinned {
+                            ACCENT
+                        } else if at_limit {
+                            BORDER_SOFT
+                        } else {
+                            CONTROL_BORDER
+                        }))
+                        .bg(c(if is_pinned { SELECTED_BG } else { CONTROL_BG }))
+                        .text_size(px(12.))
+                        .text_color(c(if is_pinned {
+                            TEXT
+                        } else if at_limit {
+                            DISABLED
+                        } else {
+                            MUTED
+                        }))
+                        .when(!at_limit, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.text_color(c(TEXT)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_pin(key.clone(), cx);
+                                }))
+                        })
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .child(if is_pinned { "Unpin row" } else { "Pin row" }),
+                );
+            }
+            if !self.pinned.is_empty() {
+                let n = self.pinned.len();
+                controls = controls.child(
+                    h_flex()
+                        .id("clear-pinned-rows")
+                        .gap(px(6.))
+                        .h(px(24.))
+                        .px(px(9.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(c(ACCENT))
+                        .bg(c(SELECTED_BG))
+                        .text_size(px(12.))
+                        .text_color(c(TEXT))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(c(ACTIVE_ITEM_BG)))
+                        .on_click(cx.listener(|this, _, _, cx| this.clear_pins(cx)))
+                        .tooltip(|window, cx| {
+                            Tooltip::new("Unpin all manually pinned rows").build(window, cx)
+                        })
+                        .child(format!("{n} pinned"))
+                        .child(div().text_color(c(MUTED)).child("×")),
+                );
+            }
+            if show_pin_problems {
+                let on = self.pin_problems;
+                let label = if problem_count > 0 {
+                    format!(
+                        "Pin problems ({})",
+                        crate::pages::hub::fmt_count(problem_count)
+                    )
+                } else {
+                    "Pin problems".to_string()
+                };
+                let tip = format!(
+                    "Group problem rows at the top and keep up to {MAX_PINNED_ROWS} pinned rows frozen while scrolling"
+                );
+                controls = controls.child(
+                    h_flex()
+                        .id("toggle-pin-problems")
+                        .gap(px(6.))
+                        .h(px(24.))
+                        .px(px(9.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(c(if on { ACCENT } else { CONTROL_BORDER }))
+                        .bg(c(if on { SELECTED_BG } else { CONTROL_BG }))
+                        .text_size(px(12.))
+                        .text_color(c(if on { TEXT } else { MUTED }))
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(c(TEXT)))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_pin_problems(cx)))
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(c(if problem_count > 0 { DANGER } else { LABEL })),
+                        )
+                        .child(label),
+                );
+            }
+            row = row.child(div().flex_1()).child(controls);
         }
         row
     }
@@ -1063,5 +1408,94 @@ impl Render for ResourcesPage {
                     .child(DataTable::new(&self.table).bordered(false).stripe(false)),
             )
             .child(self.render_footer(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ResourceTable, column_key, header_bg_token, normalize_initial_sort, parse_multi_sort,
+    };
+    use crate::theme::{SELECTED_BG, SORT_SECONDARY_BG};
+    use gpui_kit::SharedString;
+    use gpui_kit::component::table::ColumnSort;
+    use orrery_core::Kind;
+    use orrery_core::view::ColumnId;
+
+    #[test]
+    fn normalize_initial_sort_follows_column_order_and_drops_unknowns() {
+        let cols = [
+            ColumnId::Cluster,
+            ColumnId::Namespace,
+            ColumnId::Name,
+            ColumnId::Status,
+        ];
+        let restored = [
+            (ColumnId::Status, true),
+            (ColumnId::Restarts, false),
+            (ColumnId::Cluster, false),
+            (ColumnId::Status, false),
+        ];
+        assert_eq!(
+            normalize_initial_sort(&cols, &restored),
+            vec![(ColumnId::Cluster, false), (ColumnId::Status, true)]
+        );
+    }
+
+    #[test]
+    fn parse_multi_sort_preserves_priority_and_ignores_default_or_unknown() {
+        let cols = [
+            ColumnId::Cluster,
+            ColumnId::Namespace,
+            ColumnId::Status,
+            ColumnId::Restarts,
+        ];
+        let input = [
+            (column_key(ColumnId::Status), ColumnSort::Ascending),
+            (column_key(ColumnId::Cluster), ColumnSort::Default),
+            (SharedString::from("Unknown"), ColumnSort::Descending),
+            (column_key(ColumnId::Restarts), ColumnSort::Descending),
+            (column_key(ColumnId::Namespace), ColumnSort::Ascending),
+        ];
+        assert_eq!(
+            parse_multi_sort(&cols, &input),
+            vec![
+                (ColumnId::Status, false),
+                (ColumnId::Restarts, true),
+                (ColumnId::Namespace, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn sorted_header_tint_distinguishes_primary_secondary_and_unsorted() {
+        let mut table = ResourceTable::new(Kind::Pod, Vec::new(), Vec::new());
+        table.sort = vec![(ColumnId::Status, false), (ColumnId::Restarts, true)];
+        let status_ix = table
+            .columns
+            .iter()
+            .position(|c| *c == ColumnId::Status)
+            .unwrap();
+        let restarts_ix = table
+            .columns
+            .iter()
+            .position(|c| *c == ColumnId::Restarts)
+            .unwrap();
+        let name_ix = table
+            .columns
+            .iter()
+            .position(|c| *c == ColumnId::Name)
+            .unwrap();
+
+        assert_eq!(
+            header_bg_token(table.sort_priority(status_ix)),
+            Some(SELECTED_BG)
+        );
+        assert_eq!(
+            header_bg_token(table.sort_priority(restarts_ix)),
+            Some(SORT_SECONDARY_BG)
+        );
+        assert_eq!(header_bg_token(table.sort_priority(name_ix)), None);
+        assert_eq!(header_bg_token(table.sort_priority(999)), None);
     }
 }

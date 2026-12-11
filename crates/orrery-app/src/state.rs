@@ -25,13 +25,15 @@ use crate::pages::graph::GraphView;
 const MEMORY_LIMIT: usize = 200;
 
 /// How a resource table was left, restored when navigating back to it:
-/// namespace filter, search text, status tab, and sort order.
+/// namespace filter, search text, status tab, sort order, and pinned rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TableMemory {
     pub namespace: Option<String>,
     pub filter: String,
     pub tab: orrery_core::view::StatusTab,
-    pub sort: Option<(orrery_core::view::ColumnId, bool)>,
+    pub sort: Vec<(orrery_core::view::ColumnId, bool)>,
+    pub pin_problems: bool,
+    pub pinned: Vec<ObjectKey>,
 }
 
 impl Default for TableMemory {
@@ -40,7 +42,9 @@ impl Default for TableMemory {
             namespace: None,
             filter: String::new(),
             tab: orrery_core::view::StatusTab::All,
-            sort: None,
+            sort: Vec::new(),
+            pin_problems: false,
+            pinned: Vec::new(),
         }
     }
 }
