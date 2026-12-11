@@ -166,6 +166,9 @@ pub fn diff_mode_toggle(
         let on_change = on_change.clone();
         h_flex()
             .id(SharedString::from(format!("{id_prefix}-{suffix}")))
+            .role(Role::Button)
+            .aria_label(label)
+            .aria_selected(active)
             .h(px(28.))
             .px(px(10.))
             .rounded(px(6.))
@@ -185,6 +188,9 @@ pub fn diff_mode_toggle(
             .child(label)
     };
     h_flex()
+        .id(SharedString::from(format!("{id_prefix}-mode")))
+        .role(Role::Group)
+        .aria_label("Diff display mode")
         .flex_none()
         .p(px(1.))
         .gap(px(2.))

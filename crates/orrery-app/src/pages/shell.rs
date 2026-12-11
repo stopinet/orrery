@@ -12,7 +12,9 @@
 
 use std::cell::Cell;
 
+use gpui_kit::component::dialog::DialogId;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -228,6 +230,9 @@ impl Render for ShellPanel {
                 bar = bar.child(
                     h_flex()
                         .id(SharedString::from(format!("shell-ctr-{name}")))
+                        .role(Role::Button)
+                        .aria_label(format!("Container {name}"))
+                        .aria_selected(on)
                         .h(px(28.))
                         .px(px(10.))
                         .gap(px(6.))
@@ -270,6 +275,7 @@ impl Render for ShellPanel {
                     let why = SharedString::from(why.clone());
                     disabled_btn("shell-open", label)
                         .h(px(28.))
+                        .aria_description(why.clone())
                         .tooltip(move |window, cx| {
                             gpui_kit::component::tooltip::Tooltip::new(why.clone())
                                 .build(window, cx)
@@ -313,6 +319,7 @@ impl Render for ShellPanel {
                     let why = SharedString::from(why);
                     disabled_btn("shell-debug", "Debug container…")
                         .h(px(28.))
+                        .aria_description(why.clone())
                         .tooltip(move |window, cx| {
                             gpui_kit::component::tooltip::Tooltip::new(why.clone())
                                 .build(window, cx)
@@ -335,6 +342,13 @@ impl Render for ShellPanel {
             bar = bar.child(
                 h_flex()
                     .id("shell-option-meta")
+                    .role(Role::Switch)
+                    .aria_label("Option as Meta")
+                    .aria_toggled(if meta {
+                        accesskit::Toggled::True
+                    } else {
+                        accesskit::Toggled::False
+                    })
                     .h(px(28.))
                     .px(px(10.))
                     .gap(px(6.))
@@ -439,11 +453,11 @@ impl Render for ShellPanel {
             .child(bar)
             .when_some(status, |d, (text, color)| {
                 d.child(
-                    div()
+                    LiveRegion::new(("shell-status", cx.entity_id()), text)
+                        .when(color == WARNING, |r| r.assertive())
                         .text_size(px(12.5))
                         .text_color(c(color))
-                        .line_clamp(2)
-                        .child(text),
+                        .line_clamp(2),
                 )
             })
             .child(div().flex_1().min_h_0().child(body))
@@ -454,23 +468,28 @@ impl Render for ShellPanel {
 fn open_debug(panel: Entity<ShellPanel>, target: String, window: &mut Window, cx: &mut App) {
     let form = cx.new(|cx| DebugForm::new(panel, target, window, cx));
     let first = Cell::new(true);
-    window.open_dialog(cx, move |dialog, window, cx| {
-        if first.replace(false) {
-            let input = form.read(cx).image.clone();
-            input.update(cx, |i, cx| i.focus(window, cx));
+    let id = window.open_dialog(cx, {
+        let form = form.clone();
+        move |dialog, window, cx| {
+            if first.replace(false) {
+                let input = form.read(cx).image.clone();
+                input.update(cx, |i, cx| i.focus(window, cx));
+            }
+            dialog
+                .title("Add a debug container?")
+                .w(px(520.))
+                .on_ok(|_, _, _| false)
+                .child(form.clone())
         }
-        dialog
-            .title("Add a debug container?")
-            .w(px(520.))
-            .on_ok(|_, _, _| false)
-            .child(form.clone())
     });
+    form.update(cx, |f, _| f.dialog_id = Some(id));
 }
 
 struct DebugForm {
     panel: Entity<ShellPanel>,
     target: String,
     image: Entity<InputState>,
+    dialog_id: Option<DialogId>,
     _sub: Subscription,
 }
 
@@ -499,7 +518,14 @@ impl DebugForm {
             panel,
             target,
             image,
+            dialog_id: None,
             _sub: sub,
+        }
+    }
+
+    fn close(&self, window: &mut Window, cx: &mut App) {
+        if let Some(id) = self.dialog_id {
+            window.close_dialog_by_id(id, cx);
         }
     }
 
@@ -513,7 +539,7 @@ impl DebugForm {
             let target = self.target.clone();
             self.panel
                 .update(cx, |p, cx| p.start_debug(image, target, window, cx));
-            window.close_dialog(cx);
+            self.close(window, cx);
         }
     }
 }
@@ -542,9 +568,10 @@ impl Render for DebugForm {
                     .w_full()
                     .justify_end()
                     .gap(px(8.))
-                    .child(btn("debug-cancel", "Cancel").on_click(|_, window, cx| {
-                        window.close_dialog(cx);
-                    }))
+                    .child(
+                        btn("debug-cancel", "Cancel")
+                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+                    )
                     .child(if ok {
                         primary_btn("debug-ok", "Add debug container")
                             .on_click(cx.listener(|this, _, window, cx| this.start(window, cx)))

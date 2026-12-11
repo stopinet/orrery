@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::input::{
     Editor, EditorState, Input, InputEvent, InputState, LineDecorationCollection,
 };
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -538,8 +539,16 @@ impl ApplyPage {
             let id = info.id.clone();
             let on = target.as_ref() == Some(&id);
             let usable = info.state.is_usable();
+            let chip_label = if id.is_production() {
+                format!("{id} (production)")
+            } else {
+                id.to_string()
+            };
             let chip = h_flex()
                 .id(SharedString::from(format!("apply-cluster-{id}")))
+                .role(Role::Button)
+                .aria_label(chip_label)
+                .aria_selected(on)
                 .h(px(26.))
                 .px(px(8.))
                 .gap(px(6.))
@@ -683,7 +692,7 @@ impl ApplyPage {
                 }
                 Stage::Applying(_) => {
                     bar = bar.child(disabled_btn("apply-go", "Applying…").h(px(30.)));
-                    String::new()
+                    "Applying changes to the cluster".into()
                 }
                 Stage::Done(results) => {
                     bar = bar.child(btn("apply-back", "Back to editing").h(px(30.)).on_click(
@@ -702,6 +711,10 @@ impl ApplyPage {
             Stage::Checked(r) | Stage::Applying(r) => Some(r.cluster.clone()),
             _ => self.target(cx),
         };
+        let urgent = matches!(
+            &self.stage,
+            Stage::Done(results) if results.iter().any(|(_, r)| r.is_err())
+        );
         bar.child(div().flex_1())
             .when(cluster.is_some_and(|c| c.is_production()), |d| {
                 d.child(
@@ -711,7 +724,12 @@ impl ApplyPage {
                         .child("Production"),
                 )
             })
-            .child(div().text_size(px(12.)).text_color(c(LABEL)).child(note))
+            .child(
+                LiveRegion::new(("apply-status", self.pane), note)
+                    .when(urgent, |r| r.assertive())
+                    .text_size(px(12.))
+                    .text_color(c(LABEL)),
+            )
             .into_any_element()
     }
 
@@ -736,7 +754,12 @@ impl ApplyPage {
                 .bg(c(DANGER_BG))
                 .text_size(px(12.5))
                 .text_color(c(DANGER_TEXT))
-                .child(div().flex_1().min_w_0().child(why))
+                .child(
+                    LiveRegion::new(("apply-error", self.pane), why)
+                        .assertive()
+                        .flex_1()
+                        .min_w_0(),
+                )
                 .when_some(cluster.filter(|_| locked), |d, id| {
                     d.child(
                         btn("apply-unlock-again", "Allow changes…")
@@ -795,7 +818,10 @@ impl ApplyPage {
                         },
                     )
                     .when(has_diff, |d| {
-                        d.cursor_pointer()
+                        d.role(Role::Button)
+                            .aria_label(format!("{}: {}", o.label(), item.checked.label))
+                            .aria_expanded(item.open)
+                            .cursor_pointer()
                             .hover(|s| s.bg(c(SELECTED_BG)))
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle(ix, cx)))
                     });

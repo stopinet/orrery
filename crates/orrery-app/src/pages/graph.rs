@@ -925,24 +925,30 @@ impl Render for GraphPanel {
                     .child(format!("{:.0}%", z * 100.)),
             )
             .child(
-                zoom_btn("graph-zoom-out", "−").on_click(cx.listener(|this, _, _, cx| {
-                    let c = this.center();
-                    this.set_zoom(this.view.zoom / 1.25, c);
-                    cx.notify();
-                })),
+                zoom_btn("graph-zoom-out", "−")
+                    .aria_label("Zoom out")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let c = this.center();
+                        this.set_zoom(this.view.zoom / 1.25, c);
+                        cx.notify();
+                    })),
             )
             .child(
-                zoom_btn("graph-zoom-in", "+").on_click(cx.listener(|this, _, _, cx| {
-                    let c = this.center();
-                    this.set_zoom(this.view.zoom * 1.25, c);
-                    cx.notify();
-                })),
+                zoom_btn("graph-zoom-in", "+")
+                    .aria_label("Zoom in")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let c = this.center();
+                        this.set_zoom(this.view.zoom * 1.25, c);
+                        cx.notify();
+                    })),
             )
             .child(
-                zoom_btn("graph-fit", "Fit").on_click(cx.listener(move |this, _, _, cx| {
-                    this.view.fitted = false;
-                    cx.notify();
-                })),
+                zoom_btn("graph-fit", "Fit")
+                    .aria_label("Fit graph to view")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.view.fitted = false;
+                        cx.notify();
+                    })),
             );
 
         div()

@@ -100,8 +100,11 @@ fn styled_btn(
     border: u32,
     fg: u32,
 ) -> Stateful<Div> {
+    let label = label.into();
     h_flex()
         .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
         .flex_none()
         .gap(px(8.))
         .h(px(32.))
@@ -116,7 +119,7 @@ fn styled_btn(
         .whitespace_nowrap()
         .cursor_pointer()
         .hover(move |s| s.bg(c(hover)))
-        .child(label.into())
+        .child(label)
 }
 
 /// Small grey caption (`.k` in the design).

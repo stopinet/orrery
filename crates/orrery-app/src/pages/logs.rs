@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::popover::Popover;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -817,6 +818,11 @@ impl LogsPanel {
 
     fn toggle_btn(id: &'static str, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
         btn(id, label)
+            .aria_toggled(if on {
+                accesskit::Toggled::True
+            } else {
+                accesskit::Toggled::False
+            })
             .h(px(30.))
             .when(on, |b| b.bg(c(SELECTED_BG)).border_color(c(ACCENT)))
     }
@@ -861,6 +867,8 @@ impl LogsPanel {
             .trigger(
                 Button::new("container-picker-btn")
                     .ghost()
+                    .accessibility_label(format!("Container: {selected_label}"))
+                    .aria_expanded(self.container_open)
                     .h(px(30.))
                     .px(px(12.))
                     .rounded(px(8.))
@@ -891,9 +899,15 @@ impl LogsPanel {
                         .map(|c| c.name.clone())
                         .unwrap_or_else(|| "All containers".into());
                     let tag = entry.as_ref().and_then(|c| c.tag());
+                    let item_aria = match tag {
+                        Some(t) => format!("{name} ({t})"),
+                        None => name.clone(),
+                    };
                     list = list.child(
                         h_flex()
                             .id(SharedString::from(format!("ctr-{name}")))
+                            .role(Role::Button)
+                            .aria_label(item_aria)
                             .h(px(26.))
                             .px(px(8.))
                             .gap(px(6.))
@@ -1038,6 +1052,16 @@ impl LogsPanel {
                         "○ Follow"
                     },
                 )
+                .aria_label(if following {
+                    "Following logs"
+                } else {
+                    "Follow logs"
+                })
+                .aria_toggled(if following {
+                    accesskit::Toggled::True
+                } else {
+                    accesskit::Toggled::False
+                })
                 .h(px(30.))
                 .when(following, |b| {
                     b.bg(c(OK_BG)).border_color(c(OK_BORDER)).text_color(c(OK))
@@ -1083,6 +1107,13 @@ impl LogsPanel {
             row = row.child(
                 h_flex()
                     .id(SharedString::from(format!("logpod-{pod}")))
+                    .role(Role::Button)
+                    .aria_label(format!("Pod {pod}{}", if gone { " (deleted)" } else { "" }))
+                    .aria_toggled(if hidden {
+                        accesskit::Toggled::False
+                    } else {
+                        accesskit::Toggled::True
+                    })
                     .gap(px(6.))
                     .h(px(24.))
                     .px(px(8.))
@@ -1123,6 +1154,8 @@ impl LogsPanel {
             row = row.child(
                 div()
                     .id("logpods-all")
+                    .role(Role::Button)
+                    .aria_label("Show all pods")
                     .px(px(4.))
                     .text_color(c(LINK))
                     .cursor_pointer()
@@ -1144,11 +1177,60 @@ impl LogsPanel {
     }
 }
 
+/// Accessible stream status announcement (changes only on stream/mode changes,
+/// not on every incoming log line).
+fn stream_status_announcement(
+    has_session: bool,
+    is_pod: bool,
+    pod_count: usize,
+    sources: usize,
+    previous: bool,
+    following: bool,
+) -> String {
+    if has_session && pod_count == 0 && !is_pod {
+        return "No pods yet. Their logs show here as they start.".into();
+    }
+    let mode = if previous {
+        "previous instance"
+    } else if following {
+        "following"
+    } else {
+        "paused"
+    };
+    format!(
+        "{sources} {} · {mode}",
+        if sources == 1 { "stream" } else { "streams" }
+    )
+}
+
+/// Accessible search/filter match announcement (empty when not filtering so
+/// live log growth stays silent).
+fn search_status_announcement(filtering: bool, matches: usize) -> String {
+    if !filtering {
+        return String::new();
+    }
+    format!(
+        "{} matching {}",
+        crate::pages::hub::fmt_count(matches),
+        if matches == 1 { "line" } else { "lines" }
+    )
+}
+
 impl Render for LogsPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         let sources = self.session.as_ref().map(|s| s.sources.len()).unwrap_or(0);
         let retained = self.buffer.as_ref().map(|b| b.len()).unwrap_or(0);
+        let following = self.follow && self.list.is_following_tail();
+        let stream_status = stream_status_announcement(
+            self.session.is_some(),
+            self.is_pod(),
+            self.pods.len(),
+            sources,
+            self.previous,
+            following,
+        );
+        let search_status = search_status_announcement(self.filtering(), self.matches.len());
         let errors_note = if !self.filtering() {
             format!(
                 "{sources} {} · {} lines",
@@ -1163,6 +1245,7 @@ impl Render for LogsPanel {
             )
         };
         v_flex()
+            .relative()
             .size_full()
             .min_w_0()
             .border_1()
@@ -1171,6 +1254,18 @@ impl Render for LogsPanel {
             .bg(c(CODE))
             .overflow_hidden()
             .child(self.render_toolbar(cx))
+            .child(
+                LiveRegion::new(("logs-stream-status", cx.entity_id()), stream_status)
+                    .absolute()
+                    .size_0()
+                    .overflow_hidden(),
+            )
+            .child(
+                LiveRegion::new(("logs-search-status", cx.entity_id()), search_status)
+                    .absolute()
+                    .size_0()
+                    .overflow_hidden(),
+            )
             .when(self.pods.len() > 1, |d| d.child(self.render_pods(cx)))
             .when(
                 self.session.is_some() && self.pods.is_empty() && !self.is_pod(),
@@ -1217,8 +1312,8 @@ impl Render for LogsPanel {
 #[cfg(test)]
 mod tests {
     use super::{
-        Changes, Streamed, changes, collect_containers, replica_count, replica_pods, short_pod,
-        sources_for,
+        Changes, Streamed, changes, collect_containers, replica_count, replica_pods,
+        search_status_announcement, short_pod, sources_for, stream_status_announcement,
     };
     use orrery_core::object::OwnerRef;
     use orrery_core::{Kind, Object, ObjectKey};
@@ -1409,5 +1504,29 @@ mod tests {
             changes(&pods, &HashSet::new(), &["a", "b", "c"], 20),
             Changes::default()
         );
+    }
+
+    #[test]
+    fn live_region_announcements_avoid_line_count_churn() {
+        assert_eq!(
+            stream_status_announcement(true, false, 0, 0, false, true),
+            "No pods yet. Their logs show here as they start."
+        );
+        assert_eq!(
+            stream_status_announcement(true, true, 1, 1, false, true),
+            "1 stream · following"
+        );
+        assert_eq!(
+            stream_status_announcement(true, false, 2, 3, false, false),
+            "3 streams · paused"
+        );
+        assert_eq!(
+            stream_status_announcement(true, true, 1, 1, true, false),
+            "1 stream · previous instance"
+        );
+        assert_eq!(search_status_announcement(false, 42), "");
+        assert_eq!(search_status_announcement(true, 1), "1 matching line");
+        assert_eq!(search_status_announcement(true, 0), "0 matching lines");
+        assert_eq!(search_status_announcement(true, 12), "12 matching lines");
     }
 }

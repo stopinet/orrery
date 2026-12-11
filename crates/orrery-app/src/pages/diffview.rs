@@ -102,6 +102,11 @@ impl DiffView {
             .whitespace_nowrap();
         match *row {
             Row::Collapsed { old, count, .. } => line
+                .role(Role::Button)
+                .aria_label(format!(
+                    "Expand {count} unchanged {}",
+                    if count == 1 { "line" } else { "lines" }
+                ))
                 .bg(c(NEUTRAL_BG))
                 .text_color(c(MUTED))
                 .cursor_pointer()

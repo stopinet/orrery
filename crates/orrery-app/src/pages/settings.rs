@@ -33,6 +33,7 @@ impl SettingsPage {
                     SharedString::from(format!("theme-{}", mode.as_str())),
                     mode.label(),
                 )
+                .aria_selected(on)
                 .h(px(32.))
                 .px(px(14.))
                 .when(on, |b| b.bg(c(SELECTED_BG)).border_color(c(ACCENT)))
@@ -239,6 +240,13 @@ impl SettingsPage {
                             "settings-restore-forwards",
                             if restoring { "On" } else { "Off" },
                         )
+                        .role(Role::Switch)
+                        .aria_label("Restore port forwards at start")
+                        .aria_toggled(if restoring {
+                            accesskit::Toggled::True
+                        } else {
+                            accesskit::Toggled::False
+                        })
                         .h(px(30.))
                         .px(px(14.))
                         .when(restoring, |b| b.bg(c(SELECTED_BG)).border_color(c(ACCENT)))
@@ -285,6 +293,7 @@ impl SettingsPage {
                             .gap(px(6.))
                             .child(
                                 btn(SharedString::from(format!("{id}-copy")), "Copy")
+                                    .aria_label(format!("Copy {label}"))
                                     .h(px(28.))
                                     .on_click(move |_, window, cx| {
                                         crate::export::copy_text(
@@ -297,6 +306,7 @@ impl SettingsPage {
                             )
                             .child(
                                 btn(SharedString::from(format!("{id}-reveal")), "Reveal")
+                                    .aria_label(format!("Reveal {label}"))
                                     .h(px(28.))
                                     .on_click(move |_, _, cx| {
                                         cx.reveal_path(&p);

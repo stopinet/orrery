@@ -14,6 +14,7 @@
 //! every other change.
 
 use gpui_kit::component::diff::{DiffMode, DiffState};
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::{WindowExt as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -161,6 +162,7 @@ impl DetailPage {
                 let why = SharedString::from(why);
                 disabled_btn("yaml-edit", "Edit")
                     .h(px(30.))
+                    .aria_description(why.clone())
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(why.clone()).build(window, cx)
                     })
@@ -176,6 +178,7 @@ impl DetailPage {
     fn start_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self._syntax_task = None;
         set_error_location(&self.error_decorations, &self.editor, None, cx);
+        self.yaml_saved_notice = None;
         self.edit = Some(Editing {
             base: Value::Null,
             stage: Stage::Starting,
@@ -344,6 +347,7 @@ impl DetailPage {
                         p.edit = None;
                         p._syntax_task = None;
                         set_error_location(&p.error_decorations, &p.editor, None, cx);
+                        p.yaml_saved_notice = Some(format!("Saved {what}"));
                         window.push_notification(Notification::success(what).title("Saved"), cx);
                         p.fetch_yaml(window, cx);
                     }
@@ -419,7 +423,7 @@ impl DetailPage {
         let note: String = match &e.stage {
             Stage::Starting => {
                 bar = bar.child(disabled_btn("yaml-review", "Loading…").h(px(30.)));
-                String::new()
+                "Fetching the object to edit".into()
             }
             Stage::Typing => {
                 bar = bar.child(
@@ -468,7 +472,7 @@ impl DetailPage {
             }
             Stage::Saving(_) => {
                 bar = bar.child(disabled_btn("yaml-save", "Saving…").h(px(30.)));
-                String::new()
+                "Saving changes to the cluster".into()
             }
         };
         bar.child(div().flex_1())
@@ -480,7 +484,11 @@ impl DetailPage {
                         .child("Production"),
                 )
             })
-            .child(div().text_size(px(12.)).text_color(c(LABEL)).child(note))
+            .child(
+                LiveRegion::new(("yaml-edit-status", self.pane), note)
+                    .text_size(px(12.))
+                    .text_color(c(LABEL)),
+            )
             .into_any_element()
     }
 
@@ -504,7 +512,12 @@ impl DetailPage {
                 .bg(c(DANGER_BG))
                 .text_size(px(12.5))
                 .text_color(c(DANGER_TEXT))
-                .child(div().flex_1().min_w_0().child(why))
+                .child(
+                    LiveRegion::new(("yaml-edit-error", self.pane), why)
+                        .assertive()
+                        .flex_1()
+                        .min_w_0(),
+                )
                 .when(locked, |d| {
                     d.child(
                         btn("yaml-unlock-again", "Allow changes…")

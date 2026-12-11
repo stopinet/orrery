@@ -279,6 +279,9 @@ impl OrreryApp {
                 row = row.child(
                     div()
                         .id("pane-divider")
+                        .role(Role::Splitter)
+                        .aria_label("Resize split panes")
+                        .aria_orientation(accesskit::Orientation::Vertical)
                         .w(px(DIVIDER))
                         .h_full()
                         .flex_none()
@@ -311,14 +314,25 @@ impl OrreryApp {
     }
 
     /// One of two panes: a header naming its page, with close.
-    fn render_pane(&self, i: usize, active: bool, view: AnyView, cx: &mut Context<Self>) -> Div {
-        let title = self
-            .state
-            .read(cx)
-            .panes
-            .page(i)
-            .map(|p| p.title())
-            .unwrap_or_default();
+    fn render_pane(
+        &self,
+        i: usize,
+        active: bool,
+        view: AnyView,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (pane_id, title) = {
+            let panes = &self.state.read(cx).panes;
+            (
+                panes.id(i).unwrap_or(i as u64),
+                panes.page(i).map(|p| p.title()).unwrap_or_default(),
+            )
+        };
+        let close_label: SharedString = if title.is_empty() {
+            "Close this pane".into()
+        } else {
+            format!("Close {title} pane").into()
+        };
         let header = h_flex()
             .h(px(26.))
             .flex_none()
@@ -339,6 +353,8 @@ impl OrreryApp {
             .child(
                 div()
                     .id(("pane-close", i))
+                    .role(Role::Button)
+                    .aria_label(close_label)
                     .w(px(20.))
                     .h(px(20.))
                     .flex()
@@ -359,6 +375,7 @@ impl OrreryApp {
                     })),
             );
         v_flex()
+            .id(("pane", pane_id))
             .min_w_0()
             .h_full()
             // What does not fit stays in the pane.
