@@ -24,6 +24,7 @@ mod terminal;
 mod theme;
 mod throttle;
 mod titlebar;
+mod tooltip;
 mod widgets;
 // The Windows resource writer of build.rs, compiled here for its tests.
 #[cfg(test)]
@@ -76,6 +77,7 @@ fn main() {
         .run(|cx| {
             let loaded_settings = settings::load();
             gpui_kit::init(cx);
+            tooltip::init(cx);
             theme::install(loaded_settings.theme, cx);
             settings::init(loaded_settings.clone(), cx);
 

@@ -29,6 +29,7 @@ use crate::pages::yaml_editor::{
     render_diff_surface, set_error_location,
 };
 use crate::theme::*;
+use crate::tooltip::TooltipExt as _;
 use crate::widgets::*;
 
 /// The YAML tab while its object is being edited.
@@ -163,9 +164,7 @@ impl DetailPage {
                 disabled_btn("yaml-edit", "Edit")
                     .h(px(30.))
                     .aria_description(why.clone())
-                    .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(why.clone()).build(window, cx)
-                    })
+                    .tooltip_text(why)
                     .into_any_element()
             }
             None => btn("yaml-edit", "Edit")

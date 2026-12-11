@@ -18,6 +18,7 @@ use crate::nav::Page;
 use crate::state::{AppState, StoreTick};
 use crate::theme::*;
 use crate::throttle::{REBUILD_EVERY, Throttled};
+use crate::tooltip::TooltipExt as _;
 use crate::widgets::*;
 
 /// Node size and gaps at zoom 1.
@@ -362,11 +363,7 @@ impl GraphPanel {
         });
         div()
             .id(("graph-node", i))
-            .when_some(failed, |d, err| {
-                d.tooltip(move |window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(err.clone()).build(window, cx)
-                })
-            })
+            .when_some(failed, |d, err| d.tooltip_text(err))
             .absolute()
             .left(px(x * z) + self.view.pan.x)
             .top(px(y * z) + self.view.pan.y)

@@ -8,6 +8,7 @@ use orrery_core::gauge::{Gauge, GaugeLevel};
 use orrery_core::view::{GaugeKind, Tone};
 
 use crate::theme::*;
+use crate::tooltip::TooltipExt as _;
 
 pub fn mono() -> Div {
     div().font_family(MONO_FONT)
@@ -241,9 +242,7 @@ pub fn gauge_cell(id: impl Into<ElementId>, gauge: Option<Gauge>, kind: GaugeKin
                         .whitespace_nowrap()
                         .child(kind.format(g.usage)),
                 )
-                .tooltip(move |window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                })
+                .tooltip_text(tip)
                 .into_any_element()
         }
     }

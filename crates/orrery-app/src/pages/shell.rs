@@ -25,6 +25,7 @@ use crate::actions::open_unlock;
 use crate::state::AppState;
 use crate::terminal::TerminalView;
 use crate::theme::*;
+use crate::tooltip::TooltipExt as _;
 use crate::widgets::*;
 
 pub struct ShellPanel {
@@ -276,10 +277,7 @@ impl Render for ShellPanel {
                     disabled_btn("shell-open", label)
                         .h(px(28.))
                         .aria_description(why.clone())
-                        .tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(why.clone())
-                                .build(window, cx)
-                        })
+                        .tooltip_text(why)
                         .into_any_element()
                 }
                 (None, false) => disabled_btn("shell-open", label)
@@ -320,10 +318,7 @@ impl Render for ShellPanel {
                     disabled_btn("shell-debug", "Debug container…")
                         .h(px(28.))
                         .aria_description(why.clone())
-                        .tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(why.clone())
-                                .build(window, cx)
-                        })
+                        .tooltip_text(why)
                         .into_any_element()
                 }
             });
@@ -364,14 +359,11 @@ impl Render for ShellPanel {
                     } else {
                         "Option as Meta: off"
                     })
-                    .tooltip(|window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(
-                            "On: Option+letter sends Escape and the letter (word moves in \
-                             bash). Off: Option types the character your layout makes, \
-                             such as [ or @.",
-                        )
-                        .build(window, cx)
-                    })
+                    .tooltip_text(
+                        "On: Option+letter sends Escape and the letter (word moves in \
+                         bash). Off: Option types the character your layout makes, \
+                         such as [ or @.",
+                    )
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.set_global(crate::terminal::OptionAsMeta(!meta));
                         cx.notify();

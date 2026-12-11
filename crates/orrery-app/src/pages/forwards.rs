@@ -16,7 +16,6 @@ use gpui_kit::component::dialog::DialogId;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -28,6 +27,7 @@ use crate::nav::Page;
 use crate::saved_forwards;
 use crate::state::AppState;
 use crate::theme::*;
+use crate::tooltip::TooltipExt as _;
 use crate::widgets::*;
 
 /// A port to offer: its number, name, and the container that declares it
@@ -120,7 +120,7 @@ pub fn ports_card(state: &Entity<AppState>, obj: &Object, cx: &App) -> Option<Di
                     ))
                     .aria_label(format!("Forward port {port}"))
                     .aria_description(why.clone())
-                    .tooltip(move |window, cx| Tooltip::new(why.clone()).build(window, cx)),
+                    .tooltip_text(why),
                 )
             }
             (None, None) => {
@@ -131,12 +131,9 @@ pub fn ports_card(state: &Entity<AppState>, obj: &Object, cx: &App) -> Option<Di
                     .child(
                         small(btn(SharedString::from(format!("fwd-{port}")), "Forward"))
                             .aria_label(format!("Forward port {port}"))
-                            .tooltip(move |window, cx| {
-                                Tooltip::new(format!(
-                                    "Forward from local port {port} (another if it is taken)"
-                                ))
-                                .build(window, cx)
-                            })
+                            .tooltip_text(format!(
+                                "Forward from local port {port} (another if it is taken)"
+                            ))
                             .on_click(move |_, window, cx| {
                                 if let Err(e) = start(&s1, &k1, port, None, cx) {
                                     let note = Notification::error(e)
@@ -149,10 +146,7 @@ pub fn ports_card(state: &Entity<AppState>, obj: &Object, cx: &App) -> Option<Di
                     .child(
                         small(btn(SharedString::from(format!("fwd-at-{port}")), "…"))
                             .aria_label(format!("Forward port {port} from a chosen local port"))
-                            .tooltip(|window, cx| {
-                                Tooltip::new("Forward from a local port you choose")
-                                    .build(window, cx)
-                            })
+                            .tooltip_text("Forward from a local port you choose")
                             .on_click(move |_, window, cx| {
                                 open_local_port(s2.clone(), k2.clone(), port, window, cx)
                             }),

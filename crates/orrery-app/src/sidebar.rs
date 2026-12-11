@@ -15,6 +15,7 @@ use crate::assets::ORBIT_ICON;
 use crate::nav::{Page, SidebarItem};
 use crate::state::AppState;
 use crate::theme::*;
+use crate::tooltip::TooltipExt as _;
 use crate::widgets::mono;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -296,10 +297,7 @@ impl Sidebar {
                             .text_color(c(TEXT_SOFT))
                             .cursor_pointer()
                             .hover(|s| s.bg(c(0x12171E)))
-                            .tooltip(|window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new("Add a kubeconfig file")
-                                    .build(window, cx)
-                            })
+                            .tooltip_text("Add a kubeconfig file")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 crate::settings::prompt_add_kubeconfig(
                                     this.state.clone(),

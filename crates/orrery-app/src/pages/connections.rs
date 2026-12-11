@@ -9,6 +9,7 @@ use orrery_core::SessionState;
 use crate::sidebar::state_color;
 use crate::state::AppState;
 use crate::theme::*;
+use crate::tooltip::TooltipExt as _;
 use crate::widgets::*;
 
 pub struct ConnectionsPage {
@@ -57,13 +58,10 @@ impl ConnectionsPage {
             } else {
                 "Restore at start: off"
             })
-            .tooltip(|window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(
-                    "On: forwards you start are started again, on the same local ports, \
-                     the next time Orrery starts.",
-                )
-                .build(window, cx)
-            })
+            .tooltip_text(
+                "On: forwards you start are started again, on the same local ports, \
+                 the next time Orrery starts.",
+            )
             .on_click(move |_, _, cx| {
                 crate::saved_forwards::toggle_restore(&manager, cx);
             });

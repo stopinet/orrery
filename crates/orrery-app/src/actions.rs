@@ -25,6 +25,7 @@ use orrery_core::{ClusterId, Object};
 
 use crate::state::AppState;
 use crate::theme::*;
+use crate::tooltip::TooltipExt as _;
 use crate::widgets::*;
 
 /// The header's right side: a production badge with its Allow / Lock switch
@@ -117,9 +118,7 @@ pub fn arg_btn(
     match why_not(state, obj, action, cx) {
         Some(why) => disabled_btn(id, label)
             .aria_description(why.clone())
-            .tooltip(move |window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(why.clone()).build(window, cx)
-            }),
+            .tooltip_text(why),
         None => {
             let state = state.clone();
             let obj = obj.clone();

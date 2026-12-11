@@ -16,6 +16,7 @@ use crate::rewatch::Rewatch;
 use crate::state::{AppState, StoreTick};
 use crate::theme::*;
 use crate::throttle::{REBUILD_EVERY, Throttled};
+use crate::tooltip::TooltipExt as _;
 use crate::widgets::*;
 
 /// The selected clusters and each one's served signature.
@@ -177,9 +178,7 @@ impl FluxPage {
             issue = issue.child(trail).child(
                 div()
                     .id(("flux-detail", i))
-                    .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(full.clone()).build(window, cx)
-                    })
+                    .tooltip_text(full)
                     .text_size(px(12.))
                     .text_color(c(DANGER_TEXT))
                     .overflow_hidden()

@@ -13,7 +13,6 @@ use gpui_kit::component::popover::Popover;
 use gpui_kit::component::table::{
     Column, ColumnSort, DataTable, TableDelegate, TableEvent, TableState,
 };
-use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -28,6 +27,7 @@ use orrery_core::{ClusterId, Kind, Object, ObjectKey, Store};
 use crate::nav::Page;
 use crate::state::{AppState, StoreTick, TableMemory};
 use crate::theme::*;
+use crate::tooltip::TooltipExt as _;
 use crate::widgets::*;
 
 enum PinAction {
@@ -1094,7 +1094,7 @@ impl ResourcesPage {
                                     this.toggle_pin(key.clone(), cx);
                                 }))
                         })
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .tooltip_text(tip)
                         .child(if is_pinned { "Unpin row" } else { "Pin row" }),
                 );
             }
@@ -1120,9 +1120,7 @@ impl ResourcesPage {
                         .cursor_pointer()
                         .hover(|s| s.bg(c(ACTIVE_ITEM_BG)))
                         .on_click(cx.listener(|this, _, _, cx| this.clear_pins(cx)))
-                        .tooltip(|window, cx| {
-                            Tooltip::new("Unpin all manually pinned rows").build(window, cx)
-                        })
+                        .tooltip_text("Unpin all manually pinned rows")
                         .child(format!("{n} pinned"))
                         .child(div().text_color(c(MUTED)).child("×")),
                 );
@@ -1162,7 +1160,7 @@ impl ResourcesPage {
                         .cursor_pointer()
                         .hover(|s| s.text_color(c(TEXT)))
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_pin_problems(cx)))
-                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        .tooltip_text(tip)
                         .child(
                             div()
                                 .size(px(6.))
