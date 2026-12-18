@@ -129,7 +129,7 @@ jobs:
           name: notices
           path: target
       - name: Install WiX
-        run: dotnet tool install --global wix --version 5.0.2
+        run: dotnet tool install --global wix --version 7.0.1
       - name: MSI and zip
         shell: pwsh
         run: |
