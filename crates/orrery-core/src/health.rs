@@ -46,11 +46,11 @@ pub struct Capacity {
 impl Capacity {
     pub fn used_fraction(&self) -> Option<f64> {
         let u = self.used?;
-        (self.allocatable > 0).then(|| u as f64 / self.allocatable as f64)
+        (self.allocatable > 0).then_some(u as f64 / self.allocatable as f64)
     }
 
     pub fn requested_fraction(&self) -> Option<f64> {
-        (self.allocatable > 0).then(|| self.requested as f64 / self.allocatable as f64)
+        (self.allocatable > 0).then_some(self.requested as f64 / self.allocatable as f64)
     }
 }
 
