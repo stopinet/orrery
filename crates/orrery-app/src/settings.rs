@@ -53,11 +53,23 @@ impl ThemeMode {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub theme: ThemeMode,
     /// Additional kubeconfig files merged after `KUBECONFIG` / `~/.kube/config`.
     pub extra_kubeconfigs: Vec<PathBuf>,
+    /// Whether Orrery checks for (and stages) updates automatically in the background.
+    pub auto_update: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeMode::default(),
+            extra_kubeconfigs: Vec::new(),
+            auto_update: true,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -93,6 +105,29 @@ pub fn extra_kubeconfigs(cx: &App) -> Vec<PathBuf> {
     cx.try_global::<SettingsGlobal>()
         .map(|g| g.data.extra_kubeconfigs.clone())
         .unwrap_or_default()
+}
+
+pub fn auto_update(cx: &App) -> bool {
+    cx.try_global::<SettingsGlobal>()
+        .map(|g| g.data.auto_update)
+        .unwrap_or(true)
+}
+
+pub fn set_auto_update(enabled: bool, cx: &mut App) {
+    let changed = {
+        let g = cx.default_global::<SettingsGlobal>();
+        if g.data.auto_update == enabled {
+            false
+        } else {
+            g.data.auto_update = enabled;
+            true
+        }
+    };
+    if changed {
+        persist(cx);
+    }
+    crate::updater::set_auto_update(enabled, cx);
+    cx.refresh_windows();
 }
 
 pub fn set_theme(mode: ThemeMode, window: &Window, cx: &mut App) {
@@ -260,6 +295,7 @@ pub fn serialize(settings: &Settings) -> String {
     let doc = json!({
         "theme": settings.theme.as_str(),
         "extra_kubeconfigs": paths,
+        "auto_update": settings.auto_update,
     });
     serde_json::to_string_pretty(&doc).unwrap_or_default() + "\n"
 }
@@ -284,9 +320,11 @@ pub fn parse(text: &str) -> Settings {
             }
         }
     }
+    let auto_update = doc["auto_update"].as_bool().unwrap_or(true);
     Settings {
         theme,
         extra_kubeconfigs,
+        auto_update,
     }
 }
 
@@ -303,6 +341,7 @@ mod tests {
                 PathBuf::from("/home/user/.kube/work.yaml"),
                 PathBuf::from("/home/user/.kube/staging.yaml"),
             ],
+            auto_update: false,
         };
         assert_eq!(parse(&serialize(&s)), s);
     }
@@ -315,6 +354,7 @@ mod tests {
             Settings {
                 theme: ThemeMode::Dark,
                 extra_kubeconfigs: vec![PathBuf::from("/a"), PathBuf::from("/b")],
+                auto_update: true,
             }
         );
     }

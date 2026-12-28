@@ -38,6 +38,9 @@ enum Command {
     Split,
     ClosePane,
     OtherPane,
+    CheckForUpdates,
+    RestartToUpdate,
+    OpenReleasePage(String),
 }
 
 impl Command {
@@ -302,6 +305,32 @@ impl Palette {
             "Go to Settings",
             "page",
             Command::Go(Page::Settings),
+        ));
+        match crate::updater::state(cx) {
+            orrery_update::UpdateState::ReadyToRestart { version, .. } => {
+                out.push(CommandItem::new(
+                    format!("Restart to update to v{version}"),
+                    "update",
+                    Command::RestartToUpdate,
+                ));
+            }
+            orrery_update::UpdateState::UpdateAvailable {
+                version,
+                release_url,
+                ..
+            } => {
+                out.push(CommandItem::new(
+                    format!("Open release page for v{version}"),
+                    "update",
+                    Command::OpenReleasePage(release_url),
+                ));
+            }
+            _ => {}
+        }
+        out.push(CommandItem::new(
+            "Check for updates",
+            "update",
+            Command::CheckForUpdates,
         ));
         if s.panes.is_split() {
             out.push(CommandItem::new(
@@ -692,6 +721,23 @@ impl Palette {
                         });
                         return;
                     }
+                    Command::CheckForUpdates => {
+                        cx.emit(PaletteEvent::Close);
+                        window.defer(cx, move |window, cx| {
+                            crate::updater::check_now_with_toast(window, cx);
+                        });
+                        return;
+                    }
+                    Command::RestartToUpdate => {
+                        cx.emit(PaletteEvent::Close);
+                        window.defer(cx, move |window, cx| {
+                            crate::updater::restart_to_update(window, cx);
+                        });
+                        return;
+                    }
+                    Command::OpenReleasePage(url) => {
+                        cx.open_url(&url);
+                    }
                     cmd => state.update(cx, |s, cx| match cmd {
                         Command::Go(page) if beside => s.navigate_beside(page, cx),
                         Command::Go(page) => s.navigate(page, cx),
@@ -709,7 +755,11 @@ impl Palette {
                         Command::Retry(id) => s.manager.retry(&id),
                         Command::SignIn(id) => s.manager.sign_in(&id),
                         Command::Lock(id) => s.lock(&id, cx),
-                        Command::Act(..) | Command::AllowChanges(_) => {}
+                        Command::Act(..)
+                        | Command::AllowChanges(_)
+                        | Command::CheckForUpdates
+                        | Command::RestartToUpdate
+                        | Command::OpenReleasePage(_) => {}
                     }),
                 }
             }

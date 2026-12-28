@@ -25,6 +25,7 @@ mod theme;
 mod throttle;
 mod titlebar;
 mod tooltip;
+mod updater;
 mod widgets;
 // The Windows resource writer of build.rs, compiled here for its tests.
 #[cfg(test)]
@@ -51,6 +52,9 @@ pub static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock:
 
 fn main() {
     START.get_or_init(std::time::Instant::now);
+    if orrery_update::run_helper_if_asked() {
+        return;
+    }
     #[cfg(target_os = "macos")]
     let shell_env = {
         if shellenv::print_if_asked() {
@@ -60,6 +64,7 @@ fn main() {
         shellenv::import()
     };
     init_logging();
+    orrery_update::cleanup_stale_files();
     #[cfg(target_os = "macos")]
     match shell_env {
         shellenv::Outcome::FromTerminal => {}
@@ -80,6 +85,7 @@ fn main() {
             tooltip::init(cx);
             theme::install(loaded_settings.theme, cx);
             settings::init(loaded_settings.clone(), cx);
+            updater::init(loaded_settings.auto_update, cx);
 
             // "secondary" = cmd on macOS, ctrl elsewhere.
             #[cfg(target_os = "macos")]
@@ -116,7 +122,8 @@ fn main() {
                 orrery_kube::ClusterManager::start_with_extra(loaded_settings.extra_kubeconfigs);
             {
                 let manager = manager.clone();
-                cx.on_app_quit(move |_| {
+                cx.on_app_quit(move |cx| {
+                    updater::shutdown(cx);
                     let rx = manager.shutdown();
                     async move {
                         let _ = rx.await;

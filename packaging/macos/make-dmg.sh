@@ -47,6 +47,7 @@ fi
 plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --strict "$app"
+COPYFILE_DISABLE=1 tar -czf "$out/Orrery-$version-macos-arm64.tar.gz" -C "$stage" Orrery.app
 ln -s /Applications "$stage/Applications"
 hdiutil create -volname "Orrery" -srcfolder "$stage" -fs HFS+ -format UDZO -ov \
   "$out/Orrery-$version-macos-arm64.dmg"
