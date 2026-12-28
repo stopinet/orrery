@@ -70,9 +70,16 @@ Orrery reads `~/.kube/config` (or `KUBECONFIG`) out of the box and never writes 
 | --- | --- |
 | `KUBECONFIG` | Colon/semicolon-separated kubeconfig paths (merged like `kubectl`) |
 | `ORRERY_PRODUCTION` | Comma-separated words marking contexts as production (default: `prod,production,prd`; set empty to disable) |
-| `ORRERY_CONFIG_DIR` | Override config folder (`forwards.json`, `layout.json`) |
+| `ORRERY_CONFIG_DIR` | Override config folder (`forwards.json`, `layout.json`, `settings.json`) |
 | `ORRERY_LOG_DIR` | Override log folder (default: `~/.local/state/orrery`, `~/Library/Logs/Orrery`, `%LOCALAPPDATA%\Orrery\logs`) |
+| `ORRERY_DISABLE_AUTO_UPDATE` | Set to `1` (at runtime or compile time) to disable background self-updates |
 | `RUST_LOG` | Log filter (default: `orrery=info,orrery_kube=info,warn`) |
+
+## Auto-updates
+
+Signed releases check GitHub Releases for `latest.json` (verified with an embedded Ed25519 public key and per-asset SHA-256 checksums), download and stage updates in the background, and show a **Restart to update** button in the title bar. Package-manager installs (`.deb`, `.rpm`, Homebrew, Flatpak, Snap) stay notify-only. Toggle automatic checks in **Settings → Updates** or run **Check for updates** from the command palette.
+
+To enable signed auto-updates on releases, generate a keypair with `scripts/update-sign.sh keygen update-signing.pem` and store the PEM contents in the GitHub Actions repository secret `ORRERY_UPDATE_SIGNING_KEY`.
 
 ## Architecture
 
@@ -82,6 +89,7 @@ crates/
   orrery-core     Domain types, shared Store, view models, graphs, diffs
   orrery-kube     ClusterManager, per-context sessions, lazy watches, metrics, logs, exec, port-forward
   orrery-connect  ConnectionProvider trait and Direct provider
+  orrery-update   Background auto-updater (Ed25519/SHA-256 verification and per-OS staging)
 ```
 
 ## Development & testing

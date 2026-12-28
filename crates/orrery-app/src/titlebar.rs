@@ -7,10 +7,12 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Icon, Sizable as _, TitleBar, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use orrery_update::UpdateState;
 
 use crate::sidebar::{SIDEBAR_WIDTH, logo};
 use crate::state::AppState;
 use crate::theme::*;
+use crate::tooltip::TooltipExt as _;
 use crate::{GoBack, GoForward};
 
 /// Room for the traffic lights on macOS.
@@ -119,5 +121,115 @@ pub fn title_bar(state: &Entity<AppState>, cx: &App) -> TitleBar {
                     }),
                 ),
         )
-        .child(div().flex_1().h_full())
+        .child(
+            h_flex()
+                .flex_1()
+                .h_full()
+                .justify_end()
+                .pr(px(12.))
+                .children(update_badge(cx)),
+        )
+}
+
+fn update_badge(cx: &App) -> Option<AnyElement> {
+    match crate::updater::state(cx) {
+        UpdateState::Downloading {
+            version,
+            downloaded,
+            total,
+        } => {
+            let progress = crate::updater::format_progress(downloaded, total);
+            Some(
+                h_flex()
+                    .id("titlebar-update-progress")
+                    .occlude()
+                    .h(px(22.))
+                    .px(px(9.))
+                    .gap(px(6.))
+                    .rounded_full()
+                    .bg(c(CONTROL_BG))
+                    .border_1()
+                    .border_color(c(BORDER_SOFT))
+                    .text_size(px(11.5))
+                    .text_color(c(MUTED))
+                    .child(format!("Updating to v{version} ({progress})…"))
+                    .into_any_element(),
+            )
+        }
+        UpdateState::Installing { version } => Some(
+            h_flex()
+                .id("titlebar-update-installing")
+                .occlude()
+                .h(px(22.))
+                .px(px(9.))
+                .rounded_full()
+                .bg(c(CONTROL_BG))
+                .border_1()
+                .border_color(c(BORDER_SOFT))
+                .text_size(px(11.5))
+                .text_color(c(MUTED))
+                .child(format!("Installing v{version}…"))
+                .into_any_element(),
+        ),
+        UpdateState::ReadyToRestart { version, .. } => {
+            let label = format!("Restart to update v{version}");
+            Some(
+                h_flex()
+                    .id("titlebar-update-restart")
+                    .role(Role::Button)
+                    .aria_label(label.clone())
+                    .occlude()
+                    .h(px(22.))
+                    .px(px(10.))
+                    .gap(px(6.))
+                    .rounded_full()
+                    .bg(c(ACCENT))
+                    .hover(|s| s.bg(c(ACCENT_HOVER)))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(0xFFFFFF))
+                    .child(div().size(px(6.)).rounded_full().bg(c(0xFFFFFF)))
+                    .child(label)
+                    .tooltip_text("Click to restart Orrery and finish installing the update")
+                    .on_click(|_, window, cx| crate::updater::restart_to_update(window, cx))
+                    .into_any_element(),
+            )
+        }
+        UpdateState::UpdateAvailable {
+            version,
+            release_url,
+            reason,
+        } => {
+            let label = format!("Update v{version}");
+            Some(
+                h_flex()
+                    .id("titlebar-update-available")
+                    .role(Role::Button)
+                    .aria_label(label.clone())
+                    .occlude()
+                    .h(px(22.))
+                    .px(px(10.))
+                    .gap(px(6.))
+                    .rounded_full()
+                    .bg(c(PROVIDER_BG))
+                    .border_1()
+                    .border_color(c(BORDER))
+                    .hover(|s| s.bg(c(SELECTED_BG)))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(c(PROVIDER_FG))
+                    .child(div().size(px(6.)).rounded_full().bg(c(INFO)))
+                    .child(label)
+                    .tooltip_text(format!("Open release page. {}", reason.summary()))
+                    .on_click(move |_, _, cx| cx.open_url(&release_url))
+                    .into_any_element(),
+            )
+        }
+        UpdateState::Idle
+        | UpdateState::Checking
+        | UpdateState::UpToDate
+        | UpdateState::Failed(_) => None,
+    }
 }

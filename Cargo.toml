@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/orrery-app", "crates/orrery-core", "crates/orrery-kube", "crates/orrery-connect"]
+members = ["crates/orrery-app", "crates/orrery-core", "crates/orrery-kube", "crates/orrery-connect", "crates/orrery-update"]
 default-members = ["crates/orrery-app"]
 
 [workspace.package]
@@ -30,10 +30,17 @@ flate2 = "1"
 alacritty_terminal = "0.26"
 # Approved: parses the YAML typed in the YAML tab's editor.
 yaml-rust2 = { version = "0.13", default-features = false }
+# Approved: already in gpui-kit/kube dependency trees; used by orrery-update.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "stream"] }
+ring = "0.17"
+base64 = "0.22"
+hex = "0.4"
+semver = "1"
 
 orrery-core = { path = "crates/orrery-core" }
 orrery-kube = { path = "crates/orrery-kube" }
 orrery-connect = { path = "crates/orrery-connect" }
+orrery-update = { path = "crates/orrery-update" }
 
 [profile.release]
 lto = "thin"

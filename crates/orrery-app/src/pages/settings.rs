@@ -261,6 +261,206 @@ impl SettingsPage {
             ))
     }
 
+    fn render_updates(&self, cx: &App) -> Div {
+        let auto = crate::settings::auto_update(cx);
+        let state = crate::updater::state(cx);
+        let mode_summary = crate::updater::install_mode(cx)
+            .map(|m| m.summary())
+            .unwrap_or("Checks GitHub Releases for new versions.");
+        let version = crate::updater::CURRENT_VERSION;
+        let busy = matches!(
+            state,
+            orrery_update::UpdateState::Checking
+                | orrery_update::UpdateState::Downloading { .. }
+                | orrery_update::UpdateState::Installing { .. }
+        );
+
+        let check_button = if busy {
+            disabled_btn("settings-check-updates", "Checking…").h(px(28.))
+        } else {
+            btn("settings-check-updates", "Check for updates")
+                .h(px(28.))
+                .on_click(|_, _, cx| crate::updater::check_now(cx))
+        };
+
+        let mut card = card()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        h_flex()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Updates"),
+                            )
+                            .child(
+                                mono()
+                                    .text_size(px(12.))
+                                    .text_color(c(MUTED))
+                                    .child(format!("v{version}")),
+                            ),
+                    )
+                    .child(check_button),
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .gap(px(16.))
+                    .child(
+                        v_flex()
+                            .gap(px(2.))
+                            .child(div().text_size(px(13.)).child("Automatic updates"))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(c(MUTED))
+                                    .child(mode_summary),
+                            ),
+                    )
+                    .child(
+                        btn("settings-auto-update", if auto { "On" } else { "Off" })
+                            .role(Role::Switch)
+                            .aria_label("Automatic updates")
+                            .aria_toggled(if auto {
+                                accesskit::Toggled::True
+                            } else {
+                                accesskit::Toggled::False
+                            })
+                            .h(px(30.))
+                            .px(px(14.))
+                            .when(auto, |b| b.bg(c(SELECTED_BG)).border_color(c(ACCENT)))
+                            .on_click(move |_, _, cx| {
+                                crate::settings::set_auto_update(!auto, cx);
+                            }),
+                    ),
+            );
+
+        match state {
+            orrery_update::UpdateState::Idle => {}
+            orrery_update::UpdateState::Checking => {
+                card = card.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(c(MUTED))
+                        .child("Checking GitHub Releases for updates…"),
+                );
+            }
+            orrery_update::UpdateState::UpToDate => {
+                card = card.child(
+                    h_flex()
+                        .gap(px(8.))
+                        .child(div().size(px(6.)).rounded_full().bg(c(OK)).flex_none())
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(c(TEXT_SOFT))
+                                .child(format!("Orrery v{version} is up to date.")),
+                        ),
+                );
+            }
+            orrery_update::UpdateState::Downloading {
+                version: next,
+                downloaded,
+                total,
+            } => {
+                let progress = crate::updater::format_progress(downloaded, total);
+                card = card.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(c(TEXT_SOFT))
+                        .child(format!("Downloading Orrery v{next} ({progress})…")),
+                );
+            }
+            orrery_update::UpdateState::Installing { version: next } => {
+                card = card.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(c(TEXT_SOFT))
+                        .child(format!("Staging Orrery v{next}…")),
+                );
+            }
+            orrery_update::UpdateState::ReadyToRestart {
+                version: next,
+                release_url,
+                ..
+            } => {
+                card = card.child(
+                    h_flex()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .child(div().size(px(6.)).rounded_full().bg(c(OK)).flex_none())
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(c(TEXT))
+                                        .child(format!("Orrery v{next} is ready to install.")),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .child(
+                                    btn("settings-update-notes", "Release notes")
+                                        .h(px(28.))
+                                        .on_click(move |_, _, cx| cx.open_url(&release_url)),
+                                )
+                                .child(
+                                    primary_btn("settings-restart-update", "Restart to update")
+                                        .h(px(28.))
+                                        .on_click(|_, window, cx| {
+                                            crate::updater::restart_to_update(window, cx)
+                                        }),
+                                ),
+                        ),
+                );
+            }
+            orrery_update::UpdateState::UpdateAvailable {
+                version: next,
+                release_url,
+                ..
+            } => {
+                card = card.child(
+                    h_flex()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            h_flex()
+                                .gap(px(8.))
+                                .child(div().size(px(6.)).rounded_full().bg(c(INFO)).flex_none())
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(c(TEXT))
+                                        .child(format!("Orrery v{next} is available.")),
+                                ),
+                        )
+                        .child(
+                            btn("settings-open-release", "View release")
+                                .h(px(28.))
+                                .on_click(move |_, _, cx| cx.open_url(&release_url)),
+                        ),
+                );
+            }
+            orrery_update::UpdateState::Failed(err) => {
+                card = card.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(c(DANGER_TEXT))
+                        .child(format!("Update check failed: {err}")),
+                );
+            }
+        }
+
+        card
+    }
+
     fn render_paths(&self) -> Div {
         let row = |id: &'static str, label: &'static str, path: Option<PathBuf>| {
             let display = path
@@ -360,6 +560,7 @@ impl Render for SettingsPage {
                     .child(self.render_appearance(cx))
                     .child(self.render_kubeconfigs(cx))
                     .child(self.render_startup(cx))
+                    .child(self.render_updates(cx))
                     .child(self.render_paths()),
             )
     }
